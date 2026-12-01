@@ -1,0 +1,49 @@
+# NeIO in newton-neural: decisions
+
+Record of the design of `notes/neio/neio.md`. The rulings M1 to M21 were taken in a chat session on 2026-12-01, one question at a time, before the chapter was written. Later decisions come from the review of the pull request.
+
+## Requirements (Anka, 2026-12-01, chat)
+
+- R1. Move NeIO to newton-neural and reuse the infrastructure of newton-neural as much as possible: the solver base, the network backend, the checkpoint management.
+- R2. The constructor is as consistent with the API of `SolverVBD` as possible.
+- R3. The solver offers only what it supports. A parameter that both solvers have keeps the `SolverVBD` name.
+- R4. The default works: `SolverNeIO(model)` with no other argument steps a model.
+- R5. A Newton scene is never changed to suit NeIO. NeIO adapts.
+
+## Decision table
+
+| ID | Item | Where | Decision |
+|---|---|---|---|
+| M1 | Target repository | header | newton-neural |
+| M2 | Base class | 1.1 | `SolverNeIO` derives from `SolverVBD`. The alternative, a solver on `SolverBase` that imports the functions and kernels, rewrites the setup and the step loop. |
+| M3 | Inference with Warp kernels | not in chapter 1 | After the first pull request |
+| M4 | Parts of the Newton 1.8 step that NeIO lacks | 1.2, 1.6 | Each gets a term or an error: attachments (M10), contact force observable and tendons (M11) |
+| M5 | Where the weights live | 1.5 | Inside the package, in the newton-neural checkpoint format, one rigid file and one deformable file |
+| M6 | Rigid weights | 1.5 | The current network is a placeholder. A retrained network replaces it later. |
+| M7 | Default weights | 1.3, 1.4 | The files of the package are the default. `checkpoint` of an optimizer overrides. `repr` names the file and its training step. |
+| M8 | Public classes | 1.2, 1.4 | Solver, optimizer base class, the two optimizers and the network are public. A user can pass an own optimizer object. |
+| M9 | Name of the base class | 1.4 | `NeuralIntrinsicOptimizer`, spelled out |
+| M10 | Particle-body attachments | 1.6 | Finite stiffness: plain penalty with the authored stiffness and the damping term of `SolverVBD`. Hard attachment: a spring with the penalty value `SolverVBD` computes, no multipliers. |
+| M11 | Tendons, contact force observable | 1.2, 1.6 | Tendons in a later pull request, an error at construction until then. `contact_f` is one wrench per contact record from NeIO's contact law at the final iterate. |
+| M12 | Speed options | 1.3 | `precision`, `compile`, `use_cuda_graph` as solver arguments. `precision` takes the four values of the host, default `tf32`. |
+| M13 | Proof of the migration | 1.7 | Unit tests, stored parity references, and a rerun of the demo scenes with `fp32` and `tf32`, plus one column with the port's defaults |
+| M14 | Optimizer selection | 1.3, 1.4 | Objects only. `None` loads the weights of the package. A side that the model does not have loads no weights. |
+| M15 | Defaults | 1.3, 1.4 | Start of the iterate: adaptive. History at step start: clear. Unchanged: normalisation group, joint stiffness, contact damper. |
+| M16 | Form of the adaptive start | 1.6 | Option (d) of the VBD paper. Open: bodies, other external forces, first step (questions 1 to 3). |
+| M17 | Examples | not in chapter 1 | The nine demo scenes of the port become examples. A later pull request runs Newton's own examples with NeIO. |
+| M18 | Constructor | 1.3 | Order, names, defaults and `None` meanings of `SolverVBD` (R2) |
+| M19 | `SolverVBD` keywords of parts NeIO lacks | 1.3 | Not in the signature (R3) |
+| M20 | Imports from `newton._src` | 1.1, 1.2 | Import, in one module with a version error, as newton-neural does for `SolverMuJoCo`. No upper bound on the Newton version. |
+| M21 | Process | this file | Design chapter first, review in pull request threads, code from the agreed chapter |
+
+## Facts behind the decisions
+
+- Newton 1.8.0 against the port's Newton: all 18 imported names exist. One has a new argument (`evaluate_joint_force_hessian`: `joint_angle_prev`). `SolverVBD.step` has the new keyword `observables`. `SolverVBD.__init__` lost three keywords and gained four. All 34 base attributes that NeIO reads exist.
+- `SolverVBD` of Newton 1.8.0 has no adaptive start. Particles and bodies start at the full inertial target.
+- A copy of the 18 imported names would be about 2,900 lines, of which the joint evaluator is about 2,000. `TriMeshCollisionInfo` cannot be copied, because `SolverVBD` fills that type.
+- NeIO on the CPU, first run with the port: 18 of 20 unit tests pass. One needs a CUDA graph. One fails (a box at rest with margin 0 moves at 0.11 m/s, limit 0.05 m/s); the cause is not diagnosed.
+- Not measured: the effect of `tf32` on NeIO, the adaptive start with the current networks, the size of a converted checkpoint.
+
+## Decisions taken in review
+
+None yet.
