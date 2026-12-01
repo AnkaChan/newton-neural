@@ -1,6 +1,6 @@
 # NeIO in newton-neural: decisions
 
-Record of the design of `notes/neio/neio.md`. The rulings M1 to M21 were taken in a chat session on 2026-12-01, one question at a time, before the chapter was written. Later decisions come from the review of the pull request.
+Record of the design of `notes/neio/neio.md`. The rulings M1 to M21 were taken in a chat session on 2026-12-01, one question at a time, before the chapters were written. The option names in the table are the names after review round 2 (`scale_by`, `contact_penalty`). Later decisions come from the review of the pull request.
 
 ## Requirements (Anka, 2026-12-01, chat)
 
@@ -15,25 +15,25 @@ Record of the design of `notes/neio/neio.md`. The rulings M1 to M21 were taken i
 | ID | Item | Where | Decision |
 |---|---|---|---|
 | M1 | Target repository | header | newton-neural |
-| M2 | Base class | 1.1 | `SolverNeIO` derives from `SolverVBD`. The alternative, a solver on `SolverBase` that imports the functions and kernels, rewrites the setup and the step loop. |
-| M3 | Inference with Warp kernels | not in chapter 1 | After the first pull request |
-| M4 | Parts of the Newton 1.8 step that NeIO lacks | 1.2, 1.6 | Each gets a term or an error: attachments (M10), contact force observable and tendons (M11) |
-| M5 | Where the weights live | 1.5 | Inside the package, in the newton-neural checkpoint format, one rigid file and one deformable file |
-| M6 | Rigid weights | 1.5 | The current network is a placeholder. A retrained network replaces it later. |
-| M7 | Default weights | 1.3, 1.4 | The files of the package are the default. `checkpoint` of an optimizer overrides. `repr` names the file and its training step. |
-| M8 | Public classes | 1.2, 1.4 | Solver, optimizer base class, the two optimizers and the network are public. A user can pass an own optimizer object. |
-| M9 | Name of the base class | 1.4 | `NeuralIntrinsicOptimizer`, spelled out |
-| M10 | Particle-body attachments | 1.6 | Finite stiffness: plain penalty with the authored stiffness and the damping term of `SolverVBD`. Hard attachment: a spring with the penalty value `SolverVBD` computes, no multipliers. |
-| M11 | Tendons, contact force observable | 1.2, 1.6 | Tendons in a later pull request, an error at construction until then. `contact_f` is one wrench per contact record from NeIO's contact law at the final iterate. |
+| M2 | Base class | 1.1, 1.7 | `SolverNeIO` derives from `SolverVBD`. The alternative, a solver on `SolverBase` that imports the functions and kernels, rewrites the setup and the step loop. |
+| M3 | Inference with Warp kernels | 2.2 | After the first pull request |
+| M4 | Parts of the Newton 1.8 step that NeIO lacks | 3.1 | Each gets a term or an error: attachments (M10), contact force observable and tendons (M11) |
+| M5 | Where the weights live | 2.5 | Inside the package, in the newton-neural checkpoint format, one rigid file and one deformable file |
+| M6 | Rigid weights | 2.5 | The current network is a placeholder. A retrained network replaces it later. |
+| M7 | Default weights | 1.3, 2.3 | The files of the package are the default. `checkpoint` of an optimizer overrides. `repr` names the file and its training step. |
+| M8 | Public classes | 2.3 | Solver, optimizer base class, the two optimizers and the network are public. A user can pass an own optimizer object. |
+| M9 | Name of the base class | 2.2 | `NeuralIntrinsicOptimizer`, spelled out |
+| M10 | Particle-body attachments | 3.6 | Finite stiffness: plain penalty with the authored stiffness and the damping term of `SolverVBD`. Hard attachment: a spring with the penalty value `SolverVBD` computes, no multipliers. |
+| M11 | Tendons, contact force observable | 3.2, 3.6 | Tendons in a later pull request, an error at construction until then. `contact_f` is one wrench per contact record from NeIO's contact law at the final iterate. |
 | M12 | Speed options | 1.3 | `precision`, `compile`, `use_cuda_graph` as solver arguments. `precision` takes the four values of the host, default `tf32`. |
-| M13 | Proof of the migration | 1.7 | Unit tests, stored parity references, and a rerun of the demo scenes with `fp32` and `tf32`, plus one column with the port's defaults |
-| M14 | Optimizer selection | 1.3, 1.4 | Objects only. `None` loads the weights of the package. A side that the model does not have loads no weights. |
-| M15 | Defaults | 1.3, 1.4 | Start of the iterate: adaptive. History at step start: clear. Unchanged: normalisation group, joint stiffness, contact damper. |
-| M16 | Form of the adaptive start | 1.6 | Option (d) of the VBD paper. Open: bodies, other external forces, first step (questions 1 to 3). |
-| M17 | Examples | not in chapter 1 | The nine demo scenes of the port become examples. A later pull request runs Newton's own examples with NeIO. |
-| M18 | Constructor | 1.3 | Order, names, defaults and `None` meanings of `SolverVBD` (R2) |
+| M13 | Proof of the migration | 1.7, 2.7, 3.7 | Unit tests, stored parity references, and a rerun of the demo scenes with `fp32` and `tf32`, plus one column with the port's defaults |
+| M14 | Optimizer selection | 1.3, 2.3 | Objects only. `None` loads the weights of the package. A side that the model does not have loads no weights. |
+| M15 | Defaults | 2.7, 3.7 | Start of the iterate: adaptive. History at step start: clear. Unchanged: normalisation group, joint stiffness, contact damper. |
+| M16 | Form of the adaptive start | 3.6 | Option (d) of the VBD paper. Open: bodies, other external forces, first step (questions 1 to 3). |
+| M17 | Examples | not in the chapters | The nine demo scenes of the port become examples. A later pull request runs Newton's own examples with NeIO. |
+| M18 | Constructor | 1.3 | Order, names, defaults and `None` meanings of `SolverVBD` (R2). Exception from review round 2: `iterations` is a plain 10. |
 | M19 | `SolverVBD` keywords of parts NeIO lacks | 1.3 | Not in the signature (R3) |
-| M20 | Imports from `newton._src` | 1.1, 1.2 | Import, in one module with a version error, as newton-neural does for `SolverMuJoCo`. No upper bound on the Newton version. |
+| M20 | Imports from `newton._src` | 1.1, 1.7 | Import, in one module with a version error, as newton-neural does for `SolverMuJoCo`. No upper bound on the Newton version. |
 | M21 | Process | this file | Design chapter first, review in pull request threads, code from the agreed chapter |
 
 ## Facts behind the decisions
@@ -47,3 +47,11 @@ Record of the design of `notes/neio/neio.md`. The rulings M1 to M21 were taken i
 ## Decisions taken in review
 
 - 2026-12-01, Anka, chat, round 1. Question: why does the solver keep the velocities of the previous step, which `SolverVBD` does not have? Facts: the adaptive start needs the acceleration of the last step, so two velocities; a `State` holds one; `SolverVBD` keeps no older velocity. Decision: compute the share `s` as the last action of the current step, when the start velocity and the new velocity both exist, and store `s`, one number per node. Take care that the velocity of `state_in` is not overwritten before that; where it is, save it. Facts for that: `SolverVBD` only reads `state_in.particle_qd` during the step; it overwrites `state_in.body_qd` in its start phase, and the port already saves a copy. Effect on the chapter: `_particle_qd_prev`, `_body_qd_prev` and `_start_rebaseline_mask` of the first draft are replaced by `_particle_gravity_share` and `_body_gravity_share` (1.5, 1.6). Closes the fork "History for the adaptive start". Anka prefers no implicit internal variables; the forms that rely on the inertial target of the last step and on the last `dt` were withdrawn.
+- 2026-12-01, Anka, pull request, round 2 (eight comments on commit b8051f0).
+  - `iterations`: the default is a plain 10, not `None` with the scene value. Claude's reading of the comment; closes the fork "`iterations` default" (1.7).
+  - The trailing comments of the argument list must explain the argument. All comments of 1.3 and 2.3 are rewritten: what the argument is, its unit, and the meaning of each value.
+  - `contact_law` is renamed `contact_penalty` (1.2, 1.3).
+  - An optimizer object with parameters and no `checkpoint` uses the weights of the package. This was the rule of the draft; 1.3 and 2.3 now say it with an example.
+  - `group_by` is renamed `scale_by` (2.2, 2.3); closes the fork "Name of the group option" (2.7).
+  - `history_at_step_start` is temporary. It is removed after the ablation, and the chosen behaviour stays (2.2, 2.3, 2.7).
+  - Pseudo code: the first draft wrote `step` as one call into a wrapper and left the step inside `SolverVBD.step`, so the main logic was hidden. The document now has three chapters with one block each: 1.6 the whole step, the two iteration methods and the force pass; 2.6 the iteration of the two optimizers, the network and the history; 3.6 the adaptive start and the terms for Newton 1.8. The record and replay of the CUDA graph, which `use_cuda_graph` asks for, is written as the branch at the head of `step`.
