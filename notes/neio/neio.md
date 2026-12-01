@@ -4,7 +4,7 @@
 - Inputs: newton-neural at `06da4d2` (paths `newton_neural/...`), Newton at `v1.8.0`, commit `425db81f0` (paths `newton/_src/...`), the NeIO port at `2aff9356f` of branch `ankac/neio-port-impl` (package `experiments/neio`, paths `neio/...`), and `decisions.md` in this folder.
 - Pseudo code convention: structured statements with real function names. Names that exist today are written as they are; names that do not exist yet carry (new) the first time. Comments stand on their own line or after #.
 - Chapters: 1 the solver and its step, 2 the optimizers and their weights, 3 the adaptive start and the terms for Newton 1.8.
-- Status: drafted 2026-12-01; review rounds 1 and 2 applied 2026-12-01. Nothing implemented.
+- Status: drafted 2026-12-01; review rounds 1 to 3 applied 2026-12-01. Nothing implemented.
 
 ## 1. `SolverNeIO`: constructor and step
 
@@ -12,9 +12,9 @@
 
 The chapter mirrors two hosts. The first is `SolverVBD` of Newton 1.8.0. Its constructor is keyword-only (`newton/_src/solvers/vbd/solver_vbd.py:439-498`). Its `step` detects collisions, sets the inertial target and the start of the iterate, runs `iterations` times `_solve_rigid_body_iteration` and `_solve_particle_iteration`, exports contact forces when asked, and writes the velocities (`solver_vbd.py:2898-3049`).
 
-The second host is `SolverNeRD` of newton-neural (`newton_neural/_src/solvers/solver_nerd.py:35`). It has the three speed options `precision`, `use_cuda_graph`, `compile` (`solver_nerd.py:117-119`). With `use_cuda_graph` the body of its step is recorded once into a CUDA graph and replayed (`newton_neural/_src/core/graph.py:24-102`). Private access to another solver sits in one module that raises an error with the installed version when a name is missing (`newton_neural/_src/solvers/mujoco_staged_step.py:6`, `mujoco_staged_step.py:79-83`).
+The second host is `SolverNeRD` of newton-neural (`newton_neural/_src/solvers/solver_nerd.py:35`). It has the speed options `precision`, `use_cuda_graph`, `compile` (`solver_nerd.py:117-119`). With `use_cuda_graph` it records its own step into CUDA graphs and replays them (`newton_neural/_src/core/graph.py:24-102`). Private access to another solver sits in one module that raises an error with the installed version when a name is missing (`newton_neural/_src/solvers/mujoco_staged_step.py:6`, `mujoco_staged_step.py:79-83`).
 
-`SolverNeIO` derives from `SolverVBD` and keeps its step. It replaces the two iteration methods, as the port does (`neio/solver.py:321-352`, `neio/solver.py:387-407`): one force pass gives minus the gradient of the objective at the iterate, each optimizer turns its gradient into an update with its network, and the solver applies the update. The constructor offers the `SolverVBD` keywords of the parts NeIO has, with the same names and order, and the three speed options. All imports from `newton._src` and all private access to `SolverVBD` sit in one module with the version error.
+`SolverNeIO` derives from `SolverVBD` and keeps its step. It replaces the two iteration methods, as the port does (`neio/solver.py:321-352`, `neio/solver.py:387-407`): one force pass gives minus the gradient of the objective at the iterate, each optimizer turns its gradient into an update with its network, and the solver applies the update. The constructor offers the `SolverVBD` keywords of the parts NeIO has, with the same names and order, and the speed options `precision` and `compile`. It does not record graphs itself: the caller captures the step, as for every Newton solver, and the solver keeps the step capturable. All imports from `newton._src` and all private access to `SolverVBD` sit in one module with the version error.
 
 ### 1.2 Old and new
 
@@ -25,7 +25,7 @@ The second host is `SolverNeRD` of newton-neural (`newton_neural/_src/solvers/so
 | Constructor | 22 keywords (`neio/solver.py:76-101`) | 1.3: names and order of `SolverVBD`; only supported keywords |
 | Optimizer selection | Name string plus options dictionary | An optimizer object or `None` (chapter 2) |
 | Contact option | `contact_law` | `contact_penalty` |
-| Speed | `inference` option per optimizer, IEEE float32, the caller captures the step | `precision` (default `tf32`), `compile`, `use_cuda_graph` |
+| Speed | `inference` option per optimizer, IEEE float32, the caller captures the step | `precision` (default `tf32`), `compile`; the caller captures the step, as in Newton |
 | `step` | `step(state_in, state_out, control, contacts, dt)` (`neio/solver.py:218-221`) | Adds `observables`, as Newton 1.8.0 |
 | Private Newton names | 18 imports at the top of the kernel module (`neio/kernels.py:15-36`) | One module holds them and every private access to `SolverVBD` |
 | Devices | Tests skip without CUDA | CPU and CUDA; unit tests per device, example tests on CUDA as the host (`newton_neural/tests/test_examples.py:78`) |
@@ -69,12 +69,11 @@ SolverNeIO(
     collision_frequency: Mapping | None = None,              # per contact kind: detect again every n iterations
     collision_frequency_type: Mapping | None = None,         # per contact kind: at which point of the step detection runs
     precision: Precision | str | None = None,                # number format of the network products: "fp32", "tf32", "fp16", "bf16"; None = "tf32", which is "fp32" on the CPU
-    use_cuda_graph: bool = True,                             # record the step once into a CUDA graph, then replay it; no effect on the CPU
     compile: bool | None = None,                             # torch.compile for the networks; None = True on CUDA, False on the CPU
 )
 ```
 
-Order and names follow `SolverVBD` (`solver_vbd.py:439-498`). `initialization`, `contact_penalty`, the two optimizers and `rigid_contact_band` have no counterpart there; each sits at the head or the end of the group it belongs to. The three speed options follow the names and the order of `SolverNeRD`. Two deviations. `iterations` is a plain 10; `SolverVBD` has `None` there and reads the scene value (Anka, 2026-12-01, pull request). `SolverNeRD` reads the default precision from its model; `SolverNeIO` uses `"tf32"`, because one value governs two networks, and `"tf32"` becomes `"fp32"` on the CPU as in the host (`newton_neural/_src/models/stepper.py:63-64`).
+Order and names follow `SolverVBD` (`solver_vbd.py:439-498`). `initialization`, `contact_penalty`, the two optimizers and `rigid_contact_band` have no counterpart there; each sits at the head or the end of the group it belongs to. The two speed options follow the names of `SolverNeRD`. Three deviations. `SolverNeRD` also has `use_cuda_graph` and records its own step; `SolverNeIO` has no such option, because in Newton the caller captures and the solver only keeps its step capturable (Anka, 2026-12-01, chat). `iterations` is a plain 10; `SolverVBD` has `None` there and reads the scene value (Anka, 2026-12-01, pull request). `SolverNeRD` reads the default precision from its model; `SolverNeIO` uses `"tf32"`, because one value governs two networks, and `"tf32"` becomes `"fp32"` on the CPU as in the host (`newton_neural/_src/models/stepper.py:63-64`).
 
 Resolution order of the four joint values: the argument, then the scene value on the model (`solver_vbd.py:801-817`), then the default.
 
@@ -105,15 +104,7 @@ The step data that the solver hands to the optimizers, `NeIOStateData` (`neio/op
 ### 1.6 Pseudo code
 
 ```
-step(state_in, state_out, control, contacts, dt, *, observables = None):       # neio/solver.py:218; new: observables, use_cuda_graph
-    if use_cuda_graph and the device is CUDA and one step already ran:          # GraphedWork.run, graph.py:56
-        if no graph exists for these argument objects:
-            record _advance(state_in, state_out, control, contacts, dt, observables) into a new CUDA graph
-        replay the graph of these argument objects
-    else:
-        _advance(state_in, state_out, control, contacts, dt, observables)
-
-_advance(state_in, state_out, control, contacts, dt, observables):             # (new) name; the body is SolverVBD.step, solver_vbd.py:2898, inherited
+step(state_in, state_out, control, contacts, dt, *, observables = None):       # neio/solver.py:218; new: observables; the body is SolverVBD.step, solver_vbd.py:2898, inherited
     _pre_initialization_detection(state_in, dt)                                # collision detection, when the solver owns the pipeline
     _initialize_rigid_bodies(state_in, control, contacts, dt)                  # body_inertia_q = inertial target; body_q = start of the iterate (chapter 3)
     _initialize_particles(state_in, state_out, contacts, dt)                   # inertia = inertial target; particle_q = start of the iterate (chapter 3)
@@ -160,9 +151,11 @@ _evaluate_forces(state_in, state_out, control, contacts, dt):                  #
     force = 0 for each kinematic particle and body
 ```
 
+Capture: the solver records no graph. The caller captures `step` with `wp.ScopedCapture`, as for every Newton solver, after one step outside the capture, because the first step compiles and allocates. From the second call on the step reads nothing back to the host and allocates nothing. Torch runs on Warp's stream, and inside a capture its temporaries come from a private memory pool, so that no other torch code reuses memory that the graph replays on. The host has this as the record path of `GraphedWork` (`graph.py:104-125`); NeIO uses it with the graph cache of the helper turned off. A capture on the CPU raises an error, as in the host, because it would record the Warp launches only.
+
 A side without an optimizer skips its lines. The steps of `SolverVBD.step` for tendons are not listed: a model with tendons raises an error at construction. `SolverVBD.step` also updates the multipliers of the attachments after each iteration (`solver_vbd.py:3004-3020`); NeIO does not read them.
 
-Names that exist today: `step` (`neio/solver.py:218-221`), `GraphedWork.run` (`graph.py:56-102`), `SolverVBD.step` (`solver_vbd.py:2898-3049`), `_solve_rigid_body_iteration` (`neio/solver.py:321-352`), `_begin_iterations` (`neio/solver.py:302-319`), `_evaluate_forces` (`neio/solver.py:426`), `apply_body_update` (`neio/kernels.py:349`), `body_pose_change` (`neio/kernels.py:374`), `_rigid_penetration_free_truncation` (`solver_vbd.py:3519`), `_solve_particle_iteration` (`neio/solver.py:387-407`), `_penetration_free_truncation` (`solver_vbd.py:3605`), `evaluate_particle_inertia_force` (`neio/kernels.py:45`), `evaluate_body_inertia_force` (`neio/kernels.py:183`), `accumulate_joint_force` (`neio/kernels.py:219`), `_evaluate_contact_forces` (`neio/solver.py:580`), the load of the contact (`neio/kernels.py:458-472`). New names: `_advance`, `accumulate_attachment_force`.
+Names that exist today: `step` (`neio/solver.py:218-221`), `SolverVBD.step` (`solver_vbd.py:2898-3049`), `_solve_rigid_body_iteration` (`neio/solver.py:321-352`), `_begin_iterations` (`neio/solver.py:302-319`), `_evaluate_forces` (`neio/solver.py:426`), `apply_body_update` (`neio/kernels.py:349`), `body_pose_change` (`neio/kernels.py:374`), `_rigid_penetration_free_truncation` (`solver_vbd.py:3519`), `_solve_particle_iteration` (`neio/solver.py:387-407`), `_penetration_free_truncation` (`solver_vbd.py:3605`), `evaluate_particle_inertia_force` (`neio/kernels.py:45`), `evaluate_body_inertia_force` (`neio/kernels.py:183`), `accumulate_joint_force` (`neio/kernels.py:219`), `_evaluate_contact_forces` (`neio/solver.py:580`), the load of the contact (`neio/kernels.py:458-472`). New name: `accumulate_attachment_force`.
 
 ### 1.7 Forks
 
@@ -172,11 +165,11 @@ Names that exist today: `step` (`neio/solver.py:218-221`), `GraphedWork.run` (`g
 | `iterations` default | closed (Anka, 2026-12-01, pull request) | A plain 10. Not chosen: `None` with the scene value, as `SolverVBD`. | none |
 | Precision | closed (Anka, 2026-12-01, chat) | Default `tf32`, as `SolverNeRD`. NeIO ran IEEE float32 until now. | Rerun of the demo scenes, `fp32` against `tf32` |
 | Imports from `newton._src` | closed (Anka, 2026-12-01, chat) | Import, in one module with a version error. Not chosen: a copy of about 2,900 lines; a request to Newton to export the names. | none |
-| `dt` and the recorded graph | none | `GraphedWork` keys a graph on argument objects, and `dt` is a number. One `GraphedWork` per `dt` value (this draft, no change to the host); a key argument in `GraphedWork.run` (small change to the host). | none, implementation detail |
+| Who captures the step | closed (Anka, 2026-12-01, chat) | The caller, as in Newton. The solver keeps the step capturable after its first call. Not chosen: `use_cuda_graph` with a graph cache in the solver, as `SolverNeRD`. | none |
 
 ### 1.8 Open questions for the reviewer
 
-1. `dt`: one set of graphs per `dt` value, or a key argument in `GraphedWork.run`? (fork "`dt` and the recorded graph")
+None. Closed in review round 3 (2026-12-01): the question on `dt` and the recorded graph is gone, because the solver records no graph.
 
 ## 2. The optimizers and their weights
 
