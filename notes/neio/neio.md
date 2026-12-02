@@ -261,7 +261,7 @@ The group of a particle with `scale_by="object"` comes from the model, not from 
 | `surface_particle_start`, `surface_particle_end` | `int32`, `[surface_count]` | Particle range `[start, end)` of each cloth. One entry per `add_cloth_grid` or `add_cloth_mesh` call and per cloth prim of a USD import. |
 | `volume_particle_start`, `volume_particle_end` | `int32`, `[volume_count]` | Particle range `[start, end)` of each tet body. One entry per `add_soft_grid` or `add_soft_mesh` call. |
 
-Particles that no range holds have no object: `add_particle`, `add_particles`, `add_particle_grid`, and triangles, tets and springs added one by one. Their group is question 2 of 2.8. The neighbour pairs of the network do not change: they are the element edges.
+Particles that no range holds have no object: `add_particle`, `add_particles`, `add_particle_grid`, and triangles, tets and springs added one by one. The draft puts those of one world into one group (question 2 of 2.8). The union-find of the port is removed. The neighbour pairs of the network do not change: they are the element edges.
 
 The checkpoint file, written by `checkpoint.write`:
 
@@ -278,15 +278,15 @@ The package holds two files, `neio_rigid.pt` and `neio_deformable.pt`, under `ne
 ### 2.6 Pseudo code
 
 ```
-NeIODeformable.bind(solver):                                                   # neio/deformable.py:91; once per model; here only the group of each particle
+NeIODeformable.bind(solver):                                                   # neio/deformable.py:91; once per model; here only the group of each particle; no analysis of the mesh
     if scale_by == "world":
         group = particle_world                                                 # [P]
     else:
         for object in the surfaces of the model, then the volumes of the model:
             for particle in [particle_start, particle_end) of object:
                 group[particle] = index of object
-        for particle in no object:
-            group[particle] = index of its connected piece over triangle, tet and spring edges   # as today for all particles; question 2 of 2.8
+        for world in worlds:
+            group = one more group, for each particle of world in no object    # question 2 of 2.8
 
 NeIORigid.iterate(data, clear_history):                                        # neio/rigid.py:132; returns the update [B, 6], world frame
     if clear_history:
@@ -332,7 +332,7 @@ _apply_history_option():                                                       #
         log_scale = initial_log_scale
 ```
 
-All names exist today: `NeIODeformable.bind` and `connected_components` (`neio/deformable.py:65-110`), the object ranges of `Model` (Newton 1.8, `model.py:1699-1702`, `model.py:1720-1723`), `NeIORigid.iterate` (`neio/rigid.py:132-153`), `NeIODeformable.iterate` (`neio/deformable.py:144-162`), `fit_frames` (`neio/deformable.py:130-139`), `soft_clip` and the features (`neio/network.py:24-44`), the group RMS (`neio/network.py:59`), `NeIONetwork.forward` (`neio/network.py:175-201`), `commit` (`neio/rigid.py:155-167`, `neio/deformable.py:164-168`), `_store_history` (`neio/learned.py:149-168`), `_apply_history_option` (`neio/learned.py:121-132`). For a rigid network with `rotation_unit` `"radian"` the lever is 1.
+All names exist today: `NeIODeformable.bind` (`neio/deformable.py:91-110`), the object ranges of `Model` (Newton 1.8, `model.py:1699-1702`, `model.py:1720-1723`), `NeIORigid.iterate` (`neio/rigid.py:132-153`), `NeIODeformable.iterate` (`neio/deformable.py:144-162`), `fit_frames` (`neio/deformable.py:130-139`), `soft_clip` and the features (`neio/network.py:24-44`), the group RMS (`neio/network.py:59`), `NeIONetwork.forward` (`neio/network.py:175-201`), `commit` (`neio/rigid.py:155-167`, `neio/deformable.py:164-168`), `_store_history` (`neio/learned.py:149-168`), `_apply_history_option` (`neio/learned.py:121-132`). For a rigid network with `rotation_unit` `"radian"` the lever is 1.
 
 ### 2.7 Forks
 
@@ -340,7 +340,7 @@ All names exist today: `NeIODeformable.bind` and `connected_components` (`neio/d
 |---|---|---|---|
 | Optimizer selection | closed (Anka, 2026-12-01, chat) | Objects only; `None` and a missing `checkpoint` both mean the weights of the package. | none |
 | Name of the group option | closed (Anka, 2026-12-01, pull request) | `scale_by`. | none |
-| Group of a particle | closed for objects (Anka, 2026-12-02, pull request); open for particles in no object | `"object"`: the deformable object of Newton, not a connected piece. Particles in no object: their connected piece, as today (this draft); one group per world; an error at construction. | none |
+| Group of a particle | closed for objects (Anka, 2026-12-02, pull request); open for particles in no object | `"object"`: the deformable object of Newton, not a connected piece. The groups are the object ranges of the model; the union-find is removed (Anka, 2026-12-02, chat). Particles in no object: one group per world (this draft); an error at construction. | none |
 | History at step start | `history_at_step_start`, temporary (Anka, 2026-12-01, chat and pull request) | Default `clear`. The option is removed after the ablation. | Rerun of the demo scenes, `clear` against `carry` |
 | Where the weights live | closed (Anka, 2026-12-01, chat) | Inside the package, one rigid file and one deformable file. | none |
 | Training files | none | The retrained network arrives in the training format. A conversion function in the package (this draft); a script outside the package; the optimizer reads both formats. | none |
@@ -349,7 +349,7 @@ All names exist today: `NeIODeformable.bind` and `connected_components` (`neio/d
 ### 2.8 Open questions for the reviewer
 
 1. Where does the conversion from the training format live? (fork "Training files")
-2. Which group does a particle get that is in no deformable object of Newton: its connected piece, its world, or an error? (fork "Group of a particle")
+2. Particles in no deformable object of Newton: one group per world, or an error at construction? (fork "Group of a particle")
 
 ## 3. The adaptive start and the terms for Newton 1.8
 
