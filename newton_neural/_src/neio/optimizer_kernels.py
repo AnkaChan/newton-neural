@@ -18,6 +18,8 @@ import warp as wp
 
 from .network import SOFT_CLIP
 
+wp.set_module_options({"enable_backward": False})
+
 _SOFT_CLIP = wp.constant(float(SOFT_CLIP))
 _TINY = wp.constant(float(np.finfo(np.float32).tiny))
 
