@@ -4,7 +4,7 @@
 - Inputs: newton-neural at `06da4d2` (paths `newton_neural/...`), Newton at `v1.8.0`, commit `425db81f0` (paths `newton/_src/...`), the NeIO port at `2aff9356f` of branch `ankac/neio-port-impl` (package `experiments/neio`, paths `neio/...`), and `decisions.md` in this folder.
 - Pseudo code convention: structured statements with real function names. Names that exist today are written as they are; names that do not exist yet carry (new) the first time. Comments stand on their own line or after #.
 - Chapters: 1 the solver and its step, 2 the optimizers and their weights, 3 the adaptive start and the terms for Newton 1.8.
-- Status: drafted 2026-12-01; review rounds 1 to 3 applied 2026-12-01. Nothing implemented.
+- Status: drafted 2026-12-01; review rounds 1 to 4 applied (2026-12-01, 2026-12-02); merged 2026-12-02. The implementation follows on branch `ankac/neio-impl`.
 
 ## 1. `SolverNeIO`: constructor and step
 
@@ -41,7 +41,7 @@ SolverNeIO(
     dat_conservative_bound_relaxation: float = 0.85,         # in (0, 1); scales the bound that Divide and Truncate puts on a displacement
     integrate_with_external_rigid_solver: bool = False,      # True: another solver moves the bodies, NeIO moves the particles only
     initialization: str = "inertia-adaptive",                # where the iterate starts in a step (chapter 3):
-                                                             #   "inertia-adaptive":      x + dt v + dt^2 s g; s in [0, 1] is the share of gravity the node followed in the last step
+                                                             #   "inertia-adaptive":      x + dt v + dt^2 s g; the adaptive scale s in [0, 1] is the part of gravity the node followed in the last step
                                                              #   "inertia-full":          x + dt v + dt^2 (g + f / m), the inertial target, as SolverVBD
                                                              #   "inertia-velocity-only": x + dt v, the start the networks trained with
     contact_penalty: str = "cubic",                          # normal load N of a contact with penetration p, stiffness k and band r:
@@ -114,7 +114,7 @@ step(state_in, state_out, control, contacts, dt, *, observables = None):       #
         _solve_particle_iteration(state_in, state_out, contacts, dt)
     if observables asks for contact_f:
         _export_contact_forces(state_in, state_out, contacts, dt, observables.contact_f)   # chapter 3
-    _finalize_rigid_bodies(state_in, state_out, dt)                            # gravity share (chapter 3); body_qd from the pose change; state_out.body_q
+    _finalize_rigid_bodies(state_in, state_out, dt)                            # adaptive scale (chapter 3); body_qd from the pose change; state_out.body_q
     _finalize_particles(state_out, dt)                                         # particle_qd = (particle_q - particle_q_prev) / dt
 
 _solve_rigid_body_iteration(state_in, state_out, control, contacts, dt):       # neio/solver.py:321; force pass, both network passes, body update
@@ -355,16 +355,16 @@ All names exist today: `NeIODeformable.bind` (`neio/deformable.py:91-110`), the 
 
 ### 3.1 Intent
 
-`SolverVBD` of Newton 1.8.0 starts every node at the full inertial target (`newton/_src/solvers/vbd/particle_vbd_kernels.py:1414-1441`). The port adds the start `x + dt v` (`neio/solver.py:241-300`). The VBD paper has a third start, option (d): `x = x_t + h v_t + h^2 a~`, where `a~` is the external acceleration scaled by the share of it that the node followed in the last step. Newton 1.8.0 also adds two things to the step of `SolverVBD`: attachments between a particle and a body point (`solver_vbd.py:2732-2769`), and the export of one wrench per contact record (`solver_vbd.py:5083-5098`).
+`SolverVBD` of Newton 1.8.0 starts every node at the full inertial target (`newton/_src/solvers/vbd/particle_vbd_kernels.py:1414-1441`). The port adds the start `x + dt v` (`neio/solver.py:241-300`). The VBD paper has a third start, option (d): `x = x_t + h v_t + h^2 a~`, where `a~` is the external acceleration times the adaptive scale `s`, the part of it that the node followed in the last step. Newton 1.8.0 also adds two things to the step of `SolverVBD`: attachments between a particle and a body point (`solver_vbd.py:2732-2769`), and the export of one wrench per contact record (`solver_vbd.py:5083-5098`).
 
-This chapter gives NeIO all three. The adaptive start becomes the default. The share is computed as the last action of a step, when the velocity at the step start and the new velocity both exist; the next step only reads it. An attachment is a penalty term in the force pass. The contact wrenches come from NeIO's own contact load at the final iterate.
+This chapter gives NeIO all three. The adaptive start becomes the default. The adaptive scale is computed as the last action of a step, when the velocity at the step start and the new velocity both exist; the next step only reads it. An attachment is a penalty term in the force pass. The contact wrenches come from NeIO's own contact load at the final iterate.
 
 ### 3.2 Old and new
 
 | | Today (port) | New |
 |---|---|---|
 | Start of the iterate | `inertia-full` (default) or `inertia-velocity-only` (`neio/solver.py:241-300`) | Default `inertia-adaptive` |
-| History for the start | none | One number per node, the share `s`; no velocity of an earlier step is kept |
+| History for the start | none | One number per node, the adaptive scale `s`; no velocity of an earlier step is kept |
 | Particle-body attachments | Not in Newton 1.7 | A penalty term in `_evaluate_forces` |
 | Contact force observable | Not in Newton 1.7 | `_export_contact_forces` is replaced |
 | Tendons | Not in Newton 1.7 | A model with tendons raises an error at construction; a later pull request adds them |
@@ -374,10 +374,10 @@ This chapter gives NeIO all three. The adaptive start becomes the default. The s
 No new argument. The start is selected by `initialization` of 1.3. The new kernels:
 
 ```
-set_adaptive_particle_start(dt, particle_qd, share, gravity) -> particle_displacements          # one thread per particle
-set_adaptive_body_start(dt, body_q_start, body_qd_start, share, gravity) -> body_q               # one thread per body
-update_particle_gravity_share(dt, particle_q_prev, particle_q, particle_qd, gravity) -> share    # one thread per particle
-update_body_gravity_share(dt, body_q_prev, body_q, body_qd_start, gravity) -> share              # one thread per body
+set_adaptive_particle_start(dt, particle_qd, scale, gravity) -> particle_displacements          # one thread per particle
+set_adaptive_body_start(dt, body_q_start, body_qd_start, scale, gravity) -> body_q               # one thread per body
+update_particle_adaptive_scale(dt, particle_q_prev, particle_q, particle_qd, gravity) -> scale    # one thread per particle
+update_body_adaptive_scale(dt, body_q_prev, body_q, body_qd_start, gravity) -> scale              # one thread per body
 accumulate_attachment_force(dt, particle_q, body_q, particle_q_prev, body_q_prev, rho) -> forces # one thread per attachment
 ```
 
@@ -389,13 +389,13 @@ No new input type. The attachments are the model arrays of Newton 1.8.0 (`newton
 
 | Attribute | dtype, shape | Meaning |
 |---|---|---|
-| `_particle_gravity_share` (new) | `float`, `[P]` | Share `s` in [0, 1] of gravity that the particle followed in the last step. Written as the last action of each step, read by the start of the next step. Zero at construction and for the worlds of a `reset`. |
-| `_body_gravity_share` (new) | `float`, `[B]` | The same for the centre of mass of a body. |
+| `_particle_adaptive_scale` (new) | `float`, `[P]` | Adaptive scale `s` in [0, 1]: the part of gravity that the particle followed in the last step. Written as the last action of each step, read by the start of the next step. Zero at construction and for the worlds of a `reset`. |
+| `_body_adaptive_scale` (new) | `float`, `[B]` | The same for the centre of mass of a body. |
 | `_body_qd_start` | `spatial_vector`, `[B]` | Exists in the port (`neio/solver.py:244-246`): the body velocity at the step start. It is saved because the start phase of `SolverVBD` overwrites `state_in.body_qd` (`solver_vbd.py:4163`). |
 | `_attachment_particle_body_rho` | `float`, `[A]` | Exists in `SolverVBD`, filled once per step (`solver_vbd.py:2732-2769`). NeIO reads it as the stiffness of a hard attachment [N/m]. |
 | `observables.contact_f` | `spatial_vector`, `[rigid_contact_max + soft_contact_max]` | One wrench per contact record, rigid records first, as `SolverVBD` (`solver_vbd.py:5083-5098`). |
 
-`A` is the count of particle-body attachments. The particle velocity of `state_in` needs no copy: `SolverVBD` only reads it during the step (`solver_vbd.py:3741`) and writes the new velocity in the finalize phase (`solver_vbd.py:5360`). The share is computed before that phase, so it is also correct when `state_in` and `state_out` are the same object.
+`A` is the count of particle-body attachments. The particle velocity of `state_in` needs no copy: `SolverVBD` only reads it during the step (`solver_vbd.py:3741`) and writes the new velocity in the finalize phase (`solver_vbd.py:5360`). The adaptive scale is computed before that phase, so it is also correct when `state_in` and `state_out` are the same object.
 
 ### 3.6 Pseudo code
 
@@ -403,7 +403,7 @@ No new input type. The attachments are the model arrays of Newton 1.8.0 (`newton
 _initialize_particles(state_in, state_out, contacts, dt):                      # neio/solver.py:267
     forward_step(dt, gravity, particle_q, particle_qd, particle_f)             # particle_vbd_kernels.py:1414; inertia = full target, unchanged
     if initialization == "inertia-adaptive":
-        set_adaptive_particle_start(dt, particle_qd, _particle_gravity_share, gravity)   # (new)
+        set_adaptive_particle_start(dt, particle_qd, _particle_adaptive_scale, gravity)   # (new)
     elif initialization == "inertia-velocity-only":
         set_velocity_only_particle_start(dt, particle_qd)                      # neio/kernels.py:403; displacement = dt v
     _penetration_free_truncation(state_in, contacts)                           # solver_vbd.py:3605; particle_q = start + truncated displacement
@@ -416,23 +416,23 @@ set_adaptive_particle_start(dt, v, s, gravity):                                #
         particle_displacements[p] = dt * v[p] + dt * dt * s[p] * gravity[world of p]   # full velocity, scaled gravity
 
 _initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid_history):   # neio/solver.py:241
-    same steps with set_adaptive_body_start (new) and _body_gravity_share: the centre of mass moves by dt v + dt dt s g; the rotation uses the full angular velocity
+    same steps with set_adaptive_body_start (new) and _body_adaptive_scale: the centre of mass moves by dt v + dt dt s g; the rotation uses the full angular velocity
 
 _finalize_rigid_bodies(state_in, state_out, dt):                               # neio/solver.py:417; SolverVBD.step calls it before _finalize_particles
     if initialization == "inertia-adaptive":
-        update_particle_gravity_share(dt, particle_q_prev, state_in.particle_q, state_in.particle_qd, gravity)   # (new)
-        update_body_gravity_share(dt, body_q_prev, state_in.body_q, _body_qd_start, gravity)   # (new); same rule on the centre of mass
+        update_particle_adaptive_scale(dt, particle_q_prev, state_in.particle_q, state_in.particle_qd, gravity)   # (new)
+        update_body_adaptive_scale(dt, body_q_prev, state_in.body_q, _body_qd_start, gravity)   # (new); same rule on the centre of mass
     SolverVBD._finalize_rigid_bodies(state_in, state_out, dt)                  # solver_vbd.py:5365; writes the new velocities
 
-update_particle_gravity_share(dt, x_start, x, v_start, gravity):               # (new); one thread per particle
+update_particle_adaptive_scale(dt, x_start, x, v_start, gravity):               # (new); one thread per particle
     for p in particles:
         g = gravity[world of p]
         if |g| == 0:
-            _particle_gravity_share[p] = 0
+            _particle_adaptive_scale[p] = 0
             continue
         v_new = (x[p] - x_start[p]) / dt                                       # the velocity that SolverVBD writes next
         a = (v_new - v_start[p]) / dt                                          # acceleration of this step
-        _particle_gravity_share[p] = clamp(dot(a, g) / dot(g, g), 0, 1)        # 1 in free fall, 0 at rest on a support
+        _particle_adaptive_scale[p] = clamp(dot(a, g) / dot(g, g), 0, 1)        # 1 in free fall, 0 at rest on a support
 
 accumulate_attachment_force(dt, particle_q, body_q, particle_q_prev, body_q_prev):   # (new); one thread per attachment; called in _evaluate_forces
     for i in attachments:
@@ -456,16 +456,16 @@ _export_contact_forces(state_in, state_out, contacts, dt, contact_f):          #
         contact_f[rigid_contact_max + record] = wrench of the contact_penalty load on the body side
 ```
 
-Names that exist today: `_initialize_particles` (`neio/solver.py:267-300`), `forward_step` (`particle_vbd_kernels.py:1414-1441`), `set_velocity_only_particle_start` (`neio/kernels.py:403-419`), `_penetration_free_truncation` (`solver_vbd.py:3605`), `_initialize_rigid_bodies` (`neio/solver.py:241-265`), `_finalize_rigid_bodies` (`neio/solver.py:417-423`, `solver_vbd.py:5365`), `_export_contact_forces` (`solver_vbd.py:5083-5098`). New names: `set_adaptive_particle_start`, `set_adaptive_body_start`, `update_particle_gravity_share`, `update_body_gravity_share`, `accumulate_attachment_force`, the override of `_export_contact_forces`.
+Names that exist today: `_initialize_particles` (`neio/solver.py:267-300`), `forward_step` (`particle_vbd_kernels.py:1414-1441`), `set_velocity_only_particle_start` (`neio/kernels.py:403-419`), `_penetration_free_truncation` (`solver_vbd.py:3605`), `_initialize_rigid_bodies` (`neio/solver.py:241-265`), `_finalize_rigid_bodies` (`neio/solver.py:417-423`, `solver_vbd.py:5365`), `_export_contact_forces` (`solver_vbd.py:5083-5098`). New names: `set_adaptive_particle_start`, `set_adaptive_body_start`, `update_particle_adaptive_scale`, `update_body_adaptive_scale`, `accumulate_attachment_force`, the override of `_export_contact_forces`.
 
-The inertial target in the energy keeps the full external acceleration. The share uses the `dt` of the step in which the acceleration happened.
+The inertial target in the energy keeps the full external acceleration. The adaptive scale uses the `dt` of the step in which the acceleration happened.
 
 ### 3.7 Forks
 
 | Fork | Switch | Options | Ablation entry |
 |---|---|---|---|
 | Start of the iterate | closed (Anka, 2026-12-01, chat) | Default `inertia-adaptive`. The networks trained with `inertia-velocity-only`. | Rerun of the demo scenes, one column with the port's defaults |
-| History for the adaptive start | closed (Anka, 2026-12-01, chat) | The share `s` is computed at the end of each step and stored, one number per node. A velocity is saved only where the step overwrites `state_in` (bodies). Not chosen: velocities of the previous step in the solver; custom attributes on the `State`; the inertial target of the last step. | none |
+| History for the adaptive start | closed (Anka, 2026-12-01, chat) | The adaptive scale `s` is computed at the end of each step and stored, one number per node. A velocity is saved only where the step overwrites `state_in` (bodies). Not chosen: velocities of the previous step in the solver; custom attributes on the `State`; the inertial target of the last step. | none |
 | Hard attachment | closed (Anka, 2026-12-01, chat) | A spring with the penalty value of `SolverVBD`, no multipliers. | none |
 | Tendons | closed (Anka, 2026-12-01, chat) | Error at construction now; a later pull request adds the term. | none |
 | External forces in the adaptive start | none | Gravity only (this draft); gravity plus `particle_f` and `body_f`. | none yet |
@@ -474,4 +474,4 @@ The inertial target in the energy keeps the full external acceleration. The shar
 
 1. Adaptive start for bodies: the rule acts on the linear velocity of the centre of mass, and the rotation starts with the full angular velocity. Correct? (3.6, `set_adaptive_body_start`)
 2. Adaptive start: is the external acceleration gravity only, or also `particle_f` and `body_f`? (fork "External forces in the adaptive start")
-3. First step and after a reset: the share is zero, so the start is `x + dt v`. Correct? (3.5, `_particle_gravity_share`)
+3. First step and after a reset: the adaptive scale is zero, so the start is `x + dt v`. Correct? (3.5, `_particle_adaptive_scale`)
