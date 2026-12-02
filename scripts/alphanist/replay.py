@@ -1,4 +1,4 @@
-"""Compose AlphaNIST and one shared neural optimizer, changing only the network weights."""
+"""Replay AlphaNIST with each NeIO checkpoint's optimizer, or an explicit weights-only comparison."""
 
 import argparse
 import faulthandler
@@ -40,6 +40,8 @@ from legacy.rigid import NeIORigid as LegacyOptimizer
 from physics import SolverNeIOMuJoCo
 from rsl_rl.runners import OnPolicyRunner
 
+from newton_neural.neio import NeIORigid as PROptimizer
+
 NEURAL_WEIGHTS = {
     "legacy": Path(__file__).parent / "runtime/legacy.pt",
     "pr2": ROOT / "newton_neural/_src/neio/weights/neio_rigid.pt",
@@ -58,6 +60,14 @@ class NeIOObjectiveSolver(MJWarpSolver):
             kwargs["separate_worlds"] = True
 
         def build_optimizer(solver):
+            if self.cfg.comparison == "pipelines" and self.cfg.solver_version == "pr2":
+                optimizer = PROptimizer(
+                    checkpoint=NEURAL_WEIGHTS["pr2"],
+                    scale_by="world",
+                    history_at_step_start=self.cfg.history_at_step_start,
+                )
+                optimizer.bind(solver)
+                return optimizer
             optimizer = LegacyOptimizer(
                 solver,
                 checkpoint=str(NEURAL_WEIGHTS["legacy"]),
@@ -84,10 +94,17 @@ class NeuralObjectiveCfg(MJWarpSolverCfg):
     history_at_step_start: str = "clear"
     oracle: bool = False
     solver_version: str = "pr2"
+    comparison: str = "pipelines"
 
 
 parser = argparse.ArgumentParser(description=__doc__, parents=[bootstrap])
 parser.add_argument("--solver", choices=["legacy", "pr2", "mjwarp"], default="pr2")
+parser.add_argument(
+    "--comparison",
+    choices=["pipelines", "weights-only"],
+    default="pipelines",
+    help="Use each checkpoint's optimizer/history (default), or put both weights in the older optimizer",
+)
 parser.add_argument("--iterations", type=int, default=60)
 parser.add_argument("--precision", choices=["fp32", "tf32", "fp16", "bf16"], default="fp32")
 parser.add_argument("--history", choices=["clear", "carry", "keep_scale"], default="clear")
@@ -118,9 +135,10 @@ if args.solver != "mjwarp":
         precision=args.precision,
         history_at_step_start=args.history,
         solver_version=args.solver,
+        comparison=args.comparison,
     )
     if args.precision != "fp32":
-        parser.error("The shared-optimizer weights-only comparison uses FP32")
+        parser.error("The AlphaNIST comparisons use FP32")
 if args.num_envs < 1 or args.duration_s <= 0 or args.iterations < 0 or args.benchmark_steps < 0:
     parser.error("Environment count and duration must be positive; iterations and benchmark steps must be nonnegative")
 identity = {
@@ -135,9 +153,9 @@ identity = {
     "neural_iterations_per_substep": args.iterations if args.solver != "mjwarp" else None,
     "precision": args.precision,
     "history_at_step_start": args.history,
-    "comparison": "network_weights_only",
+    "comparison": "native_pipelines" if args.comparison == "pipelines" else "network_weights_only",
     "integration": "MuJoCo Warp physics, "
-    + ("numerical solver" if args.solver == "mjwarp" else "shared NeIO optimizer"),
+    + ("numerical solver" if args.solver == "mjwarp" else "NeIO acceleration constraint optimizer"),
     "source_sha256": hashlib.sha256((Path(__file__).parent / "physics.py").read_bytes()).hexdigest(),
     "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     "physics_tick_dt": cfg.sim.dt,
@@ -172,15 +190,23 @@ with launch_simulation(cfg, args):
         if args.solver != "mjwarp":
             neural_checkpoint = NEURAL_WEIGHTS[args.solver]
             identity["neio_checkpoint_sha256"] = hashlib.sha256(neural_checkpoint.read_bytes()).hexdigest()
-            identity["neural_optimizer_implementation"] = "legacy.rigid.NeIORigid"
-            identity["neural_compilation"] = "iterate: fullgraph max-autotune-no-cudagraphs; commit: fullgraph"
+            optimizer_type = type(backend.solver.rigid_optimizer)
+            native_pr = args.comparison == "pipelines" and args.solver == "pr2"
+            assert optimizer_type is (PROptimizer if native_pr else LegacyOptimizer)
+            identity["neural_optimizer_implementation"] = optimizer_type.__module__ + "." + optimizer_type.__name__
+            identity["neural_compilation"] = (
+                "network only: fullgraph, dynamic=False; eager feature preparation and history"
+                if native_pr
+                else "iterate: fullgraph max-autotune-no-cudagraphs; commit: fullgraph"
+            )
             identity["network_weight_mapping"] = (
                 "scale_head.2 weight/bias rows: [0,0,0,1,1,1]; all other tensors unchanged"
-                if args.solver == "pr2"
+                if args.solver == "pr2" and not native_pr
                 else "unchanged"
             )
+            optimizer_directory = ROOT / "newton_neural/_src/neio" if native_pr else Path(__file__).parent / "legacy"
             identity["optimizer_source_sha256"] = {
-                name: hashlib.sha256((Path(__file__).parent / "legacy" / name).read_bytes()).hexdigest()
+                name: hashlib.sha256((optimizer_directory / name).read_bytes()).hexdigest()
                 for name in ("network.py", "learned.py", "rigid.py")
             }
             assert not backend.solver.oracle

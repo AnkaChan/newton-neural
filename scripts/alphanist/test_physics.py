@@ -224,7 +224,7 @@ class TestNeIOMuJoCo(unittest.TestCase):
             names = {node.name for node in ast.walk(tree) if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
             self.assertTrue(names.isdisjoint({"SolverNeIOMuJoCo", "NeIOStateData", "NeIOOptimizer", "_solve_neural"}))
         replay = ast.parse((source.parent / "replay.py").read_text())
-        # Both checkpoint choices must supply the common optimizer; omitting the factory selects the PR pipeline.
+        # The composition root must explicitly supply the optimizer; never select it through a None fallback.
         constructors = [
             node
             for node in ast.walk(replay)
