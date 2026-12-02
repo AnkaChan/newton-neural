@@ -11,11 +11,16 @@ import numpy as np
 import physics as implementation
 import torch
 import warp as wp
+from legacy.network import Graph, load_neio_checkpoint, replace_rigid_weights
 from legacy.rigid import NeIORigid as LegacyOptimizer
 from mujoco_warp._src import solver as reference_solver
 from physics import SolverNeIOMuJoCo
 
+from newton_neural._src.core import checkpoint as checkpoint_file
+from newton_neural._src.neio.network import NeIONetwork as PRNetwork
+
 CHECKPOINT = None
+PR_WEIGHTS = Path(__file__).resolve().parents[2] / "newton_neural/_src/neio/weights/neio_rigid.pt"
 
 
 def contact_model(world_count=2):
@@ -67,6 +72,32 @@ def contact_model(world_count=2):
 
 @unittest.skipUnless(wp.is_cuda_available(), "The hybrid NeIO study requires CUDA")
 class TestNeIOMuJoCo(unittest.TestCase):
+    def test_network_weights_only(self):
+        """The two-row head maps to the common network without changing its settings or learned function."""
+        network = load_neio_checkpoint(str(Path(__file__).parent / "runtime/legacy.pt"), "rigid")
+        settings = (network.initial_scale, network.history_window, network.scale_size)
+        manifest, state = checkpoint_file.read(PR_WEIGHTS)
+        native = PRNetwork(**manifest["settings"])
+        native.load_state_dict(state, strict=True)
+        replace_rigid_weights(network, str(PR_WEIGHTS))
+        self.assertEqual((network.initial_scale, network.history_window, network.scale_size), settings)
+        for name, value in network.state_dict().items():
+            if not name.startswith("scale_head.2."):
+                torch.testing.assert_close(value, state[name], rtol=0, atol=0)
+        with torch.random.fork_rng(devices=[]), torch.no_grad():
+            torch.manual_seed(17)
+            group = torch.arange(12) // 4
+            graph = Graph(torch.tensor([[0, 1], [1, 2], [4, 5], [8, 9]]), 12, group, torch.ones(12).bool())
+            features, scales = torch.randn(12, 42), torch.randn(3, 2)
+            args = (features, graph.source, graph.target, graph.inv_degree, group, graph.inv_group_size)
+            direction, scale = native(*args, scales)
+            mapped_direction, mapped_scale = network(*args, scales.repeat_interleave(3, dim=-1))
+            torch.testing.assert_close(mapped_direction, direction, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(mapped_scale, scale.repeat_interleave(3, dim=-1), rtol=1e-5, atol=1e-6)
+        network.history_window = 1
+        with self.assertRaisesRegex(ValueError, "does not match the shared network"):
+            replace_rigid_weights(network, str(PR_WEIGHTS))
+
     def test_reference_boundary_and_model_changes(self):
         """Keep the numerical reference's actuation, constraints and model updates."""
         model, initial, contacts = contact_model()
@@ -192,6 +223,20 @@ class TestNeIOMuJoCo(unittest.TestCase):
             tree = ast.parse(path.read_text())
             names = {node.name for node in ast.walk(tree) if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
             self.assertTrue(names.isdisjoint({"SolverNeIOMuJoCo", "NeIOStateData", "NeIOOptimizer", "_solve_neural"}))
+        replay = ast.parse((source.parent / "replay.py").read_text())
+        # Both checkpoint choices must supply the common optimizer; omitting the factory selects the PR pipeline.
+        constructors = [
+            node
+            for node in ast.walk(replay)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "solver_class"
+        ]
+        self.assertTrue(constructors)
+        builders = {node.name for node in ast.walk(replay) if isinstance(node, ast.FunctionDef)}
+        for call in constructors:
+            factories = [arg.value for arg in call.keywords if arg.arg == "optimizer_factory"]
+            self.assertEqual(len(factories), 1)
+            self.assertIsInstance(factories[0], ast.Name)
+            self.assertIn(factories[0].id, builders)  # Pass the builder directly, never a conditional factory/None.
 
     def test_compiled_capture_and_selective_reset(self):
         legacy = partial(
@@ -201,8 +246,14 @@ class TestNeIOMuJoCo(unittest.TestCase):
             history_at_step_start="clear",
             inference="compiled",
         )
-        for factory in (None, legacy):
-            with self.subTest(optimizer="pr2" if factory is None else "legacy"):
+
+        def swapped(solver):
+            optimizer = legacy(solver)
+            replace_rigid_weights(optimizer.network, str(PR_WEIGHTS))
+            return optimizer
+
+        for name, factory in (("native_pr2", None), ("legacy", legacy), ("pr2_weights_shared_optimizer", swapped)):
+            with self.subTest(optimizer=name):
                 model, initial, contacts = contact_model()
                 native = SolverNeIOMuJoCo(
                     model,

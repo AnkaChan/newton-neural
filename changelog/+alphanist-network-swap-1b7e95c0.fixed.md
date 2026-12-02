@@ -1,0 +1,1 @@
+Compare AlphaNIST NeIO checkpoints through one shared optimizer, history and compilation path. Map the PR checkpoint's two scale outputs to six coordinates and mark the earlier unequal-pipeline timings as superseded.

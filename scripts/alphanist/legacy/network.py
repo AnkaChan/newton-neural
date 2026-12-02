@@ -15,6 +15,8 @@ import math
 import torch
 from torch import nn
 
+from newton_neural._src.core import checkpoint as checkpoint_file
+
 Tensor = torch.Tensor
 
 SOFT_CLIP = 10.0
@@ -252,3 +254,26 @@ def load_neio_checkpoint(path: str, kind: str) -> NeIONetwork:
         raise ValueError(f"kind must be 'rigid' or 'deformable', got {kind!r}")
     network.load_state_dict(saved["network"], strict=True)
     return network.eval()
+
+
+def replace_rigid_weights(network: NeIONetwork, path: str) -> None:
+    """Load the PR rigid weights into the existing six-scale network for a weights-only comparison.
+
+    The two scale-head rows become [translation] * 3 + [rotation] * 3. Every other tensor is copied unchanged.
+    Network settings, feature construction, optimizer history and start scales stay owned by the older pipeline.
+    """
+    manifest, state = checkpoint_file.read(path)
+    settings = manifest["settings"]
+    expected = {
+        name: getattr(network, name) for name in ("input_size", "width", "vector_size", "depth", "history_window")
+    }
+    expected.update(scale_size=2, initial_scale=network.initial_scale, initial_rotational_scale=network.initial_scale)
+    if manifest["model"] != "NeIORigid" or network.scale_size != 6:
+        raise ValueError("The weights-only comparison requires a rigid checkpoint and the older six-scale network")
+    if any(settings.get(name) != value for name, value in expected.items()):
+        raise ValueError(f"Checkpoint does not match the shared network: expected {expected}, got {settings}")
+    for name in ("scale_head.2.weight", "scale_head.2.bias"):
+        if state[name].shape[0] != 2:
+            raise ValueError(f"Expected two scale-head rows in {name}")
+        state[name] = state[name].repeat_interleave(3, dim=0)
+    network.load_state_dict(state, strict=True)

@@ -1,13 +1,20 @@
-# AlphaNIST: older NeIO and PR #2 on shared physics
+# AlphaNIST: network weights swapped in one shared optimizer
 
-Replay the existing AlphaNIST policy with two frozen NeIO optimizers. This branch
-starts at [newton-neural PR #2](https://github.com/newton-physics/newton-neural/pull/2),
+Both checkpoint choices use the **same older NeIO optimizer, history handling,
+feature normalization, network implementation, compiler settings and physics**.
+`legacy` loads the older weights. `pr2` replaces the network parameters with the
+weights from [newton-neural PR #2](https://github.com/newton-physics/newton-neural/pull/2),
 commit `70a1b2fb2b53c05635bb32c22cd6d8ae4d7f8d23`. Nothing is trained.
 
 The working integration uses **Newton collision detection and MuJoCo Warp
-dynamics, actuation, constraints and implicitfast integration**. NeIO replaces
-the acceleration constraint optimizer. This is an experiment using internal
-APIs of the pinned runtime; it is not the PR's native VBD solver.
+dynamics, actuation, constraints and implicitfast integration**. The shared NeIO
+optimizer replaces the acceleration constraint optimizer. This uses internal
+APIs of the pinned runtime.
+
+**Correction:** the earlier table compared different optimizer/history pipelines
+and unequal compilation scopes. Those results are [archived and marked
+superseded](benchmark-256-pipelines.json). The commands below now run the controlled
+network-weight swap.
 
 ## Run the 256-environment comparison
 
@@ -39,13 +46,13 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh pr2 30
 CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh pr2 60
 ```
 
-`legacy` selects older NeIO; `pr2` selects new NeIO. The numerical control uses
-**100 maximum MuJoCo Warp solver iterations and 50 maximum line-search
+`legacy` selects older weights; `pr2` selects PR #2 weights in the same optimizer.
+The numerical control uses **100 maximum MuJoCo Warp solver iterations and 50 maximum line-search
 iterations**. The neural number is **network updates per physics substep**.
-Both neural implementations use FP32, compiled inference, clear history and
-identical physics. One 40 ms policy action has four 10 ms ticks, each with two
-5 ms physics substeps. The caller's CUDA graph is enabled; neural mode has no
-numerical fallback.
+Both neural choices use FP32, whole-iteration and history-update compilation,
+clear history and identical physics. One 40 ms policy action has four 10 ms ticks,
+each with two 5 ms physics substeps. The caller's CUDA graph is enabled; neural
+mode has no numerical fallback.
 
 The default is **256 environments**, seed 42 and **14 simulated seconds** of
 success evaluation. Timing then uses 10 additional warmup actions and 100
@@ -80,62 +87,62 @@ Physics steps/s is `num_envs * 1000 / median physics batch-action ms`.
 Rollout steps/s is `num_envs * 1000 / mean rollout batch-action ms`.
 **One step means one policy action in one environment**, not one physics substep.
 
+## What the network swap changes
+
+All checkpoint parameter names match. All tensor shapes match except the last
+scale-head layer: the older weights have six rows; the PR weights have two.
+The loader repeats the PR translation row three times and its rotation row three
+times: `[translation, translation, translation, rotation, rotation, rotation]`.
+Every other tensor is copied exactly. The checkpoint files themselves are unchanged.
+A numerical test checks the mapped network against the original PR network on
+identical inputs.
+
+The shared runtime keeps 42 inputs, width 192, three history pairs, six coordinate
+scales initialized to `1e-4`, world-wide six-coordinate gradient RMS, raw applied
+update history, and the same line search and accepted-update handling. Both choices
+compile `iterate` with `fullgraph=True, mode="max-autotune-no-cudagraphs"` and
+`commit` with `fullgraph=True`. The PR optimizer/history implementation is not
+selected by this replay.
+
+This experiment asks whether the new weights improve the existing working
+pipeline. The PR checkpoint was trained with different normalization and history
+conventions, so this controlled swap does not measure the best performance of its
+original training-matched pipeline.
+
 ## Measured 256-environment results
 
-Measured on 2026-12-02 using one RTX 5090, FP32 compiled neural inference,
-seed 42 and the defaults above. All milliseconds are **median time per policy
-action for the entire 256-environment batch**. An action advances each
-environment by 40 ms through eight 5 ms physics substeps.
+Measured on 2026-12-02 using one RTX 5090, FP32, seed 42 and the defaults
+above. Both neural rows use the same compiled optimizer, history and feature
+construction. All milliseconds are **median time per policy action for the
+entire 256-environment batch**. Each action contains eight 5 ms physics substeps.
 
-| Constraint optimizer | Iterations per physics substep | Successful / completed episodes | Physics (ms/action) | Full rollout (ms/action) | Full rollout (env-steps/s) |
+| Network weights / control | Iterations per physics substep | Successful / completed episodes | Physics (ms/action) | Full rollout (ms/action) | Full rollout (env-steps/s) |
 |---|---|---:|---:|---:|---:|
-| MuJoCo Warp | Up to 100 solver; up to 50 line-search | 406/479 (84.8%) | 7.04 | 14.57 | 19,591 |
-| Older NeIO | 10 neural updates | 78/292 (26.7%) | 33.81 | 41.78 | 6,336 |
-| Older NeIO | 30 neural updates | 203/345 (58.8%) | 87.93 | 95.76 | 2,723 |
-| Older NeIO | 60 neural updates | 309/418 (73.9%) | 169.30 | 177.41 | 1,455 |
-| PR #2 NeIO | 10 neural updates | 85/296 (28.7%) | 58.60 | 66.76 | 3,930 |
-| PR #2 NeIO | 30 neural updates | 185/324 (57.1%) | 162.26 | 170.49 | 1,519 |
-| PR #2 NeIO | 60 neural updates | 283/387 (73.1%) | 317.93 | 327.63 | 788 |
+| MuJoCo Warp | Up to 100 solver; up to 50 line-search | 416/490 (84.9%) | 7.13 | 14.62 | 19,324 |
+| Older weights; shared optimizer | 10 neural updates | 78/306 (25.5%) | 33.86 | 41.33 | 6,541 |
+| Older weights; shared optimizer | 30 neural updates | 205/335 (61.2%) | 88.02 | 95.97 | 2,720 |
+| Older weights; shared optimizer | 60 neural updates | 339/426 (79.6%) | 170.18 | 178.41 | 1,446 |
+| PR #2 weights; shared optimizer | 10 neural updates | 2/1159 (0.2%) | 35.59 | 43.52 | 5,911 |
+| PR #2 weights; shared optimizer | 30 neural updates | 89/314 (28.3%) | 85.85 | 93.45 | 2,803 |
+| PR #2 weights; shared optimizer | 60 neural updates | 96/290 (33.1%) | 167.08 | 174.01 | 1,478 |
 
 These are single-seed, short evaluations; exact success counts can vary across
 reruns. All seven runs supplied 100 valid physics timing samples with zero
 excluded actions. Full rollout includes policy inference and environment work;
-its throughput uses the mean action time, while the latency columns show medians.
-The full counts, per-variant outcomes, individual timing samples, runtime
-versions and source hashes are in [benchmark-256.json](benchmark-256.json).
+its throughput uses mean action time, while the latency columns show medians.
+The full counts, per-variant outcomes, timing samples, runtime versions,
+checkpoint hashes and shared optimizer source hashes are in
+[benchmark-256.json](benchmark-256.json).
 
-## Earlier 64-environment measurements
+## Previous pipeline measurements
 
-The original measurements, preserved in [measurements.json](measurements.json):
-
-| Constraint optimizer | Budget per physics substep | Successful / completed episodes |
-|---|---|---|
-| Older NeIO, FP32 | 60 neural updates | 89 / 111 (80.2%) |
-| PR #2 NeIO, FP32 | 60 neural updates | 68 / 96 (70.8%) |
-| MuJoCo Warp | 100 solver iterations maximum; 50 line-search iterations maximum | 99 / 118 (83.9%) |
-
-Success counts include autoresets; they are not successes divided by 64.
-First-episode successes were respectively 47/64, 39/64 and 49/64. These are
-single-seed, short evaluations. GPU reductions are nondeterministic, so reruns
-need not reproduce the exact integer counts. Elapsed time includes compilation,
-resets and diagnostics and is not a physics throughput measurement.
-
-**This is not a checkpoint-only comparison.** The policy, task, physics and
-iteration budget are shared, but the neural optimizer implementations differ:
-
-* Older `rigid_e`, training step 270000: six step-scale outputs and gradient RMS
-  over all six coordinates in each world.
-* PR `a3-adaptive-gravity`, training step 520000: two step-scale outputs
-  (translation/rotation), separate force/torque normalization by articulation or
-  object, and normalized direction history with rotation transport.
-
-Both have a three-iteration history, 42 input features and width 192. Their
-checkpoint formats and feature conventions differ; swapping only the files is
-not a valid ablation.
-
-Earlier validation of the public setup completed both 64-environment runs:
-older NeIO **78/102 (76.5%)**, PR NeIO **65/92 (70.7%)**. These rerun results are
-stored separately from the original measurements in `measurements.json`.
+The [superseded 256-environment results](benchmark-256-pipelines.json) and
+[earlier 64-environment results](measurements.json) are retained for provenance.
+They changed the optimizer/history implementation along with the weights. The
+older path compiled the whole iteration and history update, whereas the PR path
+compiled only the network. Their timing gap must not be attributed to the
+checkpoint alone. The original runner is preserved at commit
+[`765c488`](https://github.com/ooctipus/newton-neural/tree/765c488ce054654e3ade0740db054fefca045129/scripts/alphanist).
 
 ## Public source and weights
 
@@ -160,21 +167,22 @@ No `*-alphaNIST` snapshot repository is used by this setup.
 
 `benchmark.py` owns optional timing of existing graph replays and restores its
 instance instrumentation on exit. `replay.py` is the composition root: it selects
-the task, policy and optimizer and attaches the shared physics to Isaac Lab's
-solver lifecycle. `physics.py`
-owns the acceleration/body coordinate map and one common solve loop. Isaac Lab
+the task, policy and network weights and attaches the shared physics to Isaac Lab's
+solver lifecycle. `physics.py` owns the acceleration/body coordinate map and one
+common solve loop. Isaac Lab
 owns task resets and outer graph capture. Newton and MuJoCo Warp own physical
-stages. PR neural code stays in `newton_neural`; `legacy/` contains the older
-network/features/history implementation needed for the comparison. Its unused
-optimizer registry, duplicate state type, generic base hooks and unused hybrid
-inference kernels are removed.
-Neither implementation brings in a second physics loop or a VBD solver.
+stages. `legacy/` owns the common network, features and history implementation.
+Its checkpoint loader owns the two-to-six scale-head weight mapping. The replay
+always supplies this shared optimizer to the physics constructor; checkpoint
+selection changes parameters only. No second physics loop is introduced.
 
 All physics functions outside the constructor were checked to be AST-identical
 to the measured integration. The focused tests cover the physical objective's
 gradient, accepted history and rollback, absence of numerical fallback, model
-changes, graph capture and selective reset for both optimizers. Structural
-checks reject duplicate physics and duplicate optimizer protocol ownership.
+changes, graph capture and selective reset with both checkpoint choices. The
+weight-mapping test checks the new network on identical inputs. Structural checks
+reject duplicate physics, duplicate optimizer protocol ownership and conditional
+selection of a different optimizer from the checkpoint name.
 
 ```bash
 lab="$PWD/scripts/alphanist/runtime/IsaacLab"

@@ -1,4 +1,4 @@
-"""Compose the public AlphaNIST task, shared physics and a selected frozen neural optimizer."""
+"""Compose AlphaNIST and one shared neural optimizer, changing only the network weights."""
 
 import argparse
 import faulthandler
@@ -35,9 +35,15 @@ from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
 from isaaclab_newton.physics.newton_solver import solver_kwargs
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
+from legacy.network import replace_rigid_weights
 from legacy.rigid import NeIORigid as LegacyOptimizer
 from physics import SolverNeIOMuJoCo
 from rsl_rl.runners import OnPolicyRunner
+
+NEURAL_WEIGHTS = {
+    "legacy": Path(__file__).parent / "runtime/legacy.pt",
+    "pr2": ROOT / "newton_neural/_src/neio/weights/neio_rigid.pt",
+}
 
 
 class NeIOObjectiveSolver(MJWarpSolver):
@@ -51,19 +57,21 @@ class NeIOObjectiveSolver(MJWarpSolver):
         if model._has_body_variants:
             kwargs["separate_worlds"] = True
 
-        def build_legacy(solver):
-            return LegacyOptimizer(
+        def build_optimizer(solver):
+            optimizer = LegacyOptimizer(
                 solver,
-                checkpoint=str(Path(__file__).parent / "runtime/legacy.pt"),
+                checkpoint=str(NEURAL_WEIGHTS["legacy"]),
                 group_by="world",
                 history_at_step_start=self.cfg.history_at_step_start,
                 inference="compiled",
                 network_dtype=torch.float32,
             )
+            if self.cfg.solver_version == "pr2":
+                replace_rigid_weights(optimizer.network, str(NEURAL_WEIGHTS["pr2"]))
+            return optimizer
 
-        factory = build_legacy if self.cfg.solver_version == "legacy" else None
         with torch.random.fork_rng(devices=[model.device.ordinal]):
-            return self.solver_class(model, optimizer_factory=factory, **kwargs)
+            return self.solver_class(model, optimizer_factory=build_optimizer, **kwargs)
 
 
 @configclass
@@ -111,8 +119,8 @@ if args.solver != "mjwarp":
         history_at_step_start=args.history,
         solver_version=args.solver,
     )
-    if args.solver == "legacy" and args.precision != "fp32":
-        parser.error("The published legacy comparison is FP32")
+    if args.precision != "fp32":
+        parser.error("The shared-optimizer weights-only comparison uses FP32")
 if args.num_envs < 1 or args.duration_s <= 0 or args.iterations < 0 or args.benchmark_steps < 0:
     parser.error("Environment count and duration must be positive; iterations and benchmark steps must be nonnegative")
 identity = {
@@ -127,7 +135,9 @@ identity = {
     "neural_iterations_per_substep": args.iterations if args.solver != "mjwarp" else None,
     "precision": args.precision,
     "history_at_step_start": args.history,
-    "integration": f"MuJoCo Warp physics, {args.solver} constraint optimizer",
+    "comparison": "network_weights_only",
+    "integration": "MuJoCo Warp physics, "
+    + ("numerical solver" if args.solver == "mjwarp" else "shared NeIO optimizer"),
     "source_sha256": hashlib.sha256((Path(__file__).parent / "physics.py").read_bytes()).hexdigest(),
     "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     "physics_tick_dt": cfg.sim.dt,
@@ -160,12 +170,19 @@ with launch_simulation(cfg, args):
             module.__name__: module.__version__ for module in (newton, wp, mujoco, mujoco_warp, torch)
         }
         if args.solver != "mjwarp":
-            neural_checkpoint = (
-                Path(__file__).parent / "runtime/legacy.pt"
-                if args.solver == "legacy"
-                else backend.solver.rigid_optimizer.checkpoint
-            )
+            neural_checkpoint = NEURAL_WEIGHTS[args.solver]
             identity["neio_checkpoint_sha256"] = hashlib.sha256(neural_checkpoint.read_bytes()).hexdigest()
+            identity["neural_optimizer_implementation"] = "legacy.rigid.NeIORigid"
+            identity["neural_compilation"] = "iterate: fullgraph max-autotune-no-cudagraphs; commit: fullgraph"
+            identity["network_weight_mapping"] = (
+                "scale_head.2 weight/bias rows: [0,0,0,1,1,1]; all other tensors unchanged"
+                if args.solver == "pr2"
+                else "unchanged"
+            )
+            identity["optimizer_source_sha256"] = {
+                name: hashlib.sha256((Path(__file__).parent / "legacy" / name).read_bytes()).hexdigest()
+                for name in ("network.py", "learned.py", "rigid.py")
+            }
             assert not backend.solver.oracle
             identity["numerical_solver_fallback"] = False
         count = round(args.duration_s / raw.step_dt)
