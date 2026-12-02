@@ -1047,15 +1047,20 @@ def test_distance_joint_holds_a_body(test: TestSolverNeIO, device: torch.device)
     graph = solver.rigid_optimizer.graph
     test.assertEqual(int(graph.source.shape[0]), model.body_count + 2)  # one body pair in both directions
     test.assertEqual(len(set(body_objects(model)[:2].tolist())), 1)  # the two joined bodies are one object
-    steps, dt = 60, 1.0 / 240.0
-    state = _run(solver, model, steps, dt)
-    position = state.body_q.numpy()[:, :3]
-    test.assertTrue(np.isfinite(state.body_q.numpy()).all())
-    fall = top - length - position[free, 2]
-    test.assertGreater(fall, 0.25)  # the free body falls 0.31 m in this time
+    # The two boxes hang at rest at the upper limit of their joints. No forward kinematics: the default joint
+    # coordinates would put both boxes on their anchors.
+    state, other, control = model.state(), model.state(), model.control()
     anchor = np.array([0.0, 0.0, top])
-    test.assertLess(np.linalg.norm(position[upper] - anchor) - length, 0.1 * fall)
-    test.assertLess(np.linalg.norm(position[lower] - position[upper]) - length, 0.1 * fall)
+    for _ in range(60):
+        state.clear_forces()
+        solver.step(state, other, control, None, 1.0 / 240.0)
+        state, other = other, state
+        position = state.body_q.numpy()[:, :3]
+        test.assertTrue(np.isfinite(position).all())
+        # the weight stretches the joints by 0.2 mm and 0.1 mm
+        test.assertLess(abs(np.linalg.norm(position[upper] - anchor) - length), 1.0e-3)
+        test.assertLess(abs(np.linalg.norm(position[lower] - position[upper]) - length), 1.0e-3)
+    test.assertGreater(top - length - position[free, 2], 0.25)  # the free body falls 0.31 m in this time
 
 
 def test_attachment_holds_a_particle(test: TestSolverNeIO, device: torch.device) -> None:
