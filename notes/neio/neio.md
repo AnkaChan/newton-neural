@@ -186,6 +186,7 @@ The NeIO optimizers do the same. `NeIORigid` and `NeIODeformable` are objects th
 | Base class | `NeIOOptimizer` (`neio/optimizer.py:38`) | `NeuralIntrinsicOptimizer`, spelled out |
 | Construction | By the solver, `cls(solver, **options)`, from a registry of names (`neio/optimizer.py:63-68`, `neio/learned.py:44-52`) | By the user or by the solver, with no solver argument; the solver calls `bind` (`neio/optimizer.py:90-92`) |
 | Group option | `group_by` (`neio/rigid.py:97`, `neio/deformable.py:89`) | `scale_by` |
+| Group of a particle | Value `"deformable"`: one connected piece of particles, found by union-find over the triangle, tet and spring edges (`neio/deformable.py:65-110`) | Value `"object"`: one deformable object of Newton, a cloth or a volume with its particle range (`model.py:1699-1702`, `model.py:1720-1723`). Newton records one object per `add_cloth_*` and `add_soft_*` call (`builder.py:4532-4563`). An object can have several unconnected parts. |
 | History at step start | `carry` (default) (`neio/learned.py:18`) | `clear` (default). The option is temporary: it goes away after the ablation, and the chosen behaviour stays. |
 | Inference | `inference` = `compiled`, `torch`, `warp` | `precision` and `compile` of the solver. The Warp path follows after the first pull request. |
 | Weights | Training files `{config, network, ...}`, path required (`neio/network.py:255-294`) | newton-neural checkpoint format; two files inside the package are the default |
@@ -209,7 +210,10 @@ NeIORigid(
 NeIODeformable(
     *,
     checkpoint: str | os.PathLike | None = None,     # None = the deformable file of the package
-    scale_by: str = "deformable",                    # "deformable": the particles of one connected piece of cloth or volume; "world": all particles of one world
+    scale_by: str = "object",                        # the particles that share one gradient RMS and one step scale:
+                                                     #   "object": the particles of one deformable object of Newton, which is one cloth or one volume
+                                                     #             as one add_cloth_* or add_soft_* call adds it; it can have several unconnected parts
+                                                     #   "world":  all particles of one world
     history_at_step_start: str = "clear",            # as NeIORigid
 )
 
@@ -250,6 +254,15 @@ State of one optimizer, built by `bind` (`neio/learned.py:75-119`). `N` is the n
 | `lever` | `float32`, `[B, 1]` | `NeIORigid` only: length [m] that turns a torque into a force and an arc into an angle (`neio/rigid.py:60-90`). |
 | `frames` | `float32`, `[P, 3, 3]` | `NeIODeformable` only: local frame of each particle, fitted to its neighbours in every iteration (`neio/deformable.py:130-139`). |
 
+The group of a particle with `scale_by="object"` comes from the model, not from an analysis of the mesh. Newton 1.8 records each cloth as a surface and each tet body as a volume, with a particle range (experimental attributes of `Model`):
+
+| Attribute of `Model` | dtype, shape | Meaning |
+|---|---|---|
+| `surface_particle_start`, `surface_particle_end` | `int32`, `[surface_count]` | Particle range `[start, end)` of each cloth. One entry per `add_cloth_grid` or `add_cloth_mesh` call and per cloth prim of a USD import. |
+| `volume_particle_start`, `volume_particle_end` | `int32`, `[volume_count]` | Particle range `[start, end)` of each tet body. One entry per `add_soft_grid` or `add_soft_mesh` call. |
+
+Particles that no range holds have no object: `add_particle`, `add_particles`, `add_particle_grid`, and triangles, tets and springs added one by one. Their group is question 2 of 2.8. The neighbour pairs of the network do not change: they are the element edges.
+
 The checkpoint file, written by `checkpoint.write`:
 
 | Field | Type | Meaning |
@@ -265,6 +278,16 @@ The package holds two files, `neio_rigid.pt` and `neio_deformable.pt`, under `ne
 ### 2.6 Pseudo code
 
 ```
+NeIODeformable.bind(solver):                                                   # neio/deformable.py:91; once per model; here only the group of each particle
+    if scale_by == "world":
+        group = particle_world                                                 # [P]
+    else:
+        for object in the surfaces of the model, then the volumes of the model:
+            for particle in [particle_start, particle_end) of object:
+                group[particle] = index of object
+        for particle in no object:
+            group[particle] = index of its connected piece over triangle, tet and spring edges   # as today for all particles; question 2 of 2.8
+
 NeIORigid.iterate(data, clear_history):                                        # neio/rigid.py:132; returns the update [B, 6], world frame
     if clear_history:
         _apply_history_option()
@@ -309,7 +332,7 @@ _apply_history_option():                                                       #
         log_scale = initial_log_scale
 ```
 
-All names exist today: `NeIORigid.iterate` (`neio/rigid.py:132-153`), `NeIODeformable.iterate` (`neio/deformable.py:144-162`), `fit_frames` (`neio/deformable.py:130-139`), `soft_clip` and the features (`neio/network.py:24-44`), the group RMS (`neio/network.py:59`), `NeIONetwork.forward` (`neio/network.py:175-201`), `commit` (`neio/rigid.py:155-167`, `neio/deformable.py:164-168`), `_store_history` (`neio/learned.py:149-168`), `_apply_history_option` (`neio/learned.py:121-132`). For a rigid network with `rotation_unit` `"radian"` the lever is 1.
+All names exist today: `NeIODeformable.bind` and `connected_components` (`neio/deformable.py:65-110`), the object ranges of `Model` (Newton 1.8, `model.py:1699-1702`, `model.py:1720-1723`), `NeIORigid.iterate` (`neio/rigid.py:132-153`), `NeIODeformable.iterate` (`neio/deformable.py:144-162`), `fit_frames` (`neio/deformable.py:130-139`), `soft_clip` and the features (`neio/network.py:24-44`), the group RMS (`neio/network.py:59`), `NeIONetwork.forward` (`neio/network.py:175-201`), `commit` (`neio/rigid.py:155-167`, `neio/deformable.py:164-168`), `_store_history` (`neio/learned.py:149-168`), `_apply_history_option` (`neio/learned.py:121-132`). For a rigid network with `rotation_unit` `"radian"` the lever is 1.
 
 ### 2.7 Forks
 
@@ -317,6 +340,7 @@ All names exist today: `NeIORigid.iterate` (`neio/rigid.py:132-153`), `NeIODefor
 |---|---|---|---|
 | Optimizer selection | closed (Anka, 2026-12-01, chat) | Objects only; `None` and a missing `checkpoint` both mean the weights of the package. | none |
 | Name of the group option | closed (Anka, 2026-12-01, pull request) | `scale_by`. | none |
+| Group of a particle | closed for objects (Anka, 2026-12-02, pull request); open for particles in no object | `"object"`: the deformable object of Newton, not a connected piece. Particles in no object: their connected piece, as today (this draft); one group per world; an error at construction. | none |
 | History at step start | `history_at_step_start`, temporary (Anka, 2026-12-01, chat and pull request) | Default `clear`. The option is removed after the ablation. | Rerun of the demo scenes, `clear` against `carry` |
 | Where the weights live | closed (Anka, 2026-12-01, chat) | Inside the package, one rigid file and one deformable file. | none |
 | Training files | none | The retrained network arrives in the training format. A conversion function in the package (this draft); a script outside the package; the optimizer reads both formats. | none |
@@ -325,6 +349,7 @@ All names exist today: `NeIORigid.iterate` (`neio/rigid.py:132-153`), `NeIODefor
 ### 2.8 Open questions for the reviewer
 
 1. Where does the conversion from the training format live? (fork "Training files")
+2. Which group does a particle get that is in no deformable object of Newton: its connected piece, its world, or an error? (fork "Group of a particle")
 
 ## 3. The adaptive start and the terms for Newton 1.8
 
