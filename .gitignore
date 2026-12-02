@@ -47,3 +47,6 @@ MUJOCO_LOG.TXT
 *.npy
 *.npz
 /data/
+
+/scripts/alphanist/runtime/
+/scripts/alphanist/results/

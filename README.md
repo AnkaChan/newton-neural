@@ -222,3 +222,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions require a signed Contribut
 
 `newton-neural` is licensed under the [Apache License, Version 2.0](LICENSE.md). Its documentation is licensed under
 [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## AlphaNIST replay study
+
+See the [public AlphaNIST reproduction](scripts/alphanist/README.md) for the older
+and PR NeIO optimizers evaluated on shared MuJoCo Warp physics.

@@ -1,0 +1,139 @@
+{
+  "original_measurements": {
+    "legacy": {
+      "successes": 89,
+      "episodes": 111,
+      "success_rate": 0.8018018018018018,
+      "first_episode_completed": 64,
+      "first_episode_successes": 47,
+      "termination_counts": {
+        "time_out": 13,
+        "assembly_contact_force": 4,
+        "oob": 4,
+        "progress_context": 0,
+        "abnormal": 1,
+        "success": 89,
+        "solver_reset_required": 0
+      }
+    },
+    "pr2": {
+      "successes": 68,
+      "episodes": 96,
+      "success_rate": 0.7083333333333334,
+      "first_episode_completed": 64,
+      "first_episode_successes": 39,
+      "termination_counts": {
+        "time_out": 19,
+        "assembly_contact_force": 5,
+        "oob": 3,
+        "progress_context": 0,
+        "abnormal": 1,
+        "success": 68,
+        "solver_reset_required": 0
+      }
+    },
+    "mjwarp": {
+      "successes": 99,
+      "episodes": 118,
+      "success_rate": 0.8389830508474576,
+      "first_episode_completed": 64,
+      "first_episode_successes": 49,
+      "termination_counts": {
+        "time_out": 12,
+        "assembly_contact_force": 1,
+        "oob": 5,
+        "progress_context": 0,
+        "abnormal": 1,
+        "success": 99,
+        "solver_reset_required": 0
+      }
+    }
+  },
+  "settings": {
+    "duration_seconds_per_environment": 14,
+    "num_environments": 64,
+    "policy_dt_seconds": 0.04,
+    "solver_dt_seconds": 0.005,
+    "neural_iterations_per_substep": 60,
+    "network_precision": "fp32",
+    "history_at_step_start": "clear",
+    "collision_detection": "Newton",
+    "numerical_constraint_solver_fallback": false,
+    "solver_weights_modified": false,
+    "scope": "Rigid AlphaNIST checkpoint transfer, no training and no VBD physics."
+  },
+  "wandb": "https://wandb.ai/nvidia/neio-transfer/runs/4jhlcjgo",
+  "public_setup_validation": {
+    "legacy": {
+      "successes": 78,
+      "episodes": 102,
+      "success_rate": 0.7647058823529411,
+      "first_episode_completed": 64,
+      "first_episode_successes": 42,
+      "termination_counts": {
+        "time_out": 16,
+        "assembly_contact_force": 3,
+        "oob": 4,
+        "progress_context": 0,
+        "abnormal": 1,
+        "success": 78,
+        "solver_reset_required": 0
+      },
+      "dependency_versions": {
+        "newton": "1.9.0.dev0",
+        "warp": "1.17.0",
+        "mujoco": "4.0.2",
+        "mujoco_warp": "4.0.1",
+        "torch": "2.11.0+cu130"
+      },
+      "policy_sha256": "cd6247e867f2f09fc372e43af44939e5355fcc7b6ad0458c9b507cf65b1e5e64",
+      "neio_checkpoint_sha256": "cdb676341f94e5b4869535ad85fe47a621da7bd8a1bf41a83bb08d159567e427",
+      "task_revision": "1dc8a6c39e4196a978710e0e49cde832194ccd1b"
+    },
+    "pr2": {
+      "successes": 65,
+      "episodes": 92,
+      "success_rate": 0.7065217391304348,
+      "first_episode_completed": 64,
+      "first_episode_successes": 40,
+      "termination_counts": {
+        "time_out": 17,
+        "assembly_contact_force": 5,
+        "oob": 4,
+        "progress_context": 0,
+        "abnormal": 1,
+        "success": 65,
+        "solver_reset_required": 0
+      },
+      "dependency_versions": {
+        "newton": "1.9.0.dev0",
+        "warp": "1.17.0",
+        "mujoco": "4.0.2",
+        "mujoco_warp": "4.0.1",
+        "torch": "2.11.0+cu130"
+      },
+      "policy_sha256": "cd6247e867f2f09fc372e43af44939e5355fcc7b6ad0458c9b507cf65b1e5e64",
+      "neio_checkpoint_sha256": "018be4fd973a8fe57c990892014ab0604c9c2103ab4985dfccfd5947af4d7884",
+      "task_revision": "1dc8a6c39e4196a978710e0e49cde832194ccd1b"
+    }
+  },
+  "validation": {
+    "setup": "setup.sh completed from a fresh public Isaac Lab clone",
+    "runtime": "Six source/checkpoint checksums and five package versions verified",
+    "physics": "Shared objective, solve loop and projection kernels match the measured older physics",
+    "legacy": "24 numerical methods unchanged after removal of the unused hybrid path",
+    "negative_gate": "Adding the duplicate legacy optimizer protocol makes the structural test fail",
+    "source_sha256": {
+      "test_physics.py": "a284f89753eb694ba66e9624d98206d57a230e98ac1ca077855ca65ad9c3ebb8",
+      "physics.py": "2d348cd3a01f3fe46b6280c9425927cae3c49799fac9340df36dbc08804d76c5",
+      "replay.py": "0baba4d4411998370256a6f4b22c06081d6ae3adf19b8262917d90a1579a6997",
+      "check_runtime.py": "0c4df5217da3679015d75824331e75265bafde003b7f80e2fd6218d1c1f8a37b",
+      "legacy/rigid.py": "6e679c8f6be30e6830b459ccfdf0922c42ca033189f45d7c1005184142725469",
+      "legacy/learned.py": "7d4228169fa67964862086d6189855a18c325e7f7ffb28b3a899c9320a832609",
+      "legacy/network.py": "7d9eefb0c89a5f034e15675d4d8e9c78931f4e1968bcc1d5f7853edcde6cdb19",
+      "legacy/__init__.py": "27430cf2689e22334a5d5d769287531aaf365d930f9dbf109a456f4eac68529a"
+    },
+    "focused_tests": "4 tests passed; graph capture and selective reset exercised both optimizers",
+    "pre_commit": "All hooks passed for newton-neural and the Isaac Lab input branch"
+  }
+}
