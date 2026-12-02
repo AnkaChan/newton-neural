@@ -1,0 +1,1 @@
+Add `newton_neural.models.WarpInference`, which evaluates a network of linear layers, layer norms and activations with Warp kernels in IEEE float32 in place of PyTorch, and the `backend` argument of `SolverNeIO` with the value `"warp"` (`newton_neural.models.InferenceBackend`), which runs the two NeIO networks through it.

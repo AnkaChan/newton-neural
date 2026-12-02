@@ -28,6 +28,7 @@ from newton.solvers import SolverBase, SolverVBD
 
 from ..core.graph import GraphedWork
 from ..core.precision import Precision
+from ..core.warp_inference import InferenceBackend
 from ..neio import kernels as K
 from ..neio import vbd_access
 from ..neio.deformable import NeIODeformable
@@ -109,12 +110,18 @@ class SolverNeIO(SolverVBD):
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
             ``None`` is ``"tf32"``, which is ``"fp32"`` on the CPU.
         compile: Run the networks through ``torch.compile``. ``None`` is True on CUDA and False on the CPU.
+        backend: Library that evaluates the networks. ``"torch"`` (``None``): PyTorch, under ``precision`` and
+            ``compile``. ``"warp"``: Warp kernels in IEEE float32
+            (:class:`~newton_neural.models.InferenceBackend`); ``precision`` is then ``"fp32"`` and ``compile``
+            is False, and another value of either raises. The inputs of the networks, the updates and the
+            history stay PyTorch code with both.
 
     Attributes:
         rigid_optimizer: The optimizer of the bodies, or ``None`` when the solver moves no body.
         particle_optimizer: The optimizer of the particles, or ``None`` when the model has no particle.
         precision: Resolved :class:`~newton_neural.models.Precision`.
         compiled: Whether the networks run through ``torch.compile``.
+        backend: Resolved :class:`~newton_neural.models.InferenceBackend`.
     """
 
     def __init__(
@@ -149,6 +156,7 @@ class SolverNeIO(SolverVBD):
         collision_frequency_type: Mapping[SolverBase.CollisionSlot, SolverBase.CollisionFrequencyType] | None = None,
         precision: Precision | str | None = None,
         compile: bool | None = None,
+        backend: InferenceBackend | str | None = None,
     ) -> None:
         if initialization not in INITIALIZATION:
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
@@ -162,6 +170,14 @@ class SolverNeIO(SolverVBD):
         self.initialization = initialization
         self.contact_penalty = contact_penalty
         self._contact_penalty = CONTACT_PENALTY[contact_penalty]
+        self.backend = InferenceBackend("torch" if backend is None else backend)
+        if self.backend is InferenceBackend.WARP:
+            # the Warp kernels compute in IEEE float32 and are no PyTorch code
+            if precision is not None and Precision(precision) is not Precision.FP32:
+                raise ValueError(f"backend 'warp' computes in 'fp32', got precision {Precision(precision).value!r}")
+            if compile:
+                raise ValueError("backend 'warp' runs no PyTorch network, so it cannot be combined with compile=True")
+            precision, compile = Precision.FP32, False
         self.precision = Precision("tf32" if precision is None else precision)
         if self.precision is Precision.TF32 and not model.device.is_cuda:
             self.precision = Precision.FP32  # TF32 is CUDA-only
@@ -271,7 +287,7 @@ class SolverNeIO(SolverVBD):
             f"{type(self).__name__}(rigid_optimizer={self.rigid_optimizer!r}, "
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
-            f"precision={self.precision.value!r}, compiled={self.compiled})"
+            f"precision={self.precision.value!r}, compiled={self.compiled}, backend={self.backend.value!r})"
         )
 
     def _bind_optimizer(
