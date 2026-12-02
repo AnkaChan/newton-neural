@@ -28,6 +28,7 @@ for package in sorted((LAB / "source").iterdir()):
         sys.path.insert(0, str(package))
 
 import gymnasium as gym
+from benchmark import measure
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.utils import configclass, to_dict
 from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
@@ -89,7 +90,8 @@ parser.add_argument(
     type=Path,
     default=LAB / "source/isaaclab_tasks/isaaclab_tasks/contrib/nist/checkpoints/model_27000.pt",
 )
-parser.add_argument("--num_envs", type=int, default=64)
+parser.add_argument("--num_envs", type=int, default=256)
+parser.add_argument("--benchmark-steps", type=int, default=100, help="Additional timed actions; 0 disables timing")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--output", type=Path, required=True)
 add_launcher_args(parser)
@@ -111,8 +113,8 @@ if args.solver != "mjwarp":
     )
     if args.solver == "legacy" and args.precision != "fp32":
         parser.error("The published legacy comparison is FP32")
-if args.num_envs < 1 or args.duration_s <= 0 or args.iterations < 0:
-    parser.error("Environment count and duration must be positive; iterations must be nonnegative")
+if args.num_envs < 1 or args.duration_s <= 0 or args.iterations < 0 or args.benchmark_steps < 0:
+    parser.error("Environment count and duration must be positive; iterations and benchmark steps must be nonnegative")
 identity = {
     "pr": "https://github.com/newton-physics/newton-neural/pull/2",
     "repository_revision": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
@@ -127,6 +129,7 @@ identity = {
     "history_at_step_start": args.history,
     "integration": f"MuJoCo Warp physics, {args.solver} constraint optimizer",
     "source_sha256": hashlib.sha256((Path(__file__).parent / "physics.py").read_bytes()).hexdigest(),
+    "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     "physics_tick_dt": cfg.sim.dt,
     "substeps_per_tick": cfg.sim.physics.num_substeps,
     "solver_config": to_dict(cfg.sim.physics.solver_cfg),
@@ -249,7 +252,8 @@ with launch_simulation(cfg, args):
                     history.append(point)
                     result = dict(
                         identity,
-                        complete=step == count,
+                        complete=step == count and args.benchmark_steps == 0,
+                        evaluation_complete=step == count,
                         requested_duration_s=args.duration_s,
                         steps=step,
                         simulated_s_per_env=step * raw.step_dt,
@@ -274,5 +278,12 @@ with launch_simulation(cfg, args):
                         f"Progress {step}/{count}: {wins}/{episodes} successful episodes, {elapsed:.1f}s elapsed",
                         flush=True,
                     )
+        if args.benchmark_steps:
+            result["benchmark"] = measure(raw, env, policy, obs, args.benchmark_steps)
+            result["complete"] = True
+            temporary = args.output.with_suffix(".tmp")
+            temporary.write_text(json.dumps(result, indent=2, default=str))
+            temporary.replace(args.output)
+            print("Benchmark:", json.dumps(result["benchmark"], indent=2), flush=True)
     finally:
         env.close()

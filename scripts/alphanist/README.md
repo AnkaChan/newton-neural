@@ -9,52 +9,102 @@ dynamics, actuation, constraints and implicitfast integration**. NeIO replaces
 the acceleration constraint optimizer. This is an experiment using internal
 APIs of the pinned runtime; it is not the PR's native VBD solver.
 
-## Run both comparisons
+## Run the 256-environment comparison
 
 Requirements: Linux x86-64, Git with Git LFS, `uv`, `curl`, and an NVIDIA GPU and
-driver supporting CUDA 13. The local validation used an RTX 5090. Allow disk
-space for the Isaac Lab environment and assets; the first run compiles kernels
-and downloads public NVIDIA Factory scene assets.
+driver supporting CUDA 13. The measurements use an RTX 5090. The first run
+compiles kernels and downloads public NVIDIA Factory scene assets.
 
 ```bash
 git clone --branch codex/alphanist-neio-replay https://github.com/ooctipus/newton-neural.git
 cd newton-neural
 bash scripts/alphanist/setup.sh
-CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh all
 ```
 
-Change `CUDA_VISIBLE_DEVICES` to select the physical GPU. Setup creates a dedicated
+For an existing clone, run `git pull --ff-only` first. Change
+`CUDA_VISIBLE_DEVICES` to select the physical GPU. Setup creates a dedicated
 environment under `scripts/alphanist/runtime/IsaacLab`; it does not need GitHub
-authentication. It installs this checkout without upgrading the physics packages.
-Do not run `uv sync` at the newton-neural root for this experiment.
+authentication. Do not run `uv sync` at the newton-neural root for this experiment.
 
-Results and console logs are written to `scripts/alphanist/results/legacy.*` and
-`pr2.*`. Each JSON includes successes, completed episodes, first episodes,
-per-variant results, termination counts, checkpoint hashes and runtime versions.
-`run.sh` checks the policy, neural weights and physics source hashes first.
-
-Both runs use 64 environments, seed 42, 14 seconds of simulated time per
-environment, FP32 network inference, and **60 neural updates per physics
-substep**. An action spans 40 ms: four 10 ms ticks, each with two 5 ms substeps.
-History is cleared at each substep. Compilation and the caller's CUDA graph are
-enabled. Numerical fallback is disabled; the shared physics retains its
-bilateral preconditioner, warmstart, line search and best-iterate selection.
-
-To select a different budget or run the numerical control:
+Each configuration can also be run individually:
 
 ```bash
-lab="$PWD/scripts/alphanist/runtime/IsaacLab"
-CUDA_VISIBLE_DEVICES=0 uv run --no-project --python "$lab/.venv/bin/python" python \
-  scripts/alphanist/replay.py --isaaclab "$lab" --solver pr2 --iterations 30 \
-  --num_envs 64 --duration-s 14 --output scripts/alphanist/results/pr2-30.json \
-  presets=newton_mjwarp env.sim.physics.num_substeps=2 visualizer=none
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh mjwarp
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh legacy 10
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh legacy 30
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh legacy 60
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh pr2 10
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh pr2 30
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh pr2 60
 ```
 
-Use `--solver legacy` for the older optimizer, or `--solver mjwarp` for the
-numerical control, which uses **100 maximum solver iterations and 50 maximum
-line-search iterations**. `--iterations` only affects neural mode.
+`legacy` selects older NeIO; `pr2` selects new NeIO. The numerical control uses
+**100 maximum MuJoCo Warp solver iterations and 50 maximum line-search
+iterations**. The neural number is **network updates per physics substep**.
+Both neural implementations use FP32, compiled inference, clear history and
+identical physics. One 40 ms policy action has four 10 ms ticks, each with two
+5 ms physics substeps. The caller's CUDA graph is enabled; neural mode has no
+numerical fallback.
 
-## Measured success and interpretation
+The default is **256 environments**, seed 42 and **14 simulated seconds** of
+success evaluation. Timing then uses 10 additional warmup actions and 100
+measured actions. Those additional actions do not enter the success counts.
+Success rate is successful episodes divided by completed episodes, including
+autoresets; unfinished episodes at the end of the window are excluded. The JSON
+also records first-episode outcomes for all 256 environments.
+Override the defaults after the solver selection, for example:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh pr2 30 --num_envs 512 --duration-s 28
+CUDA_VISIBLE_DEVICES=0 bash scripts/alphanist/run.sh all --benchmark-steps 200
+```
+
+Use `--benchmark-steps 0` to evaluate success without speed measurement. Omitting
+`all` also runs all seven configurations. Outputs are
+`scripts/alphanist/results/mjwarp.json`, `legacy-{10,30,60}.json` and
+`pr2-{10,30,60}.json`, with matching console logs. Rerunning a configuration
+replaces that configuration's output. JSON includes counts, per-variant
+outcomes, timing samples, runtime versions and source/checkpoint hashes.
+
+Physics time is the sum of CUDA-event times around the four existing physics
+graph replays per policy action, measured over the **entire environment batch**.
+It includes collision, solving, integration and graph-contained actuator/sensor
+work. It excludes policy inference, observations, rewards and resets outside
+those graphs. Actions requiring recapture or extra graph replays are excluded
+from physics statistics, with exclusion counts reported. Rollout wall time
+includes policy inference, environment stepping and resets, with synchronization
+at each action. Both measurements exclude compilation and warmup.
+
+Physics steps/s is `num_envs * 1000 / median physics batch-action ms`.
+Rollout steps/s is `num_envs * 1000 / mean rollout batch-action ms`.
+**One step means one policy action in one environment**, not one physics substep.
+
+## Measured 256-environment results
+
+Measured on 2026-12-02 using one RTX 5090, FP32 compiled neural inference,
+seed 42 and the defaults above. All milliseconds are **median time per policy
+action for the entire 256-environment batch**. An action advances each
+environment by 40 ms through eight 5 ms physics substeps.
+
+| Constraint optimizer | Iterations per physics substep | Successful / completed episodes | Physics (ms/action) | Full rollout (ms/action) | Full rollout (env-steps/s) |
+|---|---|---:|---:|---:|---:|
+| MuJoCo Warp | Up to 100 solver; up to 50 line-search | 406/479 (84.8%) | 7.04 | 14.57 | 19,591 |
+| Older NeIO | 10 neural updates | 78/292 (26.7%) | 33.81 | 41.78 | 6,336 |
+| Older NeIO | 30 neural updates | 203/345 (58.8%) | 87.93 | 95.76 | 2,723 |
+| Older NeIO | 60 neural updates | 309/418 (73.9%) | 169.30 | 177.41 | 1,455 |
+| PR #2 NeIO | 10 neural updates | 85/296 (28.7%) | 58.60 | 66.76 | 3,930 |
+| PR #2 NeIO | 30 neural updates | 185/324 (57.1%) | 162.26 | 170.49 | 1,519 |
+| PR #2 NeIO | 60 neural updates | 283/387 (73.1%) | 317.93 | 327.63 | 788 |
+
+These are single-seed, short evaluations; exact success counts can vary across
+reruns. All seven runs supplied 100 valid physics timing samples with zero
+excluded actions. Full rollout includes policy inference and environment work;
+its throughput uses the mean action time, while the latency columns show medians.
+The full counts, per-variant outcomes, individual timing samples, runtime
+versions and source hashes are in [benchmark-256.json](benchmark-256.json).
+
+## Earlier 64-environment measurements
 
 The original measurements, preserved in [measurements.json](measurements.json):
 
@@ -83,7 +133,7 @@ Both have a three-iteration history, 42 input features and width 192. Their
 checkpoint formats and feature conventions differ; swapping only the files is
 not a valid ablation.
 
-Fresh validation of the public setup and `run.sh` completed both full runs:
+Earlier validation of the public setup completed both 64-environment runs:
 older NeIO **78/102 (76.5%)**, PR NeIO **65/92 (70.7%)**. These rerun results are
 stored separately from the original measurements in `measurements.json`.
 
@@ -108,8 +158,10 @@ No `*-alphaNIST` snapshot repository is used by this setup.
 
 ## Ownership and validation
 
-`replay.py` is the composition root: it selects the task, policy and optimizer
-and attaches the shared physics to Isaac Lab's solver lifecycle. `physics.py`
+`benchmark.py` owns optional timing of existing graph replays and restores its
+instance instrumentation on exit. `replay.py` is the composition root: it selects
+the task, policy and optimizer and attaches the shared physics to Isaac Lab's
+solver lifecycle. `physics.py`
 owns the acceleration/body coordinate map and one common solve loop. Isaac Lab
 owns task resets and outer graph capture. Newton and MuJoCo Warp own physical
 stages. PR neural code stays in `newton_neural`; `legacy/` contains the older
