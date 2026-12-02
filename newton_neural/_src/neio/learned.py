@@ -8,6 +8,10 @@ precision and the compile option of their solver, and keep a history per node: t
 last ``history_window`` iterations and the logarithm of the step scale of each normalisation group. This module
 holds that shared part, the option for the history at the start of a step, and the history reset of a group with a
 value that is not finite.
+
+Only the network runs in PyTorch. The history and the buffers around the network are PyTorch tensors with a Warp
+view of the same memory (``_wp_...``); the kernels of :mod:`~newton_neural._src.neio.optimizer_kernels` read and
+write them.
 """
 
 from __future__ import annotations
@@ -25,7 +29,8 @@ from torch import Tensor, nn
 from ..core import checkpoint as checkpoint_file
 from ..core.compilation import with_own_code
 from ..core.precision import AUTOCAST_DTYPES, SWITCH_LOCK, TOLERANCES, Float32Products, Precision
-from .network import Graph, NeIONetwork, group_rms
+from . import optimizer_kernels as OK
+from .network import Graph, NeIONetwork
 from .optimizer import NeuralIntrinsicOptimizer
 
 if TYPE_CHECKING:
@@ -144,9 +149,11 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
         self._deployed_call = forward
         self._checked = False
 
-    def _network(self, features: Tensor) -> tuple[Tensor, Tensor]:
-        """(direction [N, V], new log step scale [G, S]) of the deployed network for the node inputs."""
+    def _network(self) -> wp.array2d[float]:
+        """Run the deployed network on the node inputs ``_features``. Return a Warp view of its direction [N, V]
+        and keep its new log step scale [G, S] in ``_new_log_scale`` with the view ``_wp_new_log_scale``."""
         graph = self.graph
+        features = self._features
         inputs = (
             features,
             graph.source,
@@ -164,7 +171,9 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
         if not self._checked:
             self._check(inputs, outputs)
             self._checked = True
-        return outputs
+        direction, self._new_log_scale = outputs
+        self._wp_new_log_scale = wp.from_torch(self._new_log_scale, requires_grad=False)
+        return wp.from_torch(direction, requires_grad=False)
 
     def _check(self, inputs: tuple[Tensor, ...], outputs: tuple[Tensor, Tensor]) -> None:
         """Validate the first deployed call against the eager network in IEEE float32. It reads back to the
@@ -225,48 +234,72 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
                 if window > 1
                 else None
             )
-            self._gradient = torch.zeros_like(self.last_gradient)
+            self._features = torch.zeros(node_count, self.network.input_size, dtype=torch.float32, device=device)
+            self._proposed = torch.zeros_like(self.last_gradient)
             self._new_log_scale = self.log_scale.clone()
+        # Warp views of the tensors above: the same memory
+        self._device = self.solver.model.device
+        self._wp_last_gradient = wp.from_torch(self.last_gradient, requires_grad=False)
+        self._wp_last_update = wp.from_torch(self.last_update, requires_grad=False)
+        self._wp_older = (
+            wp.from_torch(self.older, requires_grad=False)
+            if self.older is not None
+            else wp.zeros((node_count, 0), dtype=float, device=self._device)
+        )
+        self._wp_log_scale = wp.from_torch(self.log_scale, requires_grad=False)
+        self._wp_initial_log_scale = wp.from_torch(self.initial_log_scale, requires_grad=False)
+        self._wp_features = wp.from_torch(self._features, requires_grad=False)
+        self._wp_proposed = wp.from_torch(self._proposed, requires_grad=False)
+        self._wp_new_log_scale = wp.from_torch(self._new_log_scale, requires_grad=False)
+        # arrays that only the kernels use
+        graph = self.graph
+        self._gradient = wp.zeros((node_count, vector), dtype=float, device=self._device)
+        self._group = wp.array(graph.group.cpu().numpy(), dtype=wp.int32, device=self._device)
+        self._free = wp.array(graph.free.cpu().numpy(), dtype=wp.bool, device=self._device)
+        self._node_world = wp.array(self.node_world.cpu().numpy(), dtype=wp.int32, device=self._device)
+        self._group_flag = wp.zeros(graph.group_count, dtype=wp.int32, device=self._device)
+
+    def _launch(self, kernel: wp.Kernel, dim: int, inputs: list[Any], outputs: list[Any]) -> None:
+        wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self._device)
 
     # ----------------------------------------------------------------------------------------------- history
     def _apply_history_option(self) -> None:
         """Apply ``history_at_step_start``; called at the first iteration of a step."""
         if self.history_at_step_start == "carry":
             return
-        self.last_gradient.zero_()
-        self.last_update.zero_()
-        if self.older is not None:
-            self.older.zero_()
+        self._clear_stored_vectors()
         if self.history_at_step_start == "clear":
-            self.log_scale.copy_(self.initial_log_scale)
+            wp.copy(self._wp_log_scale, self._wp_initial_log_scale)
 
-    def _gradient_rms(self, gradient: Tensor) -> Tensor:
-        """RMS of the gradient over the free coordinates of each node's group, per node [N, 1]."""
+    def _clear_stored_vectors(self) -> None:
+        self._wp_last_gradient.zero_()
+        self._wp_last_update.zero_()
+        self._wp_older.zero_()
+
+    def _store_history(self, update: wp.array2d[float]) -> None:
+        """Store the gradient of this iteration and ``update`` [N, V] in the history; a group with a value that is
+        not finite gets the start history. No host read."""
         graph = self.graph
-        return group_rms(gradient, graph.free_count, graph.group)[graph.group, None]
-
-    def _store_history(self, gradient: Tensor, update: Tensor, proposed: Tensor) -> None:
-        """Store the history after an iteration; a group with a value that is not finite gets the start history.
-
-        ``proposed`` is the update the optimizer returned: the solver zeroes its rows that are not finite, so the
-        applied ``update`` no longer shows them. One segment reduction and masked writes; no host read.
-        """
-        graph = self.graph
-        new_scale = self._new_log_scale
-        bad_node = ~(
-            torch.isfinite(gradient).all(-1) & torch.isfinite(update).all(-1) & torch.isfinite(proposed).all(-1)
+        flag = self._group_flag
+        self._launch(OK.start_history_check, graph.group_count, [self._wp_new_log_scale], [flag])
+        self._launch(
+            OK.flag_history_not_finite,
+            graph.node_count,
+            [self._gradient, update, self._wp_proposed, self._group],
+            [flag],
         )
-        bad_group = torch.zeros(graph.group_count, dtype=torch.float32, device=bad_node.device)
-        bad_group = bad_group.index_add_(0, graph.group, bad_node.to(torch.float32)) > 0
-        bad_group = bad_group | ~torch.isfinite(new_scale).all(-1)
-        bad_rows = bad_group[graph.group][:, None]
-        if self.older is not None:
-            # the last pair moves in, the oldest pair drops out
-            shifted = torch.cat((self.last_gradient, self.last_update, self.older), -1)[:, : self.older.shape[1]]
-            self.older.copy_(torch.where(bad_rows, torch.zeros_like(shifted), shifted))
-        self.last_gradient.copy_(torch.where(bad_rows, torch.zeros_like(gradient), gradient))
-        self.last_update.copy_(torch.where(bad_rows, torch.zeros_like(update), update))
-        self.log_scale.copy_(torch.where(bad_group[:, None], self.initial_log_scale, new_scale))
+        self._launch(
+            OK.store_history,
+            graph.node_count,
+            [self._gradient, update, self._group, flag],
+            [self._wp_last_gradient, self._wp_last_update, self._wp_older],
+        )
+        self._launch(
+            OK.store_log_scale,
+            graph.group_count,
+            [self._wp_new_log_scale, self._wp_initial_log_scale, flag],
+            [self._wp_log_scale],
+        )
 
     def reset(self, world_mask: wp.array[wp.bool] | None) -> None:
         """Give the groups of the masked worlds their start history."""
@@ -274,21 +307,19 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
             return
         graph = self.graph
         if world_mask is None or int(world_mask.shape[0]) == 0:
-            nodes = torch.ones(graph.node_count, dtype=torch.bool, device=graph.group.device)
-        else:
-            mask = wp.to_torch(world_mask).bool() if not torch.is_tensor(world_mask) else world_mask.bool()
-            slot = torch.where(
-                self.node_world < 0, torch.full_like(self.node_world, mask.shape[0] - 1), self.node_world
-            )
-            nodes = mask[slot.clamp(max=int(mask.shape[0]) - 1)]
-        groups = torch.zeros(graph.group_count, dtype=torch.float32, device=nodes.device)
-        groups = groups.index_add_(0, graph.group, nodes.to(torch.float32)) > 0
-        rows = groups[graph.group][:, None]
-        self.last_gradient.masked_fill_(rows, 0.0)
-        self.last_update.masked_fill_(rows, 0.0)
-        if self.older is not None:
-            self.older.masked_fill_(rows, 0.0)
-        self.log_scale.copy_(torch.where(groups[:, None], self.initial_log_scale, self.log_scale))
+            self._clear_stored_vectors()
+            wp.copy(self._wp_log_scale, self._wp_initial_log_scale)
+            return
+        flag = self._group_flag
+        flag.zero_()
+        self._launch(OK.flag_groups_of_worlds, graph.node_count, [world_mask, self._node_world, self._group], [flag])
+        self._launch(
+            OK.reset_history,
+            graph.node_count,
+            [self._group, flag],
+            [self._wp_last_gradient, self._wp_last_update, self._wp_older],
+        )
+        self._launch(OK.reset_log_scale, graph.group_count, [self._wp_initial_log_scale, flag], [self._wp_log_scale])
 
 
 def _with_linear_dtype(network: NeIONetwork, dtype: torch.dtype) -> NeIONetwork:

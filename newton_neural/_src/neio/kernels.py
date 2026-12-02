@@ -478,6 +478,83 @@ def body_pose_change(
     applied[b, 5] = w[2]
 
 
+@wp.kernel
+def filter_body_update(
+    update: wp.array2d[float],  # [B, 6]: the update of the optimizer
+    body_inv_mass: wp.array[float],
+    # output
+    body_update: wp.array2d[float],
+):
+    """The update that the solver applies: zero on a kinematic body and on a row that is not finite."""
+    b = wp.tid()
+    finite = int(1)
+    for c in range(6):
+        if not wp.isfinite(update[b, c]):
+            finite = 0
+    for c in range(6):
+        if finite == 1 and body_inv_mass[b] > 0.0:
+            body_update[b, c] = update[b, c]
+        else:
+            body_update[b, c] = 0.0
+
+
+@wp.kernel
+def keep_update_without_truncation(
+    body_truncation_ts: wp.array[float],
+    body_update: wp.array2d[float],
+    # in/out
+    applied: wp.array2d[float],  # [B, 6]: the pose change of the iteration
+):
+    """A body that the truncation did not shorten keeps its update bit for bit; the optimizer history then keeps the
+    exact body-frame step."""
+    b = wp.tid()
+    if body_truncation_ts[b] < 1.0:
+        return
+    for c in range(6):
+        applied[b, c] = body_update[b, c]
+
+
+@wp.kernel
+def filter_particle_update(
+    update: wp.array[wp.vec3],  # the update of the optimizer
+    particle_flags: wp.array[wp.int32],
+    particle_mass: wp.array[float],
+    # output
+    particle_update: wp.array[wp.vec3],
+):
+    """The update that the solver applies: zero on a kinematic particle and on a row that is not finite."""
+    p = wp.tid()
+    value = update[p]
+    keep = (particle_flags[p] & ParticleFlags.ACTIVE) != 0 and particle_mass[p] > 0.0
+    if keep and wp.isfinite(value[0]) and wp.isfinite(value[1]) and wp.isfinite(value[2]):
+        particle_update[p] = value
+    else:
+        particle_update[p] = wp.vec3(0.0)
+
+
+@wp.kernel
+def add_particle_update(
+    particle_update: wp.array[wp.vec3],
+    # in/out
+    particle_displacements: wp.array[wp.vec3],
+):
+    """Add the update of this iteration to the displacement of the step."""
+    p = wp.tid()
+    particle_displacements[p] = particle_displacements[p] + particle_update[p]
+
+
+@wp.kernel
+def particle_position_change(
+    particle_q_before: wp.array[wp.vec3],
+    particle_q: wp.array[wp.vec3],
+    # output
+    applied: wp.array[wp.vec3],
+):
+    """The position change of one iteration."""
+    p = wp.tid()
+    applied[p] = particle_q[p] - particle_q_before[p]
+
+
 # ----------------------------------------------------------------------------------------- start of the iterate
 @wp.kernel
 def set_velocity_only_particle_start(

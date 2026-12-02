@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""``NeIONetwork``: the trained network of both NeIO optimizers, with its node graph and its input features.
+"""``NeIONetwork``: the trained network of both NeIO optimizers, with its node graph.
 
 One module serves NeIO rigid (6 + 12 ``history_window`` inputs, width 192, 6 outputs, two step scales: translation
 and rotation) and NeIO deformable (9 inputs, width 96, 3 outputs, one step scale). Its parameter names are the keys
@@ -21,57 +21,13 @@ from torch import nn
 Tensor = torch.Tensor
 
 SOFT_CLIP = 10.0
-
-
-def soft_clip(value: Tensor) -> Tensor:
-    """``10 tanh(x / 10)`` per coordinate: the smooth limit on every network input."""
-    return SOFT_CLIP * torch.tanh(value / SOFT_CLIP)
-
-
-def history_features(
-    gradient: Tensor, last_gradient: Tensor, last_update: Tensor, older: Tensor | None, rms: Tensor
-) -> Tensor:
-    """Node inputs of NeIO rigid: the gradient, then the (gradient, direction) pairs of the last ``history_window``
-    iterations, newest first. Every gradient is divided by the RMS of the current gradient ``rms`` [N, V]; a stored
-    direction is the output of the direction head and has no unit, so nothing divides it. Every channel is
-    soft-clipped.
-
-    ``older`` [N, 2 V (history_window - 1)] holds the pairs before the last pair, newest first; None for window 1.
-    """
-    vector = gradient.shape[-1]
-    channels = [soft_clip(gradient / rms), soft_clip(last_gradient / rms), soft_clip(last_update)]
-    if older is not None:
-        for start in range(0, older.shape[-1], 2 * vector):
-            channels.append(soft_clip(older[:, start : start + vector] / rms))
-            channels.append(soft_clip(older[:, start + vector : start + 2 * vector]))
-    return torch.cat(channels, -1)
+"""Every network input ``x`` is limited smoothly to ``SOFT_CLIP tanh(x / SOFT_CLIP)``."""
 
 
 def group_sum(value: Tensor, group: Tensor, group_count: int) -> Tensor:
     """Sum of the rows of ``value`` [N, ...] per group -> [G, ...]; one scatter-add."""
     out = torch.zeros((group_count, *value.shape[1:]), dtype=value.dtype, device=value.device)
     return out.index_add_(0, group, value)
-
-
-def group_amax(value: Tensor, group: Tensor, group_count: int) -> Tensor:
-    """Maximum of ``value`` [N] (>= 0) per group -> [G]; an empty group gives 0."""
-    out = torch.zeros(group_count, dtype=value.dtype, device=value.device)
-    return out.scatter_reduce_(0, group, value, "amax", include_self=True)
-
-
-def group_rms(gradient: Tensor, free_count: Tensor, group: Tensor) -> Tensor:
-    """RMS of ``gradient`` [N, V] over the free coordinates of each group -> [G].
-
-    ``gradient`` is zero on the kinematic rows; ``free_count`` [G] is the number of free nodes per group. The peak
-    scaling keeps the squares in range for float32, as the feature code of the training does.
-    """
-    group_count = int(free_count.shape[0])
-    tiny = torch.finfo(gradient.dtype).tiny
-    peak = group_amax(gradient.abs().amax(-1), group, group_count)
-    scaled = gradient / torch.where(peak > 0, peak, torch.ones_like(peak))[group, None]
-    count = (free_count.to(gradient.dtype) * gradient.shape[-1]).clamp_min(1)
-    mean_square = group_sum(scaled.square().sum(-1), group, group_count) / count
-    return (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)
 
 
 class Graph:

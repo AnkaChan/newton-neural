@@ -19,9 +19,9 @@ import warp as wp
 from newton import ParticleFlags
 from torch import Tensor
 
+from . import optimizer_kernels as OK
 from .kernels import fit_local_frames
 from .learned import LearnedOptimizer
-from .network import soft_clip
 from .optimizer import NeIOStateData
 from .rigid import _check_closed_settings
 
@@ -164,6 +164,12 @@ class NeIODeformable(LearnedOptimizer):
         self._wp_rest_edge = wp.from_torch(self.rest_edge, dtype=wp.vec3)
         self._wp_rest_frame = wp.from_torch(self.rest_frame, dtype=wp.mat33)
         self._wp_frames = wp.from_torch(self.frames, dtype=wp.mat33)
+        # arrays that only the kernels use
+        self._free_count = wp.array(graph.free_count.cpu().numpy(), dtype=float, device=self._device)
+        # largest magnitude and sum of the scaled squares of the gradient per group, [G, 1]
+        self._peak = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
+        self._scaled_squares = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
+        self._update = wp.zeros((count, 3), dtype=float, device=self._device)  # the update that the history stores
 
     def fit_frames(self, particle_q: wp.array[wp.vec3]) -> Tensor:
         """Frames ``F`` [P, 3, 3] (columns: two tangents, normal) at the positions ``particle_q``."""
@@ -177,28 +183,59 @@ class NeIODeformable(LearnedOptimizer):
         return self.frames
 
     def initialize(self, data: NeIOStateData) -> None:
-        """Keep a Warp view of the iterate of this step for the frame fit."""
-        self._wp_particle_q = wp.from_torch(data.particle_q, dtype=wp.vec3)
+        """Keep Warp views of the iterate and of the forces of this step."""
+        self._wp_particle_q = wp.from_torch(data.particle_q, dtype=wp.vec3, requires_grad=False)
+        self._particle_forces = wp.from_torch(data.particle_forces, dtype=wp.vec3, requires_grad=False)
 
     def iterate(self, data: NeIOStateData, clear_history: bool) -> Tensor:
-        """Return the update of the particles [P, 3] [m], world frame."""
+        """Return the update of the particles [P, 3] [m], world frame. The tensor is a buffer of the optimizer;
+        the next call writes it again."""
         if clear_history:
             self._apply_history_option()
-        graph = self.graph
-        gradient = (-data.particle_forces).masked_fill(self.kinematic[:, None], 0.0)
-        frames = self.fit_frames(self._wp_particle_q)
-        rms = self._gradient_rms(gradient)
-        scale = self.log_scale.exp()[graph.group]  # [P, 1]: one step scale per group
-        world = torch.stack((gradient / rms, self.last_gradient / rms, self.last_update), 1)  # [P, 3 vectors, 3]
-        local = torch.einsum("nij,nki->nkj", frames, world)  # F^T v
-        local = torch.cat((local[:, :2], local[:, 2:] / scale[:, None, :]), 1)
-        features = soft_clip(local).flatten(1)
-        direction, self._new_log_scale = self._network(features)
-        step = self._new_log_scale.exp()[graph.group] * direction
-        self._gradient = gradient
-        self._proposed = torch.einsum("nij,nj->ni", frames, step).masked_fill(self.kinematic[:, None], 0.0)
+        count = self.graph.node_count
+        self._peak.zero_()
+        self._scaled_squares.zero_()
+        self._launch(
+            OK.evaluate_particle_gradient,
+            count,
+            [self._particle_forces, self._free, self._group],
+            [self._gradient, self._peak],
+        )
+        self._launch(
+            OK.accumulate_scaled_squares, count, [self._gradient, self._group, self._peak], [self._scaled_squares]
+        )
+        self.fit_frames(self._wp_particle_q)
+        self._launch(
+            OK.evaluate_particle_features,
+            count,
+            [
+                self._gradient,
+                self._wp_last_gradient,
+                self._wp_last_update,
+                self._wp_frames,
+                self._group,
+                self._peak,
+                self._scaled_squares,
+                self._free_count,
+                self._wp_log_scale,
+            ],
+            [self._wp_features],
+        )
+        network_direction = self._network()
+        self._launch(
+            OK.evaluate_particle_update,
+            count,
+            [network_direction, self._wp_new_log_scale, self._wp_frames, self._free, self._group],
+            [self._wp_proposed],
+        )
         return self._proposed
 
     def commit(self, applied: Tensor) -> None:
         """Store the applied update in the history, in the world frame."""
-        self._store_history(self._gradient, applied.masked_fill(self.kinematic[:, None], 0.0), self._proposed)
+        self._launch(
+            OK.mask_kinematic_update,
+            self.graph.node_count,
+            [wp.from_torch(applied, requires_grad=False), self._free],
+            [self._update],
+        )
+        self._store_history(self._update)
