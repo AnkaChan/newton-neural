@@ -9,7 +9,8 @@ Model families, the ``NeRDBase`` interface, tensor-level stepping, and inference
 ``FlashNeRD`` is the built-in forward-dynamics family, with ``ContactInjection`` selecting where contact codes enter
 its network. ``NeRDBase`` defines the family-agnostic interface for loading checkpoints and implementing custom
 families. ``NeRDStepper`` executes compiled single-frame inference directly on tensors, and ``Precision`` enumerates
-deployment numeric modes (``fp32``, ``tf32``, ``fp16``, ``bf16``).
+deployment numeric modes (``fp32``, ``tf32``, ``fp16``, ``bf16``). ``WarpInference`` evaluates a network of linear
+layers with Warp kernels in place of PyTorch, and ``InferenceBackend`` names the two libraries.
 
 .. experimental::
 
@@ -24,6 +25,8 @@ deployment numeric modes (``fp32``, ``tf32``, ``fp16``, ``bf16``).
 
    ContactInjection
    FlashNeRD
+   InferenceBackend
    NeRDBase
    NeRDStepper
    Precision
+   WarpInference

@@ -16,7 +16,10 @@ import math
 from typing import Any
 
 import torch
+import warp as wp
 from torch import nn
+
+from ..core.warp_inference import WarpInference
 
 Tensor = torch.Tensor
 
@@ -218,3 +221,62 @@ class NeIONetwork(nn.Module):
         pooled = pooled.index_add_(0, group, hidden) * inv_group_size
         controller = 2.0 * torch.tanh(self.scale_head(pooled).float() / 2.0) - 1.0
         return direction, log_scale + controller.to(log_scale.dtype)
+
+
+@wp.kernel(enable_backward=False)
+def add_scale_controller(head: wp.array2d[float], log_scale: wp.array2d[float], new_log_scale: wp.array2d[float]):
+    """``new_log_scale = log_scale + 2 tanh(head / 2) - 1``; one thread per step scale."""
+    i, j = wp.tid()
+    new_log_scale[i, j] = log_scale[i, j] + (2.0 * wp.tanh(head[i, j] * 0.5) - 1.0)
+
+
+def record_warp_inference(
+    network: NeIONetwork, graph: Graph, log_scale: Tensor, new_log_scale: Tensor
+) -> tuple[WarpInference, Tensor, Tensor]:
+    """Record :meth:`NeIONetwork.forward` on ``graph`` as Warp launches.
+
+    A run of the returned evaluation reads ``features`` and ``log_scale`` and writes ``direction`` and
+    ``new_log_scale``. The four tensors and the parameters of ``network`` are read and written in place.
+
+    Args:
+        network: The network, in float32 on the device of ``graph``.
+        graph: Node graph and groups of the model.
+        log_scale: Logarithm of the step scales of the groups, shape [G, S]; an input of every run.
+        new_log_scale: Output of every run, shape [G, S].
+
+    Returns:
+        The evaluation, its input ``features`` [N, input_size] and its output ``direction`` [N, V] in (-1, 1).
+    """
+    device = graph.group.device
+    inference = WarpInference(wp.device_from_torch(device))
+    features = torch.zeros(graph.node_count, network.input_size, dtype=torch.float32, device=device)
+    row_ptr = inference.view(graph.row_ptr.to(torch.int32))
+    source = inference.view(graph.source.to(torch.int32))
+    inv_degree = inference.view(graph.inv_degree)
+
+    hidden = inference.sequential(inference.view(features), network.input_encoder)
+    for block in network.blocks:
+        mean = inference.segment_mean(inference.layer_norm(hidden, block.norm1), row_ptr, source, inv_degree)
+        hidden = inference.linear(mean, block.projection, skip=hidden)
+        wide = inference.linear(inference.layer_norm(hidden, block.norm2), block.mlp[0], block.mlp[1])
+        hidden = inference.linear(wide, block.mlp[2], skip=hidden)
+    hidden = inference.layer_norm(hidden, network.output_norm)
+    direction = inference.linear(
+        inference.linear(hidden, network.direction_head[0], network.direction_head[1]),
+        network.direction_head[2],
+        nn.Tanh(),
+    )
+    # the nodes of each group, one group after the other: the segments of the pooled mean
+    order = torch.argsort(graph.group, stable=True)
+    count = torch.bincount(graph.group, minlength=graph.group_count)
+    offsets = torch.cat((count.new_zeros(1), count.cumsum(0)))
+    pooled = inference.segment_mean(
+        hidden,
+        inference.view(offsets.to(torch.int32)),
+        inference.view(order.to(torch.int32)),
+        inference.view(graph.inv_group_size),
+        shared=True,
+    )
+    head = inference.sequential(pooled, network.scale_head)
+    inference.launch(add_scale_controller, head.shape, [head, inference.view(log_scale), inference.view(new_log_scale)])
+    return inference, features, wp.to_torch(direction)

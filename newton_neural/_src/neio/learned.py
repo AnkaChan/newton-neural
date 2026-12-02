@@ -25,7 +25,8 @@ from torch import Tensor, nn
 from ..core import checkpoint as checkpoint_file
 from ..core.compilation import with_own_code
 from ..core.precision import AUTOCAST_DTYPES, SWITCH_LOCK, TOLERANCES, Float32Products, Precision
-from .network import Graph, NeIONetwork, group_rms
+from ..core.warp_inference import InferenceBackend
+from .network import Graph, NeIONetwork, group_rms, record_warp_inference
 from .optimizer import NeuralIntrinsicOptimizer
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
         self.graph: Graph | None = None
         self.precision = Precision.FP32
         self.compiled = False
+        self.backend = InferenceBackend.TORCH
         self._deployed_call = None  # the network call under the precision and compile option; set by _deploy
         self._checked = False
 
@@ -123,6 +125,11 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
         self.network.to(device)
         self.precision = solver.precision
         self.compiled = solver.compiled
+        self.backend = solver.backend
+        self._checked = False
+        if self.backend is InferenceBackend.WARP:
+            self._deployed_call = None  # recorded by _set_graph: the launches depend on the graph of the model
+            return
         dtype = AUTOCAST_DTYPES.get(self.precision)
         deployed = self.network if dtype is None else _with_linear_dtype(self.network, dtype)
         device_type = device.type
@@ -227,6 +234,23 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
             )
             self._gradient = torch.zeros_like(self.last_gradient)
             self._new_log_scale = self.log_scale.clone()
+            if self.backend is InferenceBackend.WARP:
+                self._deployed_call = self._record_warp_call()
+
+    def _record_warp_call(self) -> Any:
+        """The network call of the Warp backend, with the arguments of the PyTorch call. It reads the graph, the
+        step scales and the weights that it was recorded with, and returns the same two tensors in every call."""
+        inference, features, direction = record_warp_inference(
+            self.network, self.graph, self.log_scale, self._new_log_scale
+        )
+        new_log_scale = self._new_log_scale
+
+        def forward(node_features: Tensor, *_recorded: Tensor) -> tuple[Tensor, Tensor]:
+            features.copy_(node_features)
+            inference.run()
+            return direction, new_log_scale
+
+        return forward
 
     # ----------------------------------------------------------------------------------------------- history
     def _apply_history_option(self) -> None:
