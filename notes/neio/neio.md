@@ -261,7 +261,7 @@ The group of a particle with `scale_by="object"` comes from the model, not from 
 | `surface_particle_start`, `surface_particle_end` | `int32`, `[surface_count]` | Particle range `[start, end)` of each cloth. One entry per `add_cloth_grid` or `add_cloth_mesh` call and per cloth prim of a USD import. |
 | `volume_particle_start`, `volume_particle_end` | `int32`, `[volume_count]` | Particle range `[start, end)` of each tet body. One entry per `add_soft_grid` or `add_soft_mesh` call. |
 
-Particles that no range holds have no object: `add_particle`, `add_particles`, `add_particle_grid`, and triangles, tets and springs added one by one. The draft puts those of one world into one group (question 2 of 2.8). The union-find of the port is removed. The neighbour pairs of the network do not change: they are the element edges.
+Particles that no range holds have no object: `add_particle`, `add_particles`, `add_particle_grid`, and triangles, tets and springs added one by one. Those of one world form one group (Anka, 2026-12-02, chat). The union-find of the port is removed. The neighbour pairs of the network do not change: they are the element edges.
 
 The checkpoint file, written by `checkpoint.write`:
 
@@ -286,7 +286,7 @@ NeIODeformable.bind(solver):                                                   #
             for particle in [particle_start, particle_end) of object:
                 group[particle] = index of object
         for world in worlds:
-            group = one more group, for each particle of world in no object    # question 2 of 2.8
+            group = one more group, for each particle of world in no object    # particles added one by one
 
 NeIORigid.iterate(data, clear_history):                                        # neio/rigid.py:132; returns the update [B, 6], world frame
     if clear_history:
@@ -340,7 +340,7 @@ All names exist today: `NeIODeformable.bind` (`neio/deformable.py:91-110`), the 
 |---|---|---|---|
 | Optimizer selection | closed (Anka, 2026-12-01, chat) | Objects only; `None` and a missing `checkpoint` both mean the weights of the package. | none |
 | Name of the group option | closed (Anka, 2026-12-01, pull request) | `scale_by`. | none |
-| Group of a particle | closed for objects (Anka, 2026-12-02, pull request); open for particles in no object | `"object"`: the deformable object of Newton, not a connected piece. The groups are the object ranges of the model; the union-find is removed (Anka, 2026-12-02, chat). Particles in no object: one group per world (this draft); an error at construction. | none |
+| Group of a particle | closed (Anka, 2026-12-02, pull request and chat) | `"object"`: the deformable object of Newton, not a connected piece. The groups are the object ranges of the model; the union-find is removed (Anka, 2026-12-02, chat). Particles in no object: one group per world. Not chosen: an error at construction. | none |
 | History at step start | `history_at_step_start`, temporary (Anka, 2026-12-01, chat and pull request) | Default `clear`. The option is removed after the ablation. | Rerun of the demo scenes, `clear` against `carry` |
 | Where the weights live | closed (Anka, 2026-12-01, chat) | Inside the package, one rigid file and one deformable file. | none |
 | Training files | none | The retrained network arrives in the training format. A conversion function in the package (this draft); a script outside the package; the optimizer reads both formats. | none |
@@ -349,7 +349,7 @@ All names exist today: `NeIODeformable.bind` (`neio/deformable.py:91-110`), the 
 ### 2.8 Open questions for the reviewer
 
 1. Where does the conversion from the training format live? (fork "Training files")
-2. Particles in no deformable object of Newton: one group per world, or an error at construction? (fork "Group of a particle")
+2. Closed (Anka, 2026-12-02, chat): particles in no deformable object of Newton form one group per world.
 
 ## 3. The adaptive start and the terms for Newton 1.8
 
