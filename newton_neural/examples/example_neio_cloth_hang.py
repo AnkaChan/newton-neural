@@ -23,7 +23,7 @@ import newton.viewer
 import numpy as np
 import warp as wp
 
-from newton_neural.examples.neio_scene import CLOTH, CLOTH_DENSITY, ExampleNeIO, finish, look_at
+from newton_neural.examples.neio_scene import CLOTH, CLOTH_DENSITY, ExampleNeIO, create_parser, finish, look_at
 
 SIZE = 0.64
 """Edge length of the cloth [m]."""
@@ -77,5 +77,5 @@ class Example(ExampleNeIO):
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init(newton.examples.create_parser())
+    viewer, args = newton.examples.init(create_parser())
     newton.examples.run(Example(viewer, args), args)

@@ -24,7 +24,7 @@ import newton.viewer
 import numpy as np
 import warp as wp
 
-from newton_neural.examples.neio_scene import ExampleNeIO, finish, look_at, shape_cfg
+from newton_neural.examples.neio_scene import ExampleNeIO, create_parser, finish, look_at, shape_cfg
 
 
 def build_model() -> newton.Model:
@@ -79,5 +79,5 @@ class Example(ExampleNeIO):
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init(newton.examples.create_parser())
+    viewer, args = newton.examples.init(create_parser())
     newton.examples.run(Example(viewer, args), args)

@@ -14,6 +14,7 @@ import math
 from typing import Any
 
 import newton
+import newton.examples
 import newton.viewer
 import numpy as np
 import warp as wp
@@ -29,8 +30,23 @@ CLOTH = {"tri_ke": 10.0, "tri_ka": 20.0, "tri_kd": 0.0, "edge_ke": 1.0e-3, "edge
 CLOTH_DENSITY = 0.2
 """Area density of the cloth [kg/m^2]."""
 
+INITIALIZATION = ("inertia-adaptive", "inertia-full", "inertia-velocity-only")
+"""Values of ``--initialization``, the values of ``SolverNeIO(initialization=...)``."""
+
 FRAME_DT = 1.0 / 60.0
 """Duration of one rendered frame [s]."""
+
+
+def create_parser() -> argparse.ArgumentParser:
+    """Newton's example parser with ``--initialization``, where the iterate of ``SolverNeIO`` starts in a step."""
+    parser = newton.examples.create_parser()
+    parser.add_argument(
+        "--initialization",
+        choices=INITIALIZATION,
+        default=None,
+        help="Where the iterate starts in a step. Default: the choice of the scene, else inertia-adaptive.",
+    )
+    return parser
 
 
 def shape_cfg(ke: float = 3.0e4, kd: float = 0.0, mu: float = 0.6) -> newton.ModelBuilder.ShapeConfig:
@@ -96,7 +112,10 @@ class ExampleNeIO:
 
         # The solver owns the collision pipeline, so a step detects its contacts itself.
         pipeline = newton.CollisionPipeline(model, **(pipeline_options or {})) if contact else None
-        self.solver = SolverNeIO(model, collision_pipeline=pipeline, **(solver_options or {}))
+        solver_options = dict(solver_options or {})
+        if getattr(args, "initialization", None) is not None:
+            solver_options["initialization"] = args.initialization  # the flag wins over the scene
+        self.solver = SolverNeIO(model, collision_pipeline=pipeline, **solver_options)
         self.state_0 = model.state()
         self.state_1 = model.state()
         # The states hold the body poses as the scene authored them; no forward kinematics, which would replace a
@@ -126,6 +145,8 @@ class ExampleNeIO:
         """Advance the scene by one frame. The result is in ``self.state_0``."""
         for _ in range(self.substeps):
             self.state_0.clear_forces()
+            # The viewer adds the force of a mouse pick to the body forces, as the Newton examples do.
+            self.viewer.apply_forces(self.state_0)
             self.solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
         if self.substeps % 2:

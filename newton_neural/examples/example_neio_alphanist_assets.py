@@ -29,7 +29,7 @@ import newton.viewer
 import numpy as np
 import warp as wp
 
-from newton_neural.examples.neio_scene import ExampleNeIO, finish, look_at, xform
+from newton_neural.examples.neio_scene import ExampleNeIO, create_parser, finish, look_at, xform
 
 ASSET_URL = (
     "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Factory/NIST"
@@ -125,7 +125,6 @@ class Example(ExampleNeIO):
             solver_options={
                 "compile": args.compile,
                 "iterations": args.iterations,
-                "initialization": args.initialization,
                 "rigid_body_contact_buffer_size": 256,
             },
         )
@@ -150,11 +149,10 @@ class Example(ExampleNeIO):
 
 
 if __name__ == "__main__":
-    parser = newton.examples.create_parser()
+    parser = create_parser()
     parser.add_argument("--pairs", nargs="+", choices=PAIRS, default=list(PAIRS), help="Assembly pairs, left to right.")
     parser.add_argument("--compile", action="store_true", help="Compile the learned updates with torch.compile.")
     parser.add_argument("--asset-dir", type=Path, help="Local Factory/NIST USD directory.")
     parser.add_argument("--iterations", type=int, default=10, help="Learned updates per physics substep.")
-    parser.add_argument("--initialization", choices=("inertia-adaptive", "inertia-full"), default="inertia-adaptive")
     viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)
