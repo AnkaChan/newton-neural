@@ -94,6 +94,7 @@ class SolverNeIO(SolverVBD):
         particle_external_edge_contact_filtering_map: Edge index to the edges that never touch it.
         rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeIORigid` with the weights of the
             package.
+        rigid_body_contact_buffer_size: Maximum number of body-body contacts retained per rigid body.
         rigid_joint_linear_ke: Penalty stiffness of the position constraints of joints [N/m]. ``None`` reads the
             scene value on the model, else 1e5.
         rigid_joint_angular_ke: The same for the rotation constraints of joints [N m/rad].
@@ -139,6 +140,7 @@ class SolverNeIO(SolverVBD):
         particle_external_vertex_contact_filtering_map: dict | None = None,
         particle_external_edge_contact_filtering_map: dict | None = None,
         rigid_optimizer: NeuralIntrinsicOptimizer | None = None,
+        rigid_body_contact_buffer_size: int = 64,
         rigid_joint_linear_ke: float | None = None,
         rigid_joint_angular_ke: float | None = None,
         rigid_joint_linear_kd: float | None = None,
@@ -192,6 +194,7 @@ class SolverNeIO(SolverVBD):
                 particle_external_edge_contact_filtering_map=particle_external_edge_contact_filtering_map,
                 rigid_compliant_alm=False,
                 rigid_contact_history=False,  # NeIO keeps no contact multipliers to warm-start
+                rigid_body_contact_buffer_size=rigid_body_contact_buffer_size,
                 rigid_joint_linear_ke=rigid_joint_linear_ke,
                 rigid_joint_angular_ke=rigid_joint_angular_ke,
                 rigid_joint_linear_kd=rigid_joint_linear_kd,

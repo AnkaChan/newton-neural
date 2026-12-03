@@ -206,6 +206,16 @@ dependencies.
 | `uv run --extra examples -m newton_neural.examples contact_set` | Quadruped on randomized platforms using detected contacts (`ContactInputSet`). |
 | `uv run --extra examples -m newton_neural.examples coupling` | Robot arm pushing a free box via two-way coupling (`SolverNeRDMuJoCo`). |
 
+### AlphaNIST assembly parts with SolverNeIO
+
+On a CUDA device, drop a round peg, a rectangular peg, and a D-sub plug onto their matching fixtures in one world.
+
+```bash
+uv run --extra examples --with 'newton[importers]==1.8.0' -m newton_neural.examples neio_alphanist_assets
+```
+
+Use `--pairs round-12mm rectangular-8mm dsub` to choose stations in left-to-right order. For example, `--pairs dsub` opens only the connector. The first run downloads the selected Isaac 6.2 Factory USD files. For an offline run, pass `--asset-dir /path/to/Factory/NIST`. Add `--viewer null --num-frames 90 --test` for a headless check.
+
 ## Documentation
 
 Build the Sphinx guide and API reference locally:
