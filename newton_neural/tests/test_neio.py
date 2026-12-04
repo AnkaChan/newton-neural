@@ -237,25 +237,26 @@ def test_packaged_checkpoints_load(test: TestNeIOCheckpoints, device: torch.devi
             "initial_scale": 1.0e-4,
             "history_window": 3,
             "initial_rotational_scale": 1.0e-4,
-            "scale_carry_ratio": 1.0e6,
-            "scale_response": "original",
+            "scale_carry_ratio": 1.0e8,
+            "scale_response": "log_reciprocal",
         },
     )
     test.assertEqual(sum(p.numel() for p in rigid.network.parameters()), 455048)
     test.assertEqual((deformable.network.input_size, deformable.network.width), (9, 96))
     test.assertFalse(any(p.requires_grad for p in rigid.network.parameters()))
     test.assertIn("neio_rigid.pt", repr(rigid))
-    test.assertIn("training_step=520000", repr(rigid))
-    # what the training did around the network is the default of the optimizer and of the solver
+    test.assertIn("training_step=1000025", repr(rigid))
+    # what the training did around the network: the group and the history are the defaults of the optimizer; the
+    # training drew the start of the iterate from the three values of the solver
     test.assertEqual(
         rigid.metadata,
         {
-            "source": "a3-adaptive-gravity",
-            "training_step": 520000,
+            "source": "a7-uniform-dt",
+            "training_step": 1000025,
             "scale_by": "world",
             "history_at_step_start": "carry",
-            "initialization": "inertia-adaptive",
-            "skipped_training_steps": 15476,
+            "initialization": "mixed",
+            "skipped_training_steps": 25,
         },
     )
     test.assertEqual((rigid.scale_by, rigid.history_at_step_start), ("world", "carry"))
@@ -328,7 +329,7 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
         "equivariance": "local",
         "initial_scale": 1.0e-4,
     }
-    # the configuration of a rigid training, as the training of the packaged network wrote it
+    # the configuration of a rigid training before the keys scale_carry_ratio and scale_response
     rigid_config = {
         "width": 192,
         "depth": 1,
@@ -386,6 +387,8 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
                 expected["skipped_training_steps"] = 3
             test.assertEqual(optimizer.metadata, expected)
             settings = dict(manifest["settings"])
+            if case == "rigid":  # a file without the two keys: the values of the training code before them
+                settings.update(scale_carry_ratio=1.0e6, scale_response="original")
             if case == "later":
                 settings.update(scale_carry_ratio=1.0e8, scale_response="log_reciprocal")
             test.assertEqual(optimizer.network.settings(), settings)
@@ -1102,7 +1105,7 @@ def test_rigid_history_at_step_start(test: TestSolverNeIO, device: torch.device)
         test.assertEqual(bool(optimizer.older.abs().max() > 0), vectors_kept, value)
         if not scale_kept:
             test.assertTrue(torch.equal(optimizer.log_scale, optimizer.initial_log_scale))
-    # the carry bounds: the start scale times and over the ratio of the checkpoint, 1e6
+    # the carry bounds: the start scale times and over the ratio of the checkpoint
     solver = SolverNeIO(model, iterations=3, rigid_optimizer=NeIORigid())
     optimizer = solver.rigid_optimizer
     radius = math.log(optimizer.network.scale_carry_ratio)

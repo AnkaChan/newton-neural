@@ -66,11 +66,11 @@ class SolverNeIO(SolverVBD):
             only.
         initialization: Where the iterate starts in a step. ``"inertia-adaptive"``: at ``x + dt v + dt^2 s g``;
             the adaptive scale ``s`` in [0, 1] is the part of gravity that the node followed in the last step. A
-            body also takes its external force and torque, and its ``s`` is 1 in the first step and after a reset;
-            NeIO rigid trained with this start. ``"inertia-full"``: at the inertial target
-            ``x + dt v + dt^2 (g + f / m)``, as ``SolverVBD``. ``"inertia-velocity-only"``: at ``x + dt v``, the
-            start that NeIO deformable trained with. The objective is the same in all three: its inertial target
-            always includes gravity and the external force.
+            body also takes its external force and torque, and its ``s`` is 1 in the first step and after a reset.
+            ``"inertia-full"``: at the inertial target ``x + dt v + dt^2 (g + f / m)``, as ``SolverVBD``.
+            ``"inertia-velocity-only"``: at ``x + dt v``, the start that NeIO deformable trained with. NeIO rigid
+            trained with all three starts: its training drew one for each world at each time step. The objective
+            is the same in all three: its inertial target always includes gravity and the external force.
         contact_penalty: Normal load ``N`` of a contact of a particle (body-particle contact and self-contact)
             with penetration ``p``, stiffness ``k`` and band ``r``. ``"cubic"``: ``N = k p^2 / r``, the law that
             NeIO deformable trained with. ``"quadratic"``: ``N = k p``, the penalty of Newton's solvers.
