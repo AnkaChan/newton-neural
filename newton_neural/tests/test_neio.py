@@ -238,6 +238,7 @@ def test_packaged_checkpoints_load(test: TestNeIOCheckpoints, device: torch.devi
             "history_window": 3,
             "initial_rotational_scale": 1.0e-4,
             "scale_carry_ratio": 1.0e6,
+            "scale_response": "original",
         },
     )
     test.assertEqual(sum(p.numel() for p in rigid.network.parameters()), 455048)
@@ -289,6 +290,7 @@ def test_unsupported_setting_raises(test: TestNeIOCheckpoints, device: torch.dev
         path = Path(folder) / "changed.pt"
         for key, value, pattern in (
             ("scale_carry_ratio", 10.0, "scale_carry_ratio"),
+            ("scale_response", "log_reciprocal", "scale_response"),
             ("width", 97, "width"),
             ("neighbours", 2, "differ from the arguments"),
         ):
@@ -302,7 +304,12 @@ def test_unsupported_setting_raises(test: TestNeIOCheckpoints, device: torch.dev
         )
         with test.assertRaisesRegex(ValueError, "input_size"):
             NeIORigid(checkpoint=path)
-        for key, value in (("scale_carry_ratio", 0.5), ("initial_rotational_scale", 0.0), ("scale_size", 6)):
+        for key, value in (
+            ("scale_carry_ratio", 0.5),
+            ("initial_rotational_scale", 0.0),
+            ("scale_size", 6),
+            ("scale_response", "linear"),
+        ):
             checkpoint_file.write(path, {"model": "NeIORigid", "settings": {**manifest["settings"], key: value}}, state)
             with test.assertRaisesRegex(ValueError, key):
                 NeIORigid(checkpoint=path)
@@ -337,19 +344,36 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
         "step_history": "keep-scale",
         "pose_guess": "velocity",
     }
+    # a later rigid training: another scale response and carry ratio, the step scale reset at each step start, and
+    # a start of the iterate drawn for each world at each step
+    later_config = {
+        **rigid_config,
+        "scale_carry_ratio": 1.0e8,
+        "scale_response": "log-reciprocal",
+        "step_history": "reset-scale",
+        "pose_guess": "mixed",
+    }
     trained = {
         "rigid": {
             "scale_by": "world",
             "history_at_step_start": "keep_scale",
             "initialization": "inertia-velocity-only",
         },
+        "later": {"scale_by": "world", "history_at_step_start": "reset_scale", "initialization": "mixed"},
         "deformable": {"initialization": "inertia-velocity-only"},
     }
     with tempfile.TemporaryDirectory() as folder:
         folder = Path(folder)
-        for kind, name, cls, config in (
-            ("rigid", "neio_rigid.pt", NeIORigid, {"config": rigid_config, "skipped": 3}),
-            ("deformable", "neio_deformable.pt", NeIODeformable, {"config": {"network": deformable_config}}),
+        for case, kind, name, cls, config in (
+            ("rigid", "rigid", "neio_rigid.pt", NeIORigid, {"config": rigid_config, "skipped": 3}),
+            ("later", "rigid", "neio_rigid.pt", NeIORigid, {"config": later_config, "skipped": 3}),
+            (
+                "deformable",
+                "deformable",
+                "neio_deformable.pt",
+                NeIODeformable,
+                {"config": {"network": deformable_config}},
+            ),
         ):
             manifest, state = checkpoint_file.read(WEIGHTS / name)
             torch.save({**config, "network": state}, folder / "training.pt")
@@ -357,18 +381,23 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
                 folder / "training.pt", folder / "converted.pt", kind, name="a_run", training_step=7
             )
             optimizer = cls(checkpoint=folder / "converted.pt")
-            expected = {"source": "a_run", "training_step": 7, **trained[kind]}
+            expected = {"source": "a_run", "training_step": 7, **trained[case]}
             if kind == "rigid":
                 expected["skipped_training_steps"] = 3
             test.assertEqual(optimizer.metadata, expected)
-            test.assertEqual(optimizer.network.settings(), manifest["settings"])
+            settings = dict(manifest["settings"])
+            if case == "later":
+                settings.update(scale_carry_ratio=1.0e8, scale_response="log_reciprocal")
+            test.assertEqual(optimizer.network.settings(), settings)
             for key, value in optimizer.network.state_dict().items():
                 test.assertTrue(torch.equal(value, state[key]), key)
         manifest, state = checkpoint_file.read(WEIGHTS / "neio_rigid.pt")
         for change, pattern in (
             ({"rigid_baseline": False}, "rigid_baseline"),  # a file of the method before the two step scales
             ({"scale_scope": "body"}, "scale_scope"),
-            ({"scale_response": "log-reciprocal"}, "scale_response"),
+            ({"scale_response": "linear"}, "scale_response"),
+            ({"step_history": "sometimes"}, "step_history"),
+            ({"pose_guess": "rest"}, "pose_guess"),
             ({"rotation_unit": "arc"}, "rotation_unit"),
         ):
             torch.save({"config": {**rigid_config, **change}, "network": state}, folder / "t.pt")
@@ -675,6 +704,45 @@ def test_network_with_two_step_scales(test: TestNeIONetwork, device: torch.devic
             NeIONetwork(18, 16, 6, 2, **arguments)
         with test.assertRaisesRegex(ValueError, "two step scales"):
             NeIONetwork(9, 16, 3, 1, **arguments)
+
+
+def test_scale_response(test: TestNeIONetwork, device: torch.device) -> None:
+    """The change of the log step scale is ``2 tanh(c / 2) - 1`` for the response ``"original"`` and
+    ``sign(c) log(1 + log(1 + |c|))`` for ``"log_reciprocal"``, with ``c`` the output of the scale head."""
+    torch.manual_seed(0)
+    group = torch.tensor([0, 0, 1, 2], device=device)
+    graph = Graph(torch.tensor([[0, 1]]), 4, group, torch.ones(4, dtype=torch.bool, device=device))
+    features = torch.randn(4, 18, device=device)
+    log_scale = torch.tensor([[-9.0, -7.0], [-3.0, -11.0], [-5.0, -8.0]], device=device)
+    arguments = {"initial_scale": 1.0e-3, "initial_rotational_scale": 1.0e-2, "scale_carry_ratio": 1.0e8}
+    original = NeIONetwork(18, 16, 6, 2, **arguments).to(device)
+    with torch.no_grad():
+        # scale head outputs of both signs and of a large size
+        original.scale_head[-1].weight.mul_(40.0)
+        hidden = original.trunk(features, graph.source, graph.target, graph.inv_degree)
+        pooled = torch.zeros(3, 16, device=device).index_add_(0, group, hidden) * graph.inv_group_size
+        controller = original.scale_head(pooled).double()
+    test.assertTrue(bool((controller > 1.0).any()) and bool((controller < -1.0).any()))
+    expected = {
+        "original": 2.0 * torch.tanh(controller / 2.0) - 1.0,
+        "log_reciprocal": torch.sign(controller) * torch.log1p(torch.log1p(controller.abs())),
+    }
+    for response, change in expected.items():
+        net = NeIONetwork(18, 16, 6, 2, scale_response=response, **arguments).to(device)
+        net.load_state_dict(original.state_dict())
+        test.assertEqual(net.settings()["scale_response"], response)
+        with torch.no_grad():
+            direction, new_scale = net(
+                features, graph.source, graph.target, graph.inv_degree, group, graph.inv_group_size, log_scale
+            )
+        np.testing.assert_allclose((new_scale - log_scale).cpu().numpy(), change.cpu().numpy(), atol=2.0e-5)
+        test.assertEqual(tuple(direction.shape), (4, 6))
+    # the same size for a longer and for a shorter step
+    test.assertTrue(torch.allclose(expected["log_reciprocal"].abs(), torch.log1p(torch.log1p(controller.abs()))))
+    with test.assertRaisesRegex(ValueError, "scale_response"):
+        NeIONetwork(18, 16, 6, 2, scale_response="linear", **arguments)
+    with test.assertRaisesRegex(ValueError, "two step scales"):
+        NeIONetwork(9, 16, 3, 1, scale_response="log_reciprocal")
 
 
 # ----------------------------------------------------------------------------------------------------- solver
@@ -1000,6 +1068,7 @@ def test_history_option(test: TestSolverNeIO, device: torch.device) -> None:
         ("carry", True, True),
         ("clear", False, False),
         ("keep_scale", True, False),
+        ("reset_scale", False, True),
     ):
         solver = SolverNeIO(model, iterations=3, particle_optimizer=NeIODeformable(history_at_step_start=value))
         _run(solver, model, 2, 1.0 / 300.0)
@@ -1008,18 +1077,19 @@ def test_history_option(test: TestSolverNeIO, device: torch.device) -> None:
         optimizer._apply_history_option()
         test.assertEqual(bool(torch.equal(optimizer.log_scale, before)), scale_kept, value)
         test.assertEqual(bool(optimizer.last_update.abs().max() > 0), vectors_kept, value)
-        if value == "clear":
+        if not scale_kept:
             test.assertAlmostEqual(float(optimizer.log_scale[0, 0]), START_LOG_SCALE, places=5)
 
 
 def test_rigid_history_at_step_start(test: TestSolverNeIO, device: torch.device) -> None:
     """NeIO rigid carries its history into the next step, as its network trained; a carried step scale outside
-    the carry ratio moves to the nearer bound; the other two options clear what they name."""
+    the carry ratio moves to the nearer bound; the other three options clear what they name."""
     model = _chain_model(device, 3)
     for value, scale_kept, vectors_kept in (
         (None, True, True),  # the default: "carry"
         ("clear", False, False),
         ("keep_scale", True, False),
+        ("reset_scale", False, True),
     ):
         solver = SolverNeIO(model, iterations=3, rigid_optimizer=NeIORigid(history_at_step_start=value))
         _run(solver, model, 2, 1.0 / 240.0)
@@ -1030,9 +1100,11 @@ def test_rigid_history_at_step_start(test: TestSolverNeIO, device: torch.device)
         test.assertEqual(bool(torch.equal(optimizer.log_scale, before)), scale_kept, value)
         test.assertEqual(bool(optimizer.last_update.abs().max() > 0), vectors_kept, value)
         test.assertEqual(bool(optimizer.older.abs().max() > 0), vectors_kept, value)
-        if value == "clear":
+        if not scale_kept:
             test.assertTrue(torch.equal(optimizer.log_scale, optimizer.initial_log_scale))
     # the carry bounds: the start scale times and over the ratio of the checkpoint, 1e6
+    solver = SolverNeIO(model, iterations=3, rigid_optimizer=NeIORigid())
+    optimizer = solver.rigid_optimizer
     radius = math.log(optimizer.network.scale_carry_ratio)
     with torch.inference_mode(False):
         optimizer.log_scale.copy_(
@@ -1547,6 +1619,7 @@ for _name, _function in (
     ("test_update_filters", test_update_filters),
     ("test_frame_fit_parity", test_frame_fit_parity),
     ("test_network_with_two_step_scales", test_network_with_two_step_scales),
+    ("test_scale_response", test_scale_response),
 ):
     add_function_test(TestNeIONetwork, _name, _function)
 

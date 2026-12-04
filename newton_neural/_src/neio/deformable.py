@@ -37,6 +37,7 @@ _SETTINGS = {
     "history_window": (1,),
     "initial_rotational_scale": (None,),
     "scale_carry_ratio": (None,),
+    "scale_response": ("original",),
 }
 """Network settings of a deformable checkpoint with the values this optimizer supports."""
 

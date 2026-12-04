@@ -36,7 +36,7 @@ from .optimizer import NeuralIntrinsicOptimizer
 if TYPE_CHECKING:
     from ..solvers.solver_neio import SolverNeIO
 
-HISTORY_AT_STEP_START = ("clear", "carry", "keep_scale")
+HISTORY_AT_STEP_START = ("clear", "carry", "keep_scale", "reset_scale")
 """Values of ``history_at_step_start``."""
 
 WEIGHTS = Path(__file__).parent / "weights"
@@ -53,9 +53,10 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
             ``None`` selects the first value of the subclass.
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
-            step. ``"keep_scale"``: no history, but the step scale of the last step. ``None`` selects the value
-            that the network of the subclass trained with. This option is temporary: it is removed when the
-            comparison of the three values is done.
+            step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
+            of the last step, and the step scale starts at its initial value. ``None`` selects the value that the
+            network of the subclass trained with. This option is temporary: it is removed when the comparison of
+            the values is done.
     """
 
     scale_by_values: ClassVar[tuple[str, ...]] = ()
@@ -184,7 +185,7 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
             direction, log_scale = self.network(*inputs)
         old_log_scale = inputs[-1]
         error = 0.0
-        # the direction is in (-1, 1); the change of the log step scale is in (-3, 1)
+        # the direction is in (-1, 1); the change of the log step scale is of order 1
         for value, expected in ((outputs[0], direction), (outputs[1] - old_log_scale, log_scale - old_log_scale)):
             if value.numel():
                 error = max(error, ((value - expected).abs().max() / expected.abs().max().clamp_min(1.0)).item())
@@ -265,10 +266,9 @@ class LearnedOptimizer(NeuralIntrinsicOptimizer):
     # ----------------------------------------------------------------------------------------------- history
     def _apply_history_option(self) -> None:
         """Apply ``history_at_step_start``; called at the first iteration of a step."""
-        if self.history_at_step_start == "carry":
-            return
-        self._clear_stored_vectors()
-        if self.history_at_step_start == "clear":
+        if self.history_at_step_start in ("clear", "keep_scale"):
+            self._clear_stored_vectors()
+        if self.history_at_step_start in ("clear", "reset_scale"):
             wp.copy(self._wp_log_scale, self._wp_initial_log_scale)
 
     def _clear_stored_vectors(self) -> None:

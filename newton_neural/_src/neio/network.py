@@ -23,6 +23,11 @@ Tensor = torch.Tensor
 SOFT_CLIP = 10.0
 """Every network input ``x`` is limited smoothly to ``SOFT_CLIP tanh(x / SOFT_CLIP)``."""
 
+SCALE_RESPONSE = ("original", "log_reciprocal")
+"""Values of ``scale_response``: how the output ``c`` of the scale head changes the log step scale in one iteration.
+``"original"`` adds ``2 tanh(c / 2) - 1``, a value in (-3, 1). ``"log_reciprocal"`` adds
+``sign(c) log(1 + log(1 + |c|))``: the same size for a longer and for a shorter step, and no bound."""
+
 
 def group_sum(value: Tensor, group: Tensor, group_count: int) -> Tensor:
     """Sum of the rows of ``value`` [N, ...] per group -> [G, ...]; one scatter-add."""
@@ -93,6 +98,8 @@ class NeIONetwork(nn.Module):
         scale_carry_ratio: NeIO rigid only; the optimizer applies it. At the start of a time step a step scale
             that the last step left outside ``[initial / ratio, initial * ratio]`` moves to the nearer bound.
             ``None`` for a network with one step scale.
+        scale_response: One of :data:`SCALE_RESPONSE`, the value that the network trained with. A network with one
+            step scale has ``"original"`` only.
     """
 
     def __init__(
@@ -106,8 +113,14 @@ class NeIONetwork(nn.Module):
         history_window: int = 1,
         initial_rotational_scale: float | None = None,
         scale_carry_ratio: float | None = None,
+        scale_response: str = "original",
     ):
         super().__init__()
+        if scale_response not in SCALE_RESPONSE:
+            raise ValueError(f"scale_response must be one of {SCALE_RESPONSE}, got {scale_response!r}")
+        if scale_response != "original" and scale_size != 2:
+            raise ValueError("only a network with two step scales has a scale_response other than 'original'")
+        self.scale_response = scale_response
         if (scale_size == 2) != (initial_rotational_scale is not None) or (scale_size == 2) != (
             scale_carry_ratio is not None
         ):
@@ -144,6 +157,7 @@ class NeIONetwork(nn.Module):
             "history_window": self.history_window,
             "initial_rotational_scale": self.initial_rotational_scale,
             "scale_carry_ratio": self.scale_carry_ratio,
+            "scale_response": self.scale_response,
         }
 
     def trunk(self, features: Tensor, source: Tensor, target: Tensor, inv_degree: Tensor) -> Tensor:
@@ -172,5 +186,10 @@ class NeIONetwork(nn.Module):
         direction = torch.tanh(self.direction_head(hidden).float())
         pooled = torch.zeros((log_scale.shape[0], hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
         pooled = pooled.index_add_(0, group, hidden) * inv_group_size
-        controller = 2.0 * torch.tanh(self.scale_head(pooled).float() / 2.0) - 1.0
-        return direction, log_scale + controller.to(log_scale.dtype)
+        controller = self.scale_head(pooled).float()
+        if self.scale_response == "log_reciprocal":
+            magnitude = torch.log1p(torch.log1p(controller.abs()))
+            change = torch.where(controller >= 0, magnitude, -magnitude)
+        else:
+            change = 2.0 * torch.tanh(controller / 2.0) - 1.0
+        return direction, log_scale + change.to(log_scale.dtype)

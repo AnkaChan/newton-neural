@@ -36,6 +36,7 @@ _SETTINGS = {
     "vector_size": (6,),
     "scale_size": (2,),
     "depth": (1,),
+    "scale_response": ("original", "log_reciprocal"),
 }
 """Network settings of a rigid checkpoint with the values this optimizer supports. ``input_size``,
 ``history_window``, the two start scales and the carry ratio are checked on their own."""
@@ -235,6 +236,7 @@ def _check_closed_settings(path: Any, settings: dict[str, Any], supported: dict[
         "history_window",
         "initial_rotational_scale",
         "scale_carry_ratio",
+        "scale_response",
     }
     if set(settings) != expected:
         different = sorted(set(settings) ^ expected)
