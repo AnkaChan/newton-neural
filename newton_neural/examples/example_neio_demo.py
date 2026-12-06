@@ -60,14 +60,24 @@ LINKS_MAX = 12
 class Example:
     """Holds one scene example; builds it again when a control of the panel changes."""
 
+    live: "Example | None" = None
+    """The demo that the panel controls. The reset of the viewer makes a new ``Example`` with the start arguments;
+    the new one takes the selections of this one, and the one panel of the viewer then controls the new one."""
+
     def __init__(self, viewer: newton.viewer.ViewerBase, args: argparse.Namespace) -> None:
         self.viewer = viewer
         self.args = args
-        self.scene_name = args.scene
-        self.initialization = args.initialization or INITIALIZATION[0]
-        self.scale_by = args.scale_by or SCALE_BY[0]
-        self.count = args.count
-        self.links = args.chain_links
+        last = Example.live if Example.live is not None and Example.live.viewer is viewer else None
+        if last is None:
+            self.scene_name = args.scene
+            self.initialization = args.initialization or INITIALIZATION[0]
+            self.scale_by = args.scale_by or SCALE_BY[0]
+            self.count = args.count
+            self.links = args.chain_links
+        else:  # a reset of the viewer: keep what the panel shows
+            self.scene_name, self.initialization, self.scale_by = last.scene_name, last.initialization, last.scale_by
+            self.count, self.links = last.count, last.links
+            last.scene = None
         self.built = (self.count, self.links)
         self.scene = None
         self.error = ""
@@ -75,8 +85,9 @@ class Example:
         self.step_ms = 0.0
         self.pending = False
         # A "panel" callback stays when the viewer gets another model; the viewer drops a "side" callback then.
-        if hasattr(viewer, "register_ui_callback"):
-            viewer.register_ui_callback(self.panel, position="panel")
+        if last is None and hasattr(viewer, "register_ui_callback"):
+            viewer.register_ui_callback(lambda ui: Example.live.panel(ui), position="panel")
+        Example.live = self
         self.build()
 
     # ------------------------------------------------------------------------------------------------ the scene
