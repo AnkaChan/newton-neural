@@ -156,6 +156,9 @@ class Example(ExampleNeIO):
             solver_options={
                 "compile": args.compile,
                 "iterations": args.iterations,
+                # With the step scale per world, the tf32 products of the default change the output of the network
+                # by 6 % in this scene, more than the 2 % that the solver accepts in its first step.
+                "precision": "fp32",
                 "rigid_body_contact_buffer_size": 256,
             },
         )
