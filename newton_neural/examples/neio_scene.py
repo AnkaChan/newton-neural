@@ -19,7 +19,7 @@ import newton.viewer
 import numpy as np
 import warp as wp
 
-from newton_neural.neio import SolverNeIO
+from newton_neural.neio import NeIORigid, SolverNeIO
 
 MARGIN = 0.0025
 """Shape margin [m] of the NeIO example scenes."""
@@ -33,6 +33,9 @@ CLOTH_DENSITY = 0.2
 INITIALIZATION = ("inertia-adaptive", "inertia-full", "inertia-velocity-only")
 """Values of ``--initialization``, the values of ``SolverNeIO(initialization=...)``."""
 
+SCALE_BY = NeIORigid.scale_by_values
+"""Values of ``--scale-by``, the values of ``NeIORigid(scale_by=...)``."""
+
 FRAME_DT = 1.0 / 60.0
 """Duration of one rendered frame [s]."""
 
@@ -45,6 +48,12 @@ def create_parser() -> argparse.ArgumentParser:
         choices=INITIALIZATION,
         default=None,
         help="Where the iterate starts in a step. Default: the choice of the scene, else inertia-adaptive.",
+    )
+    parser.add_argument(
+        "--scale-by",
+        choices=SCALE_BY,
+        default=None,
+        help="The bodies that share one pair of step scales. Default: world, the group of the training.",
     )
     return parser
 
@@ -115,6 +124,8 @@ class ExampleNeIO:
         solver_options = dict(solver_options or {})
         if getattr(args, "initialization", None) is not None:
             solver_options["initialization"] = args.initialization  # the flag wins over the scene
+        if getattr(args, "scale_by", None) is not None and model.body_count:
+            solver_options["rigid_optimizer"] = NeIORigid(scale_by=args.scale_by)
         self.solver = SolverNeIO(model, collision_pipeline=pipeline, **solver_options)
         self.state_0 = model.state()
         self.state_1 = model.state()

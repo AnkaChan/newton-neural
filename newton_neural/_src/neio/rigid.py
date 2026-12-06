@@ -68,13 +68,14 @@ class NeIORigid(LearnedOptimizer):
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the rigid file of the package.
         scale_by: The bodies that share one pair of step scales. ``"world"``: all bodies of one world, the group
             that the network of the package trained with. ``"articulation"``: the bodies of one articulation; a
-            body in no articulation is its own group. The gradient RMS is per articulation in both.
+            body in no articulation is its own group. ``"body"``: each body is its own group. The gradient RMS is
+            per articulation in all three.
         history_at_step_start: What the first iteration of a step sees of the last step; see
             :class:`~newton_neural._src.neio.learned.LearnedOptimizer`. ``None`` is ``"carry"``, the value that the
             network of the package trained with. Temporary option.
     """
 
-    scale_by_values = ("world", "articulation")
+    scale_by_values = ("world", "articulation", "body")
     history_at_step_start_default = "carry"
     packaged_checkpoint = "neio_rigid.pt"
 
@@ -118,8 +119,10 @@ class NeIORigid(LearnedOptimizer):
         if self.scale_by == "world":
             _, compact = np.unique(world.cpu().numpy(), return_inverse=True)
             group = torch.as_tensor(compact.astype(np.int64), device=device)
-        else:
+        elif self.scale_by == "articulation":
             group = body_object
+        else:
+            group = torch.arange(body_count, device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), body_count, group, free, world)
         with torch.inference_mode(False):
             self.body_object = body_object.clone()
