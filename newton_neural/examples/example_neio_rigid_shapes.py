@@ -29,6 +29,7 @@ import newton.viewer
 import numpy as np
 import warp as wp
 
+from newton_neural.examples.example_neio_rigid_pile import add_chain
 from newton_neural.examples.neio_scene import ExampleNeIO, create_parser, finish, look_at, shape_cfg, xform
 
 KINDS = ("bunny", "torus", "rock", "prism", "jack", "icosahedron")
@@ -92,8 +93,9 @@ def bunny_mesh() -> tuple[newton.Mesh, wp.transform, float]:
     return mesh, wp.transform(offset, upright), scale
 
 
-def build_model(count: int = 27) -> newton.Model:
-    """``count`` free bodies above the ground in layers of nine; the geometry types alternate."""
+def build_model(count: int = 27, chain_links: int = 0) -> newton.Model:
+    """``count`` free bodies above the ground in layers of nine; the geometry types alternate. With ``chain_links``
+    a chain of that many capsules on ball joints falls on the bodies."""
     rng = np.random.default_rng(7)
     builder = newton.ModelBuilder()
     builder.add_ground_plane(cfg=shape_cfg())
@@ -123,6 +125,8 @@ def build_model(count: int = 27) -> newton.Model:
                 turn = None if axis is None else wp.quat_from_axis_angle(wp.vec3(*axis), 0.5 * math.pi)
                 arm = xform(0.0, 0.0, 0.0, turn)
                 builder.add_shape_capsule(body, xform=arm, radius=0.018, half_height=0.055, cfg=shape_cfg())
+    if chain_links:
+        add_chain(builder, chain_links, height=0.18 + 0.3 * ((count - 1) // 9 + 1))
     return finish(builder)
 
 
@@ -131,7 +135,7 @@ class Example(ExampleNeIO):
         super().__init__(
             viewer,
             args,
-            build_model(getattr(args, "count", 27)),
+            build_model(getattr(args, "count", 27), getattr(args, "chain_links", 0)),
             sim_dt=1.0 / 240.0,
             camera=look_at((1.3, -1.5, 0.9), (0.0, 0.0, 0.2)),
             # a mesh body has many more contacts than a box: the default of 64 per body overflows

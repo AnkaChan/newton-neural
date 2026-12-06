@@ -69,15 +69,15 @@ def _add_round_bodies(builder: newton.ModelBuilder) -> None:
         builder.add_shape_capsule(body, radius=0.03, half_height=0.07, cfg=shape_cfg())
 
 
-def _add_chain(builder: newton.ModelBuilder) -> None:
-    """A free chain of five capsules on ball joints, horizontal along X above the pyramid."""
+def add_chain(builder: newton.ModelBuilder, links: int = 5, height: float = 1.40) -> None:
+    """A free chain of ``links`` capsules on ball joints, horizontal along X at ``height`` [m]."""
     half = 0.06
     reach = half + RADIUS  # from the centre of a link to its joint
     # the length of a capsule is its local Z: turn it to the X of the link
     along_x = wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * math.pi))
     joints, prev = [], -1
-    for i in range(5):
-        link = builder.add_link(xform=xform((i - 2) * 2.0 * reach, 0.0, 1.40))
+    for i in range(links):
+        link = builder.add_link(xform=xform((i - 0.5 * (links - 1)) * 2.0 * reach, 0.0, height))
         builder.add_shape_capsule(link, xform=along_x, radius=RADIUS, half_height=half, cfg=shape_cfg())
         if prev < 0:
             joints.append(builder.add_joint_free(child=link))
@@ -98,7 +98,7 @@ def build_model() -> newton.Model:
     _add_pyramid(builder)
     _add_compounds(builder)
     _add_round_bodies(builder)
-    _add_chain(builder)
+    add_chain(builder)
     return finish(builder)
 
 
