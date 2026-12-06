@@ -20,13 +20,14 @@ import warp as wp
 
 from newton_neural._src.core import checkpoint as checkpoint_file
 from newton_neural._src.neio import kernels as K
+from newton_neural._src.neio import optimizer_kernels as OK
 from newton_neural._src.neio import vbd_access
 from newton_neural._src.neio.conversion import convert_training_checkpoint
 from newton_neural._src.neio.deformable import object_groups
 from newton_neural._src.neio.learned import WEIGHTS
-from newton_neural._src.neio.network import Graph, group_rms, history_features, soft_clip
+from newton_neural._src.neio.network import SOFT_CLIP, Graph
 from newton_neural._src.neio.optimizer import NeIOStateData
-from newton_neural._src.neio.rigid import body_objects, object_rms, quat_rotate, quat_rotate_inv
+from newton_neural._src.neio.rigid import body_objects
 from newton_neural.models import Precision
 from newton_neural.neio import NeIODeformable, NeIONetwork, NeIORigid, NeuralIntrinsicOptimizer, SolverNeIO
 from newton_neural.tests.unittest_utils import add_function_test, get_cuda_test_devices
@@ -39,6 +40,71 @@ MARGIN = 0.0025
 
 START_LOG_SCALE = math.log(1.0e-4)
 """Logarithm of the start step scale of both networks of the package."""
+
+
+def _quat_rotate(q: torch.Tensor, v: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+    """Rotate ``v`` [N, 3] by the quaternions ``q`` [N, 4] (x, y, z, w), or by their inverses."""
+    u, w = q[:, :3], q[:, 3:4]
+    t = 2.0 * torch.linalg.cross(u, v)
+    return v + (-w if inverse else w) * t + torch.linalg.cross(u, t)
+
+
+def _view(tensor: torch.Tensor, dtype: Any = None) -> wp.array:
+    """Warp view of a float32 or int32 copy of ``tensor``; the kernels of the optimizers take these."""
+    kind = torch.float32 if tensor.is_floating_point() else torch.bool if tensor.dtype == torch.bool else torch.int32
+    wp.init()  # a view needs the devices of Warp; a test of a kernel can be the first user of Warp
+    return wp.from_torch(tensor.to(kind).contiguous().clone(), dtype=dtype, requires_grad=False)
+
+
+def _launch(kernel: wp.Kernel, dim: int, inputs: list[Any], outputs: list[Any]) -> None:
+    wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=outputs[0].device)
+
+
+def _rigid_features(
+    gradient: torch.Tensor,
+    last_gradient: torch.Tensor,
+    last_update: torch.Tensor,
+    older: torch.Tensor,
+    kinematic: torch.Tensor,
+    body_object: torch.Tensor,
+) -> torch.Tensor:
+    """Node inputs of NeIO rigid [B, 6 + 12 window] from the kernels of an iteration, for gradients and a history
+    that are given in the body frames."""
+    device = wp.get_device(str(gradient.device))
+    count, objects = len(gradient), int(body_object.max()) + 1
+    free = ~kinematic
+    free_count = torch.zeros(objects, device=gradient.device).index_add_(0, body_object, free.float())
+    identity = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (count, 1))
+    rotation = wp.array(identity, dtype=wp.quat, device=device)
+    current = wp.zeros((count, 6), dtype=float, device=device)
+    peak = wp.zeros((objects, 2), dtype=float, device=device)
+    squares = wp.zeros((objects, 2), dtype=float, device=device)
+    features = wp.zeros((count, 6 + 6 * 2 + older.shape[1]), dtype=float, device=device)
+    group = _view(body_object)
+    _launch(
+        OK.evaluate_rigid_gradient,
+        count,
+        [rotation, _view(-gradient[:, :3], wp.vec3), _view(-gradient[:, 3:], wp.vec3), _view(free), group],
+        [current, peak],
+    )
+    _launch(OK.accumulate_scaled_squares, count, [current, group, peak], [squares])
+    _launch(
+        OK.evaluate_rigid_features,
+        count,
+        [
+            current,
+            _view(last_gradient),
+            _view(last_update),
+            _view(older),
+            _view(free),
+            group,
+            peak,
+            squares,
+            _view(free_count),
+        ],
+        [features],
+    )
+    return wp.to_torch(features).clone()
 
 
 def _shape_cfg(ke: float = 3.0e4, kd: float = 0.0, mu: float = 0.6) -> newton.ModelBuilder.ShapeConfig:
@@ -171,24 +237,26 @@ def test_packaged_checkpoints_load(test: TestNeIOCheckpoints, device: torch.devi
             "initial_scale": 1.0e-4,
             "history_window": 3,
             "initial_rotational_scale": 1.0e-4,
-            "scale_carry_ratio": 1.0e6,
+            "scale_carry_ratio": 1.0e8,
+            "scale_response": "log_reciprocal",
         },
     )
     test.assertEqual(sum(p.numel() for p in rigid.network.parameters()), 455048)
     test.assertEqual((deformable.network.input_size, deformable.network.width), (9, 96))
     test.assertFalse(any(p.requires_grad for p in rigid.network.parameters()))
     test.assertIn("neio_rigid.pt", repr(rigid))
-    test.assertIn("training_step=520000", repr(rigid))
-    # what the training did around the network is the default of the optimizer and of the solver
+    test.assertIn("training_step=1000025", repr(rigid))
+    # what the training did around the network: the group and the history are the defaults of the optimizer; the
+    # training drew the start of the iterate from the three values of the solver
     test.assertEqual(
         rigid.metadata,
         {
-            "source": "a3-adaptive-gravity",
-            "training_step": 520000,
+            "source": "a7-uniform-dt",
+            "training_step": 1000025,
             "scale_by": "world",
             "history_at_step_start": "carry",
-            "initialization": "inertia-adaptive",
-            "skipped_training_steps": 15476,
+            "initialization": "mixed",
+            "skipped_training_steps": 25,
         },
     )
     test.assertEqual((rigid.scale_by, rigid.history_at_step_start), ("world", "carry"))
@@ -223,6 +291,7 @@ def test_unsupported_setting_raises(test: TestNeIOCheckpoints, device: torch.dev
         path = Path(folder) / "changed.pt"
         for key, value, pattern in (
             ("scale_carry_ratio", 10.0, "scale_carry_ratio"),
+            ("scale_response", "log_reciprocal", "scale_response"),
             ("width", 97, "width"),
             ("neighbours", 2, "differ from the arguments"),
         ):
@@ -236,7 +305,12 @@ def test_unsupported_setting_raises(test: TestNeIOCheckpoints, device: torch.dev
         )
         with test.assertRaisesRegex(ValueError, "input_size"):
             NeIORigid(checkpoint=path)
-        for key, value in (("scale_carry_ratio", 0.5), ("initial_rotational_scale", 0.0), ("scale_size", 6)):
+        for key, value in (
+            ("scale_carry_ratio", 0.5),
+            ("initial_rotational_scale", 0.0),
+            ("scale_size", 6),
+            ("scale_response", "linear"),
+        ):
             checkpoint_file.write(path, {"model": "NeIORigid", "settings": {**manifest["settings"], key: value}}, state)
             with test.assertRaisesRegex(ValueError, key):
                 NeIORigid(checkpoint=path)
@@ -255,7 +329,7 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
         "equivariance": "local",
         "initial_scale": 1.0e-4,
     }
-    # the configuration of a rigid training, as the training of the packaged network wrote it
+    # the configuration of a rigid training before the keys scale_carry_ratio and scale_response
     rigid_config = {
         "width": 192,
         "depth": 1,
@@ -271,19 +345,36 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
         "step_history": "keep-scale",
         "pose_guess": "velocity",
     }
+    # a later rigid training: another scale response and carry ratio, the step scale reset at each step start, and
+    # a start of the iterate drawn for each world at each step
+    later_config = {
+        **rigid_config,
+        "scale_carry_ratio": 1.0e8,
+        "scale_response": "log-reciprocal",
+        "step_history": "reset-scale",
+        "pose_guess": "mixed",
+    }
     trained = {
         "rigid": {
             "scale_by": "world",
             "history_at_step_start": "keep_scale",
             "initialization": "inertia-velocity-only",
         },
+        "later": {"scale_by": "world", "history_at_step_start": "reset_scale", "initialization": "mixed"},
         "deformable": {"initialization": "inertia-velocity-only"},
     }
     with tempfile.TemporaryDirectory() as folder:
         folder = Path(folder)
-        for kind, name, cls, config in (
-            ("rigid", "neio_rigid.pt", NeIORigid, {"config": rigid_config, "skipped": 3}),
-            ("deformable", "neio_deformable.pt", NeIODeformable, {"config": {"network": deformable_config}}),
+        for case, kind, name, cls, config in (
+            ("rigid", "rigid", "neio_rigid.pt", NeIORigid, {"config": rigid_config, "skipped": 3}),
+            ("later", "rigid", "neio_rigid.pt", NeIORigid, {"config": later_config, "skipped": 3}),
+            (
+                "deformable",
+                "deformable",
+                "neio_deformable.pt",
+                NeIODeformable,
+                {"config": {"network": deformable_config}},
+            ),
         ):
             manifest, state = checkpoint_file.read(WEIGHTS / name)
             torch.save({**config, "network": state}, folder / "training.pt")
@@ -291,18 +382,25 @@ def test_conversion_of_training_files(test: TestNeIOCheckpoints, device: torch.d
                 folder / "training.pt", folder / "converted.pt", kind, name="a_run", training_step=7
             )
             optimizer = cls(checkpoint=folder / "converted.pt")
-            expected = {"source": "a_run", "training_step": 7, **trained[kind]}
+            expected = {"source": "a_run", "training_step": 7, **trained[case]}
             if kind == "rigid":
                 expected["skipped_training_steps"] = 3
             test.assertEqual(optimizer.metadata, expected)
-            test.assertEqual(optimizer.network.settings(), manifest["settings"])
+            settings = dict(manifest["settings"])
+            if case == "rigid":  # a file without the two keys: the values of the training code before them
+                settings.update(scale_carry_ratio=1.0e6, scale_response="original")
+            if case == "later":
+                settings.update(scale_carry_ratio=1.0e8, scale_response="log_reciprocal")
+            test.assertEqual(optimizer.network.settings(), settings)
             for key, value in optimizer.network.state_dict().items():
                 test.assertTrue(torch.equal(value, state[key]), key)
         manifest, state = checkpoint_file.read(WEIGHTS / "neio_rigid.pt")
         for change, pattern in (
             ({"rigid_baseline": False}, "rigid_baseline"),  # a file of the method before the two step scales
             ({"scale_scope": "body"}, "scale_scope"),
-            ({"scale_response": "log-reciprocal"}, "scale_response"),
+            ({"scale_response": "linear"}, "scale_response"),
+            ({"step_history": "sometimes"}, "step_history"),
+            ({"pose_guess": "rest"}, "pose_guess"),
             ({"rotation_unit": "arc"}, "rotation_unit"),
         ):
             torch.save({"config": {**rigid_config, **change}, "network": state}, folder / "t.pt")
@@ -334,21 +432,39 @@ def test_rigid_network_parity(test: TestNeIONetwork, device: torch.device) -> No
     net = NeIORigid().network.to(device)
     world, body_object, kinematic = ref["world"], ref["object"], ref["kinematic"]
     graph = Graph(ref["pairs"], len(world), world, ~kinematic)  # one pair of step scales per world
-    free_count = torch.zeros(int(body_object.max()) + 1, device=device).index_add_(0, body_object, (~kinematic).float())
-    gradient = ref["gradient"].masked_fill(kinematic[:, None], 0)
-    rms = object_rms(gradient, body_object, free_count)
-    features = history_features(gradient, ref["last_gradient"], ref["last_update"], ref["older"], rms)
-    features = features.masked_fill(kinematic[:, None], 0)
+    features = _rigid_features(
+        ref["gradient"], ref["last_gradient"], ref["last_update"], ref["older"], kinematic, body_object
+    )
     test.assertEqual(tuple(features.shape), (7, 42))
     test.assertLess(float((features - ref["features"]).abs().max()), 1.0e-5)
     with torch.no_grad():
         direction, new_scale = net(
             ref["features"], graph.source, graph.target, graph.inv_degree, world, graph.inv_group_size, ref["log_scale"]
         )
-    update = new_scale.exp()[world].repeat_interleave(3, dim=-1) * direction
     test.assertLess(float((direction - ref["direction"]).abs().max()), 1.0e-4)
     test.assertLess(float((new_scale - ref["new_log_scale"]).abs().max()), 1.0e-4)
-    test.assertLess(float((update / ref["update"] - 1.0).abs().max()), 1.0e-3)
+    # the step of the kernel in the frame of each body: the frames of this recording are the world frame
+    count = len(world)
+    identity = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (count, 1))
+    kept = wp.zeros((count, 6), dtype=float, device=wp.get_device(str(device)))
+    update = wp.zeros((count, 6), dtype=float, device=kept.device)
+    _launch(
+        OK.evaluate_rigid_update,
+        count,
+        [
+            wp.array(identity, dtype=wp.quat, device=kept.device),
+            _view(~kinematic),
+            _view(world),
+            _view(direction),
+            _view(new_scale),
+        ],
+        [kept, update],
+    )
+    update = wp.to_torch(update)
+    free = ~kinematic
+    test.assertLess(float((update[free] / ref["update"][free] - 1.0).abs().max()), 1.0e-3)
+    test.assertEqual(float(update[kinematic].abs().max()), 0.0)
+    test.assertTrue(torch.equal(wp.to_torch(kept)[free], direction[free]))
 
 
 def test_rigid_history_transport_parity(test: TestNeIONetwork, device: torch.device) -> None:
@@ -359,17 +475,15 @@ def test_rigid_history_transport_parity(test: TestNeIONetwork, device: torch.dev
         for k, v in ref.items()
         if k != "start"
     }
-    optimizer = NeIORigid()
-    with torch.inference_mode(False):
-        optimizer.last_gradient = ref["last_gradient"].clone()
-        optimizer.last_update = ref["last_update"].clone()
-        optimizer.older = ref["older"].clone()
-        optimizer._rotation = ref["old_q"].clone()
-    optimizer._transport_history(ref["new_q"])
-    for name in ("last_gradient", "last_update", "older"):
-        value, expected = getattr(optimizer, name), ref["moved_" + name]
-        test.assertLess(float((value - expected).abs().max() / expected.abs().max()), 1.0e-5, name)
-    test.assertTrue(torch.equal(optimizer._rotation, ref["new_q"]))
+    names = ("last_gradient", "last_update", "older")
+    history = [_view(ref[name]) for name in names]
+    rotation = _view(ref["old_q"], wp.quat)
+    body_q = torch.cat((torch.zeros(len(ref["new_q"]), 3, device=device), ref["new_q"]), -1)
+    _launch(OK.transport_rigid_history, len(body_q), [_view(body_q, wp.transform)], [rotation, *history])
+    for name, value in zip(names, history, strict=True):
+        expected = ref["moved_" + name]
+        test.assertLess(float((wp.to_torch(value) - expected).abs().max() / expected.abs().max()), 1.0e-5, name)
+    test.assertTrue(torch.equal(wp.to_torch(rotation), ref["new_q"]))
 
 
 def test_deformable_network_parity(test: TestNeIONetwork, device: torch.device) -> None:
@@ -379,25 +493,39 @@ def test_deformable_network_parity(test: TestNeIONetwork, device: torch.device) 
     group, pinned = ref["node_ids"].to(device), ref["pinned"].to(device)
     graph = Graph(ref["mesh_edges"], len(group), group, ~pinned)
     test.assertTrue(torch.equal(graph.source.cpu(), ref["graph_edges"][0]))
+    count, groups = len(group), graph.group_count
+    warp_device = wp.get_device(str(device))
+    free, nodes, free_count = _view(~pinned), _view(group), _view(graph.free_count)
     for recorded in ref["iterations"]:
         it = {k: v.to(device) for k, v in recorded.items()}
-        frames = it["frames"]
-        gradient = it["gradient"].masked_fill(pinned[:, None], 0)
-        rms = group_rms(gradient, graph.free_count, group)[group, None]
+        frames = _view(it["frames"], wp.mat33)
         scale = it["log_scale"][:, 0, :1]
-        world = torch.stack(
-            (
-                gradient / rms,
-                it["last_gradient"].masked_fill(pinned[:, None], 0) / rms,
-                it["last_update"].masked_fill(pinned[:, None], 0),
-            ),
-            1,
+        gradient = wp.zeros((count, 3), dtype=float, device=warp_device)
+        peak = wp.zeros((groups, 1), dtype=float, device=warp_device)
+        squares = wp.zeros((groups, 1), dtype=float, device=warp_device)
+        features = wp.zeros((count, 9), dtype=float, device=warp_device)
+        update = wp.zeros((count, 3), dtype=float, device=warp_device)
+        _launch(OK.evaluate_particle_gradient, count, [_view(-it["gradient"], wp.vec3), free, nodes], [gradient, peak])
+        _launch(OK.accumulate_scaled_squares, count, [gradient, nodes, peak], [squares])
+        _launch(
+            OK.evaluate_particle_features,
+            count,
+            [
+                gradient,
+                _view(it["last_gradient"].masked_fill(pinned[:, None], 0)),
+                _view(it["last_update"].masked_fill(pinned[:, None], 0)),
+                frames,
+                nodes,
+                peak,
+                squares,
+                free_count,
+                _view(scale),
+            ],
+            [features],
         )
-        local = torch.einsum("nij,nki->nkj", frames, world)
-        local = torch.cat((local[:, :2], local[:, 2:] / scale.exp()[group][:, None, :]), 1)
         with torch.no_grad():
             direction, new_scale = net(
-                soft_clip(local).flatten(1),
+                wp.to_torch(features),
                 graph.source,
                 graph.target,
                 graph.inv_degree,
@@ -405,9 +533,127 @@ def test_deformable_network_parity(test: TestNeIONetwork, device: torch.device) 
                 graph.inv_group_size,
                 scale,
             )
-        update = torch.einsum("nij,nj->ni", frames, new_scale.exp()[group] * direction)
-        test.assertLess(float((update - it["update"]).abs().max() / it["update"].abs().max()), 1.0e-4)
+        _launch(OK.evaluate_particle_update, count, [_view(direction), _view(new_scale), frames, free, nodes], [update])
+        # the recording holds the step of the network for every particle; the optimizer gives a pinned one no step
+        update, expected = wp.to_torch(update), it["update"].masked_fill(pinned[:, None], 0)
+        test.assertLess(float((update - expected).abs().max() / expected.abs().max()), 1.0e-4)
+        test.assertEqual(float(update[pinned].abs().max()), 0.0)
         test.assertLess(float((new_scale - it["new_log_scale"][:, 0, :1]).abs().max()), 1.0e-4)
+
+
+def test_history_store(test: TestNeIONetwork, device: torch.device) -> None:
+    """The history kernels shift the stored pairs by one iteration and take the new step scale; a group with a
+    value that is not finite, in a node or in its step scale, gets the start history."""
+    generator = torch.Generator().manual_seed(3)
+    nodes, vector, width = 7, 6, 24  # a history window of 3
+    group = torch.tensor([0, 0, 0, 1, 1, 2, 2], device=device)
+    values = {
+        name: torch.randn(nodes, size, generator=generator).to(device)
+        for name, size in (("gradient", vector), ("update", vector), ("proposed", vector))
+    }
+    values["proposed"][4, 2] = float("nan")  # a node of group 1
+    old = {
+        name: torch.randn(nodes, size, generator=generator).to(device)
+        for name, size in (("last_gradient", vector), ("last_update", vector), ("older", width))
+    }
+    initial = torch.tensor([[-9.0, -7.0]], device=device).expand(3, -1)
+    new_scale = torch.randn(3, 2, generator=generator).to(device)
+    new_scale[2, 1] = float("inf")  # the step scale of group 2
+    stored = {name: _view(value) for name, value in old.items()}
+    log_scale = _view(torch.zeros(3, 2, device=device))
+    flag = wp.zeros(3, dtype=wp.int32, device=log_scale.device)
+    gradient, update, nodes_group = _view(values["gradient"]), _view(values["update"]), _view(group)
+    _launch(OK.start_history_check, 3, [_view(new_scale)], [flag])
+    _launch(OK.flag_history_not_finite, nodes, [gradient, update, _view(values["proposed"]), nodes_group], [flag])
+    _launch(OK.store_history, nodes, [gradient, update, nodes_group, flag], list(stored.values()))
+    _launch(OK.store_log_scale, 3, [_view(new_scale), _view(initial), flag], [log_scale])
+    test.assertEqual(flag.numpy().tolist(), [0, 1, 1])
+    kept = group == 0
+    shifted = torch.cat((old["last_gradient"], old["last_update"], old["older"]), -1)[:, :width]
+    for name, expected in (
+        ("last_gradient", values["gradient"]),
+        ("last_update", values["update"]),
+        ("older", shifted),
+    ):
+        value = wp.to_torch(stored[name])
+        test.assertTrue(torch.equal(value[kept], expected[kept]), name)
+        test.assertEqual(float(value[~kept].abs().max()), 0.0, name)
+    test.assertTrue(torch.equal(wp.to_torch(log_scale)[0], new_scale[0]))
+    test.assertTrue(torch.equal(wp.to_torch(log_scale)[1:], initial[1:]))
+
+
+def test_applied_direction(test: TestNeIONetwork, device: torch.device) -> None:
+    """A body whose update the solver applied unchanged keeps the direction of the network bit for bit; a body
+    whose update the solver shortened gets the applied step in its frame over the step scale."""
+    generator = torch.Generator().manual_seed(5)
+    rotation = torch.nn.functional.normalize(torch.randn(3, 4, generator=generator), dim=-1).to(device)
+    direction = torch.tanh(torch.randn(3, 6, generator=generator)).to(device)
+    new_scale = torch.tensor([[-8.0, -6.5]], device=device)
+    scale = new_scale.exp().repeat_interleave(3, dim=-1)
+    step = scale * direction
+    proposed = torch.cat((_quat_rotate(rotation, step[:, :3]), _quat_rotate(rotation, step[:, 3:])), -1)
+    applied = proposed.clone()
+    applied[1] *= 0.25  # shortened by a truncation
+    applied[2] = 0.0  # not applied
+    stored = _view(direction)
+    _launch(
+        OK.evaluate_applied_direction,
+        3,
+        [
+            _view(applied),
+            _view(proposed),
+            _view(rotation, wp.quat),
+            _view(torch.zeros(3, device=device).long()),
+            _view(new_scale),
+        ],
+        [stored],
+    )
+    stored = wp.to_torch(stored)
+    test.assertTrue(torch.equal(stored[0], direction[0]))
+    np.testing.assert_allclose(stored[1].cpu().numpy(), 0.25 * direction[1].cpu().numpy(), rtol=1.0e-4, atol=1.0e-6)
+    test.assertEqual(float(stored[2].abs().max()), 0.0)
+
+
+def test_update_filters(test: TestNeIONetwork, device: torch.device) -> None:
+    """The solver applies no row of a kinematic body or particle and no row that is not finite; every other row
+    it applies bit for bit."""
+    generator = torch.Generator().manual_seed(7)
+    warp_device = wp.get_device(str(device))
+    update = torch.randn(4, 6, generator=generator).to(device)
+    update[1, 4] = float("nan")
+    inv_mass = torch.tensor([1.0, 1.0, 0.0, 2.0], device=device)  # body 2 is kinematic
+    body_update = wp.zeros((4, 6), dtype=float, device=warp_device)
+    _launch(K.filter_body_update, 4, [_view(update), _view(inv_mass)], [body_update])
+    filtered = wp.to_torch(body_update)
+    test.assertTrue(torch.equal(filtered[[0, 3]], update[[0, 3]]))
+    test.assertEqual(float(filtered[[1, 2]].abs().max()), 0.0)
+    # a body that the truncation did not shorten keeps its update
+    applied = _view(torch.full((4, 6), 9.0, device=device))
+    _launch(
+        K.keep_update_without_truncation,
+        4,
+        [_view(torch.tensor([1.0, 1.0, 1.0, 0.5], device=device)), body_update],
+        [applied],
+    )
+    test.assertTrue(torch.equal(wp.to_torch(applied)[:3], filtered[:3]))
+    test.assertEqual(float(wp.to_torch(applied)[3].min()), 9.0)
+
+    displacement = torch.randn(4, 3, generator=generator).to(device)
+    displacement[0, 0] = float("inf")
+    active = int(newton.ParticleFlags.ACTIVE)
+    flags = torch.tensor([active, active, 0, active], device=device)  # particle 2 is not active
+    mass = torch.tensor([1.0, 1.0, 1.0, 0.0], device=device)  # particle 3 is kinematic
+    particle_update = wp.zeros(4, dtype=wp.vec3, device=warp_device)
+    _launch(K.filter_particle_update, 4, [_view(displacement, wp.vec3), _view(flags), _view(mass)], [particle_update])
+    filtered = wp.to_torch(particle_update)
+    test.assertTrue(torch.equal(filtered[1], displacement[1]))
+    test.assertEqual(float(filtered[[0, 2, 3]].abs().max()), 0.0)
+    total = _view(torch.ones(4, 3, device=device), wp.vec3)
+    _launch(K.add_particle_update, 4, [particle_update], [total])
+    test.assertTrue(torch.equal(wp.to_torch(total), 1.0 + filtered))
+    change = wp.zeros(4, dtype=wp.vec3, device=warp_device)
+    _launch(K.particle_position_change, 4, [_view(torch.ones(4, 3, device=device), wp.vec3), total], [change])
+    test.assertTrue(torch.equal(wp.to_torch(change), wp.to_torch(total) - 1.0))
 
 
 def test_frame_fit_parity(test: TestNeIONetwork, device: torch.device) -> None:
@@ -461,6 +707,45 @@ def test_network_with_two_step_scales(test: TestNeIONetwork, device: torch.devic
             NeIONetwork(18, 16, 6, 2, **arguments)
         with test.assertRaisesRegex(ValueError, "two step scales"):
             NeIONetwork(9, 16, 3, 1, **arguments)
+
+
+def test_scale_response(test: TestNeIONetwork, device: torch.device) -> None:
+    """The change of the log step scale is ``2 tanh(c / 2) - 1`` for the response ``"original"`` and
+    ``sign(c) log(1 + log(1 + |c|))`` for ``"log_reciprocal"``, with ``c`` the output of the scale head."""
+    torch.manual_seed(0)
+    group = torch.tensor([0, 0, 1, 2], device=device)
+    graph = Graph(torch.tensor([[0, 1]]), 4, group, torch.ones(4, dtype=torch.bool, device=device))
+    features = torch.randn(4, 18, device=device)
+    log_scale = torch.tensor([[-9.0, -7.0], [-3.0, -11.0], [-5.0, -8.0]], device=device)
+    arguments = {"initial_scale": 1.0e-3, "initial_rotational_scale": 1.0e-2, "scale_carry_ratio": 1.0e8}
+    original = NeIONetwork(18, 16, 6, 2, **arguments).to(device)
+    with torch.no_grad():
+        # scale head outputs of both signs and of a large size
+        original.scale_head[-1].weight.mul_(40.0)
+        hidden = original.trunk(features, graph.source, graph.target, graph.inv_degree)
+        pooled = torch.zeros(3, 16, device=device).index_add_(0, group, hidden) * graph.inv_group_size
+        controller = original.scale_head(pooled).double()
+    test.assertTrue(bool((controller > 1.0).any()) and bool((controller < -1.0).any()))
+    expected = {
+        "original": 2.0 * torch.tanh(controller / 2.0) - 1.0,
+        "log_reciprocal": torch.sign(controller) * torch.log1p(torch.log1p(controller.abs())),
+    }
+    for response, change in expected.items():
+        net = NeIONetwork(18, 16, 6, 2, scale_response=response, **arguments).to(device)
+        net.load_state_dict(original.state_dict())
+        test.assertEqual(net.settings()["scale_response"], response)
+        with torch.no_grad():
+            direction, new_scale = net(
+                features, graph.source, graph.target, graph.inv_degree, group, graph.inv_group_size, log_scale
+            )
+        np.testing.assert_allclose((new_scale - log_scale).cpu().numpy(), change.cpu().numpy(), atol=2.0e-5)
+        test.assertEqual(tuple(direction.shape), (4, 6))
+    # the same size for a longer and for a shorter step
+    test.assertTrue(torch.allclose(expected["log_reciprocal"].abs(), torch.log1p(torch.log1p(controller.abs()))))
+    with test.assertRaisesRegex(ValueError, "scale_response"):
+        NeIONetwork(18, 16, 6, 2, scale_response="linear", **arguments)
+    with test.assertRaisesRegex(ValueError, "two step scales"):
+        NeIONetwork(9, 16, 3, 1, scale_response="log_reciprocal")
 
 
 # ----------------------------------------------------------------------------------------------------- solver
@@ -591,7 +876,7 @@ def test_force_pass_is_consistent_at_rest(test: TestSolverNeIO, device: torch.de
         s0.body_q.assign(q0)
         rotation = wp.to_torch(s0.body_q)[:, 3:7]
         u = torch.tensor([step], dtype=torch.float32, device=device)
-        world = torch.cat((quat_rotate(rotation, u[:, :3]), quat_rotate(rotation, u[:, 3:])), -1).contiguous()
+        world = torch.cat((_quat_rotate(rotation, u[:, :3]), _quat_rotate(rotation, u[:, 3:])), -1).contiguous()
         wp.launch(
             K.apply_body_update,
             dim=1,
@@ -603,8 +888,8 @@ def test_force_pass_is_consistent_at_rest(test: TestSolverNeIO, device: torch.de
         rotation = wp.to_torch(s0.body_q)[:, 3:7]
         g = -torch.cat(
             (
-                quat_rotate_inv(rotation, wp.to_torch(solver.body_forces)),
-                quat_rotate_inv(rotation, wp.to_torch(solver.body_torques)),
+                _quat_rotate(rotation, wp.to_torch(solver.body_forces), inverse=True),
+                _quat_rotate(rotation, wp.to_torch(solver.body_torques), inverse=True),
             ),
             -1,
         )
@@ -712,16 +997,17 @@ def test_rigid_gradient_rms_is_per_object_and_part(test: TestSolverNeIO, device:
         device=device,
     )
     body_object = torch.tensor([0, 0, 0, 1, 2], device=device)
-    free_count = torch.tensor([2.0, 1.0, 1.0], device=device)
-    rms = object_rms(gradient, body_object, free_count)
+    kinematic = torch.tensor([False, False, True, False, False], device=device)
+    empty = torch.zeros(5, 6, device=device)
+    # the first six inputs of a body are its gradient over the RMS, soft-clipped
+    inputs = _rigid_features(gradient, empty, empty, torch.zeros(5, 0, device=device), kinematic, body_object)[:, :6]
     force = math.sqrt((9.0 + 16.0 + 144.0) / 6.0)
     torque = math.sqrt((0.04 + 0.01) / 6.0)
-    for row in range(3):
-        np.testing.assert_allclose(rms[row].cpu().numpy(), [force] * 3 + [torque] * 3, rtol=1.0e-6)
-    np.testing.assert_allclose(
-        rms[3].cpu().numpy(), [1.0e30 / math.sqrt(3.0)] * 3 + [2.0 / math.sqrt(3.0)] * 3, rtol=1e-6
+    rms = np.array(
+        [[force] * 3 + [torque] * 3] * 3 + [[1.0e30 / math.sqrt(3.0)] * 3 + [2.0 / math.sqrt(3.0)] * 3] + [[1.0] * 6]
     )
-    test.assertTrue(bool((rms[4] > 0.0).all()) and bool(torch.isfinite(gradient[4] / rms[4]).all()))
+    expected = SOFT_CLIP * np.tanh(gradient.double().cpu().numpy() / rms / SOFT_CLIP)
+    np.testing.assert_allclose(inputs.cpu().numpy(), expected, rtol=2.0e-6, atol=1.0e-12)
 
 
 def test_particle_groups_are_the_objects_of_newton(test: TestSolverNeIO, device: torch.device) -> None:
@@ -785,6 +1071,7 @@ def test_history_option(test: TestSolverNeIO, device: torch.device) -> None:
         ("carry", True, True),
         ("clear", False, False),
         ("keep_scale", True, False),
+        ("reset_scale", False, True),
     ):
         solver = SolverNeIO(model, iterations=3, particle_optimizer=NeIODeformable(history_at_step_start=value))
         _run(solver, model, 2, 1.0 / 300.0)
@@ -793,18 +1080,19 @@ def test_history_option(test: TestSolverNeIO, device: torch.device) -> None:
         optimizer._apply_history_option()
         test.assertEqual(bool(torch.equal(optimizer.log_scale, before)), scale_kept, value)
         test.assertEqual(bool(optimizer.last_update.abs().max() > 0), vectors_kept, value)
-        if value == "clear":
+        if not scale_kept:
             test.assertAlmostEqual(float(optimizer.log_scale[0, 0]), START_LOG_SCALE, places=5)
 
 
 def test_rigid_history_at_step_start(test: TestSolverNeIO, device: torch.device) -> None:
     """NeIO rigid carries its history into the next step, as its network trained; a carried step scale outside
-    the carry ratio moves to the nearer bound; the other two options clear what they name."""
+    the carry ratio moves to the nearer bound; the other three options clear what they name."""
     model = _chain_model(device, 3)
     for value, scale_kept, vectors_kept in (
         (None, True, True),  # the default: "carry"
         ("clear", False, False),
         ("keep_scale", True, False),
+        ("reset_scale", False, True),
     ):
         solver = SolverNeIO(model, iterations=3, rigid_optimizer=NeIORigid(history_at_step_start=value))
         _run(solver, model, 2, 1.0 / 240.0)
@@ -815,9 +1103,11 @@ def test_rigid_history_at_step_start(test: TestSolverNeIO, device: torch.device)
         test.assertEqual(bool(torch.equal(optimizer.log_scale, before)), scale_kept, value)
         test.assertEqual(bool(optimizer.last_update.abs().max() > 0), vectors_kept, value)
         test.assertEqual(bool(optimizer.older.abs().max() > 0), vectors_kept, value)
-        if value == "clear":
+        if not scale_kept:
             test.assertTrue(torch.equal(optimizer.log_scale, optimizer.initial_log_scale))
-    # the carry bounds: the start scale times and over the ratio of the checkpoint, 1e6
+    # the carry bounds: the start scale times and over the ratio of the checkpoint
+    solver = SolverNeIO(model, iterations=3, rigid_optimizer=NeIORigid())
+    optimizer = solver.rigid_optimizer
     radius = math.log(optimizer.network.scale_carry_ratio)
     with torch.inference_mode(False):
         optimizer.log_scale.copy_(
@@ -951,7 +1241,7 @@ def test_adaptive_body_start_parity(test: TestSolverNeIO, device: torch.device) 
     np.testing.assert_allclose(model.body_inertia.numpy(), ref["inertia"].numpy(), rtol=1.0e-5)
     solver = SolverNeIO(model, iterations=0)
     s0, s1, control = model.state(), model.state(), model.control()
-    omega_world = quat_rotate(ref["q"].float(), ref["omega_body"].float())
+    omega_world = _quat_rotate(ref["q"].float(), ref["omega_body"].float())
     s0.body_qd.assign(torch.cat((ref["velocity"].float(), omega_world), -1).numpy())
     s0.body_f.assign(ref["wrench"].float().numpy())  # force, then torque about the centre of mass; world frame
     solver._body_adaptive_scale.assign(ref["gravity_weight"].float().numpy())
@@ -1047,15 +1337,20 @@ def test_distance_joint_holds_a_body(test: TestSolverNeIO, device: torch.device)
     graph = solver.rigid_optimizer.graph
     test.assertEqual(int(graph.source.shape[0]), model.body_count + 2)  # one body pair in both directions
     test.assertEqual(len(set(body_objects(model)[:2].tolist())), 1)  # the two joined bodies are one object
-    steps, dt = 60, 1.0 / 240.0
-    state = _run(solver, model, steps, dt)
-    position = state.body_q.numpy()[:, :3]
-    test.assertTrue(np.isfinite(state.body_q.numpy()).all())
-    fall = top - length - position[free, 2]
-    test.assertGreater(fall, 0.25)  # the free body falls 0.31 m in this time
+    # The two boxes hang at rest at the upper limit of their joints. No forward kinematics: the default joint
+    # coordinates would put both boxes on their anchors.
+    state, other, control = model.state(), model.state(), model.control()
     anchor = np.array([0.0, 0.0, top])
-    test.assertLess(np.linalg.norm(position[upper] - anchor) - length, 0.1 * fall)
-    test.assertLess(np.linalg.norm(position[lower] - position[upper]) - length, 0.1 * fall)
+    for _ in range(60):
+        state.clear_forces()
+        solver.step(state, other, control, None, 1.0 / 240.0)
+        state, other = other, state
+        position = state.body_q.numpy()[:, :3]
+        test.assertTrue(np.isfinite(position).all())
+        # the weight stretches the joints by 0.2 mm and 0.1 mm
+        test.assertLess(abs(np.linalg.norm(position[upper] - anchor) - length), 1.0e-3)
+        test.assertLess(abs(np.linalg.norm(position[lower] - position[upper]) - length), 1.0e-3)
+    test.assertGreater(top - length - position[free, 2], 0.25)  # the free body falls 0.31 m in this time
 
 
 def test_attachment_holds_a_particle(test: TestSolverNeIO, device: torch.device) -> None:
@@ -1304,7 +1599,7 @@ def test_model_change_binds_the_optimizers_again(test: TestSolverNeIO, device: t
     model.body_flags.assign(flags)
     solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
     test.assertTrue(bool(solver.rigid_optimizer.kinematic[2]))
-    test.assertTrue(bool(solver._body_kinematic[2]))
+    test.assertEqual(float(solver.body_inv_mass_effective.numpy()[2]), 0.0)
     test.assertEqual(float(solver.rigid_optimizer.last_update.abs().max()), 0.0)  # a fresh history
     state = _run(solver, model, 2, 1.0 / 240.0)
     np.testing.assert_array_equal(state.body_q.numpy()[2], model.body_q.numpy()[2])
@@ -1322,8 +1617,12 @@ for _name, _function in (
     ("test_rigid_network_parity", test_rigid_network_parity),
     ("test_rigid_history_transport_parity", test_rigid_history_transport_parity),
     ("test_deformable_network_parity", test_deformable_network_parity),
+    ("test_history_store", test_history_store),
+    ("test_applied_direction", test_applied_direction),
+    ("test_update_filters", test_update_filters),
     ("test_frame_fit_parity", test_frame_fit_parity),
     ("test_network_with_two_step_scales", test_network_with_two_step_scales),
+    ("test_scale_response", test_scale_response),
 ):
     add_function_test(TestNeIONetwork, _name, _function)
 

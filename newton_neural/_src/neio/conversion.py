@@ -56,12 +56,19 @@ _RIGID_REQUIRED = {
     "rigid_baseline": True,  # force and torque inputs with one RMS each per object, two step scales
     "scale_split": True,
     "scale_mode": "global",
-    "scale_response": "original",
 }
-# read on their own: the window sets the input size, the two start scales and the carry ratio become settings
-_RIGID_IGNORED = {"history_window", "initial_linear_scale", "initial_rotational_scale", "scale_carry_ratio"}
-_RIGID_ABSENT = {"scale_response": "original"}  # the value of a training file that was written before the key
+# read on their own: the window sets the input size; the two start scales, the carry ratio and the scale response
+# become settings
+_RIGID_IGNORED = {
+    "history_window",
+    "initial_linear_scale",
+    "initial_rotational_scale",
+    "scale_carry_ratio",
+    "scale_response",
+}
 _RIGID_CARRY_RATIO = 1.0e6  # the value of the training network for a file without the key
+# training value -> the name in this package; a file that was written before the key has the first
+_RIGID_SCALE_RESPONSE = {"original": "original", "log-reciprocal": "log_reciprocal"}
 # What the training did around the network: (key of the training file, value of a file without the key, the
 # training value -> the name in this package). The checkpoint stores it as metadata.
 _RIGID_TRAINING = {
@@ -69,12 +76,18 @@ _RIGID_TRAINING = {
     "history_at_step_start": (
         "step_history",
         "carry",
-        {"carry": "carry", "clear": "clear", "keep-scale": "keep_scale"},
+        {"carry": "carry", "clear": "clear", "keep-scale": "keep_scale", "reset-scale": "reset_scale"},
     ),
+    # "mixed": the training drew one of the three starts for each world at each time step
     "initialization": (
         "pose_guess",
         "full",
-        {"full": "inertia-full", "velocity": "inertia-velocity-only", "adaptive-gravity": "inertia-adaptive"},
+        {
+            "full": "inertia-full",
+            "velocity": "inertia-velocity-only",
+            "adaptive-gravity": "inertia-adaptive",
+            "mixed": "mixed",
+        },
     ),
 }
 
@@ -128,13 +141,18 @@ def convert_training_checkpoint(
             if value not in names:
                 raise ValueError(f"{source}: network config {key} = {value!r}; NeIO supports {tuple(names)}")
             metadata[name_here] = names[value]
-        missing = sorted((set(_RIGID_REQUIRED) - set(_RIGID_ABSENT)) - set(config))
+        missing = sorted(set(_RIGID_REQUIRED) - set(config))
         if missing:
             raise ValueError(f"{source}: the network config lacks {missing}; it is not a file of NeIO rigid")
         _check_config(config, _RIGID_REQUIRED, _RIGID_IGNORED, source)
         window = config.get("history_window", 1)
         if type(window) is not int or window < 1:
             raise ValueError(f"{source}: network config history_window = {window!r}; it must be a positive integer")
+        response = config.get("scale_response", "original")
+        if response not in _RIGID_SCALE_RESPONSE:
+            raise ValueError(
+                f"{source}: network config scale_response = {response!r}; NeIO supports {tuple(_RIGID_SCALE_RESPONSE)}"
+            )
         network = NeIONetwork(
             6 + 12 * window,
             192,
@@ -145,6 +163,7 @@ def convert_training_checkpoint(
             history_window=window,
             initial_rotational_scale=float(config["initial_rotational_scale"]),
             scale_carry_ratio=float(config.get("scale_carry_ratio", _RIGID_CARRY_RATIO)),
+            scale_response=_RIGID_SCALE_RESPONSE[response],
         )
         model = "NeIORigid"
         if "skipped" in saved:  # training steps that made no weight update

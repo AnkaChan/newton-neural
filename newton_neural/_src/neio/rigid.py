@@ -23,8 +23,9 @@ import warp as wp
 from newton import JointType
 from torch import Tensor
 
+from . import optimizer_kernels as OK
 from .learned import LearnedOptimizer
-from .network import group_amax, group_sum, history_features
+from .network import group_sum
 from .optimizer import NeIOStateData
 
 if TYPE_CHECKING:
@@ -35,39 +36,10 @@ _SETTINGS = {
     "vector_size": (6,),
     "scale_size": (2,),
     "depth": (1,),
+    "scale_response": ("original", "log_reciprocal"),
 }
 """Network settings of a rigid checkpoint with the values this optimizer supports. ``input_size``,
 ``history_window``, the two start scales and the carry ratio are checked on their own."""
-
-
-def quat_rotate(q: Tensor, v: Tensor) -> Tensor:
-    """Rotate ``v`` [N, 3] by the quaternions ``q`` [N, 4] (x, y, z, w)."""
-    u, w = q[:, :3], q[:, 3:4]
-    t = 2.0 * torch.linalg.cross(u, v)
-    return v + w * t + torch.linalg.cross(u, t)
-
-
-def quat_rotate_inv(q: Tensor, v: Tensor) -> Tensor:
-    """Rotate ``v`` by the inverse of ``q``."""
-    u, w = q[:, :3], q[:, 3:4]
-    t = 2.0 * torch.linalg.cross(u, v)
-    return v - w * t + torch.linalg.cross(u, t)
-
-
-def quat_relative(a: Tensor, b: Tensor) -> Tensor:
-    """The rotation ``inverse(a) * b`` [N, 4]; its vector part is exactly zero for equal orientations."""
-    b = torch.where((a * b).sum(-1, keepdim=True) < 0, -b, b)
-    ax, ay, az, aw = (-a[:, 0], -a[:, 1], -a[:, 2], a[:, 3])  # the conjugate of a
-    dx, dy, dz, dw = (b - a).unbind(-1)
-    vector = torch.stack(
-        (
-            aw * dx + ax * dw + ay * dz - az * dy,
-            aw * dy - ax * dz + ay * dw + az * dx,
-            aw * dz + ax * dy - ay * dx + az * dw,
-        ),
-        -1,
-    )
-    return torch.cat((vector, (a * b).sum(-1, keepdim=True)), -1)
 
 
 def body_objects(model: newton.Model) -> np.ndarray:
@@ -87,27 +59,6 @@ def body_objects(model: newton.Model) -> np.ndarray:
     world = model.body_world.numpy() if model.body_world is not None else np.zeros(body_count, dtype=np.int64)
     _, compact = np.unique(np.stack((world, label), axis=1), axis=0, return_inverse=True)
     return compact.reshape(-1).astype(np.int64)
-
-
-def object_rms(gradient: Tensor, group: Tensor, free_count: Tensor) -> Tensor:
-    """RMS of the translation part and of the rotation part of ``gradient`` [N, 6] over the free bodies of each
-    object, per body [N, 6]: the first value three times, then the second three times.
-
-    ``gradient`` is zero on the kinematic rows; ``free_count`` [G] is the number of free bodies per object. The
-    gradient is divided by the largest entry of its object and part before it is squared, because a late gradient
-    of a stiff contact can exceed the square root of the largest float32.
-    """
-    group_count = int(free_count.shape[0])
-    triples = gradient.reshape(-1, 2, 3)
-    parts = []
-    for part in range(2):
-        value = triples[:, part]
-        peak = group_amax(value.abs().amax(-1), group, group_count)
-        scaled = value / torch.where(peak > 0, peak, torch.ones_like(peak))[group, None]
-        total = group_sum(scaled.square().sum(-1), group, group_count)
-        parts.append(peak * (total / (3.0 * free_count.to(gradient.dtype).clamp_min(1.0))).sqrt())
-    rms = torch.stack(parts, -1)[group].clamp_min(torch.finfo(gradient.dtype).tiny)
-    return rms.repeat_interleave(3, dim=-1)
 
 
 class NeIORigid(LearnedOptimizer):
@@ -178,66 +129,98 @@ class NeIORigid(LearnedOptimizer):
             radius = math.log(self.network.scale_carry_ratio)
             self.min_carry_log_scale = self.initial_log_scale - radius
             self.max_carry_log_scale = self.initial_log_scale + radius
-            # body rotation in whose frame the history vectors are; any value serves an empty history
-            self._rotation = torch.zeros(body_count, 4, dtype=torch.float32, device=device)
-            self._rotation[:, 3] = 1.0
-            self._direction = torch.zeros(body_count, 6, dtype=torch.float32, device=device)
+        self._wp_min_carry_log_scale = wp.from_torch(self.min_carry_log_scale, requires_grad=False)
+        self._wp_max_carry_log_scale = wp.from_torch(self.max_carry_log_scale, requires_grad=False)
+        # arrays that only the kernels use
+        self._body_object = wp.array(body_object.cpu().numpy(), dtype=wp.int32, device=self._device)
+        self._object_free_count = wp.array(self.object_free_count.cpu().numpy(), dtype=float, device=self._device)
+        # largest magnitude and sum of the scaled squares of the force and of the torque per object, [O, 2]
+        self._peak = wp.zeros((object_count, 2), dtype=float, device=self._device)
+        self._scaled_squares = wp.zeros((object_count, 2), dtype=float, device=self._device)
+        # body rotation in whose frame the history vectors are; any value serves an empty history
+        identity = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (body_count, 1))
+        self._rotation = wp.array(identity, dtype=wp.quat, device=self._device)
+        # direction of the network, zero on a kinematic body; the history keeps it exactly, with no round trip
+        # through the world frame
+        self._direction = wp.zeros((body_count, 6), dtype=float, device=self._device)
 
     def _start_step(self) -> None:
         """Apply ``history_at_step_start``, then bring a carried step scale back into its bounds."""
         self._apply_history_option()
-        self.log_scale.copy_(torch.clamp(self.log_scale, self.min_carry_log_scale, self.max_carry_log_scale))
+        self._launch(
+            OK.clamp_log_scale,
+            self.graph.group_count,
+            [self._wp_min_carry_log_scale, self._wp_max_carry_log_scale],
+            [self._wp_log_scale],
+        )
 
-    def _transport_history(self, rotation: Tensor) -> None:
-        """Express every stored vector in the body frame of ``rotation`` [N, 4]; it was in that of the rotation of
-        the last call. A stored vector is fixed in the world, so the frame of a body that turned sees it turned
-        back."""
-        relative = quat_relative(rotation, self._rotation)
-        for value in (self.last_gradient, self.last_update, self.older):
-            if value is not None:
-                vectors = value.reshape(value.shape[0], -1, 3)
-                turned = quat_rotate(
-                    relative[:, None].expand(-1, vectors.shape[1], -1).reshape(-1, 4), vectors.reshape(-1, 3)
-                )
-                value.copy_(turned.reshape_as(value))
-        self._rotation.copy_(rotation)
+    def initialize(self, data: NeIOStateData) -> None:
+        """Keep Warp views of the iterate and of the forces of this step."""
+        self._body_q = wp.from_torch(data.body_q, dtype=wp.transform, requires_grad=False)
+        self._body_forces = wp.from_torch(data.body_forces, dtype=wp.vec3, requires_grad=False)
+        self._body_torques = wp.from_torch(data.body_torques, dtype=wp.vec3, requires_grad=False)
 
     def iterate(self, data: NeIOStateData, clear_history: bool) -> Tensor:
         """Return the update of the bodies [B, 6]: translation of the centre of mass [m], rotation vector [rad],
-        world frame."""
+        world frame. The tensor is a buffer of the optimizer; the next call writes it again."""
         if clear_history:
             self._start_step()
-        graph = self.graph
-        rotation = data.body_q[:, 3:7]
-        self._transport_history(rotation)
-        gradient = -torch.cat(
-            (quat_rotate_inv(rotation, data.body_forces), quat_rotate_inv(rotation, data.body_torques)), -1
+        body_count = self.graph.node_count
+        history = [self._wp_last_gradient, self._wp_last_update, self._wp_older]
+        self._launch(OK.transport_rigid_history, body_count, [self._body_q], [self._rotation, *history])
+        self._peak.zero_()
+        self._scaled_squares.zero_()
+        self._launch(
+            OK.evaluate_rigid_gradient,
+            body_count,
+            [self._rotation, self._body_forces, self._body_torques, self._free, self._body_object],
+            [self._gradient, self._peak],
         )
-        gradient = gradient.masked_fill(self.kinematic[:, None], 0.0)  # +gradient with respect to a body-frame step
-        rms = object_rms(gradient, self.body_object, self.object_free_count)
-        features = history_features(gradient, self.last_gradient, self.last_update, self.older, rms)
-        features = features.masked_fill(self.kinematic[:, None], 0.0)
-        direction, self._new_log_scale = self._network(features)
-        direction = direction.masked_fill(self.kinematic[:, None], 0.0)
-        self._scale = self._new_log_scale.exp()[graph.group].repeat_interleave(3, dim=-1)  # [m] x 3, [rad] x 3
-        step = self._scale * direction
-        self._gradient = gradient
-        self._direction = direction  # the history keeps it exactly, with no round trip through the world frame
-        self._proposed = torch.cat((quat_rotate(rotation, step[:, :3]), quat_rotate(rotation, step[:, 3:])), -1)
+        self._launch(
+            OK.accumulate_scaled_squares,
+            body_count,
+            [self._gradient, self._body_object, self._peak],
+            [self._scaled_squares],
+        )
+        self._launch(
+            OK.evaluate_rigid_features,
+            body_count,
+            [
+                self._gradient,
+                *history,
+                self._free,
+                self._body_object,
+                self._peak,
+                self._scaled_squares,
+                self._object_free_count,
+            ],
+            [self._wp_features],
+        )
+        network_direction = self._network()
+        self._launch(
+            OK.evaluate_rigid_update,
+            body_count,
+            [self._rotation, self._free, self._group, network_direction, self._wp_new_log_scale],
+            [self._direction, self._wp_proposed],
+        )
         return self._proposed
 
     def commit(self, applied: Tensor) -> None:
         """Store the gradient and the direction of the applied update in the history, in the body frame of this
         iteration."""
-        # A body whose update the solver applied unchanged keeps the exact direction of the network. Where the
-        # solver shortened the update, the stored direction is the applied step divided by the step scale.
-        rotation = self._rotation
-        changed = (applied != self._proposed).any(dim=1, keepdim=True)
-        converted = torch.cat(
-            (quat_rotate_inv(rotation, applied[:, :3]), quat_rotate_inv(rotation, applied[:, 3:])), -1
+        self._launch(
+            OK.evaluate_applied_direction,
+            self.graph.node_count,
+            [
+                wp.from_torch(applied, requires_grad=False),
+                self._wp_proposed,
+                self._rotation,
+                self._group,
+                self._wp_new_log_scale,
+            ],
+            [self._direction],
         )
-        direction = torch.where(changed, converted / self._scale, self._direction)
-        self._store_history(self._gradient, direction, self._proposed)
+        self._store_history(self._direction)
 
 
 def _check_closed_settings(path: Any, settings: dict[str, Any], supported: dict[str, tuple]) -> None:
@@ -253,6 +236,7 @@ def _check_closed_settings(path: Any, settings: dict[str, Any], supported: dict[
         "history_window",
         "initial_rotational_scale",
         "scale_carry_ratio",
+        "scale_response",
     }
     if set(settings) != expected:
         different = sorted(set(settings) ^ expected)

@@ -23,7 +23,7 @@ import newton
 import numpy as np
 import torch
 import warp as wp
-from newton import JointType, ParticleFlags
+from newton import JointType
 from newton.solvers import SolverBase, SolverVBD
 
 from ..core.graph import GraphedWork
@@ -66,11 +66,11 @@ class SolverNeIO(SolverVBD):
             only.
         initialization: Where the iterate starts in a step. ``"inertia-adaptive"``: at ``x + dt v + dt^2 s g``;
             the adaptive scale ``s`` in [0, 1] is the part of gravity that the node followed in the last step. A
-            body also takes its external force and torque, and its ``s`` is 1 in the first step and after a reset;
-            NeIO rigid trained with this start. ``"inertia-full"``: at the inertial target
-            ``x + dt v + dt^2 (g + f / m)``, as ``SolverVBD``. ``"inertia-velocity-only"``: at ``x + dt v``, the
-            start that NeIO deformable trained with. The objective is the same in all three: its inertial target
-            always includes gravity and the external force.
+            body also takes its external force and torque, and its ``s`` is 1 in the first step and after a reset.
+            ``"inertia-full"``: at the inertial target ``x + dt v + dt^2 (g + f / m)``, as ``SolverVBD``.
+            ``"inertia-velocity-only"``: at ``x + dt v``, the start that NeIO deformable trained with. NeIO rigid
+            trained with all three starts: its training drew one for each world at each time step. The objective
+            is the same in all three: its inertial target always includes gravity and the external force.
         contact_penalty: Normal load ``N`` of a contact of a particle (body-particle contact and self-contact)
             with penetration ``p``, stiffness ``k`` and band ``r``. ``"cubic"``: ``N = k p^2 / r``, the law that
             NeIO deformable trained with. ``"quadratic"``: ``N = k p``, the penalty of Newton's solvers.
@@ -221,7 +221,6 @@ class SolverNeIO(SolverVBD):
 
         self._first_iteration = True
         self._data = NeIOStateData()
-        self._pending_displacement: torch.Tensor | None = None
 
         if self._integrate_bodies:
             # constant inputs of the joint evaluator in its plain penalty form: every row soft, zero multipliers
@@ -243,6 +242,8 @@ class SolverNeIO(SolverVBD):
             self._body_adaptive_scale = wp.full(body_count, BODY_ADAPTIVE_SCALE_START, dtype=float, device=device)
         if has_particles:
             self._particle_q_before = wp.zeros(particle_count, dtype=wp.vec3, device=device)
+            self._particle_update = wp.zeros(particle_count, dtype=wp.vec3, device=device)
+            self._particle_applied = wp.zeros(particle_count, dtype=wp.vec3, device=device)
             self._particle_adaptive_scale = wp.zeros(particle_count, dtype=float, device=device)
         if not self._integrate_bodies:
             # the body side of a soft contact is not written then; the kernel still needs an array
@@ -251,7 +252,6 @@ class SolverNeIO(SolverVBD):
 
         self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeIORigid, self._integrate_bodies)
         self.particle_optimizer = self._bind_optimizer(particle_optimizer, NeIODeformable, has_particles)
-        self._refresh_kinematic_masks()
         # The record path of the helper puts torch on Warp's stream and, inside a capture of the caller, takes
         # torch temporaries from a private memory pool. The solver records no graph of its own.
         self._work = GraphedWork(self._advance, device, use_cuda_graph=False)
@@ -292,17 +292,6 @@ class SolverNeIO(SolverVBD):
             )
         optimizer.bind(self)
         return optimizer
-
-    def _refresh_kinematic_masks(self) -> None:
-        """Rows of the two updates that the solver never applies: kinematic bodies and kinematic particles."""
-        model = self.model
-        with torch.inference_mode(False):
-            if self.rigid_optimizer is not None:
-                self._body_kinematic = ~(wp.to_torch(self.body_inv_mass_effective) > 0.0)
-            if self.particle_optimizer is not None:
-                flags = wp.to_torch(model.particle_flags)
-                active = (flags & int(ParticleFlags.ACTIVE)) != 0
-                self._particle_kinematic = ~(active & (wp.to_torch(model.particle_mass) > 0.0))
 
     # ------------------------------------------------------------------------------------------------- Newton
     def step(
@@ -387,7 +376,6 @@ class SolverNeIO(SolverVBD):
         for optimizer in (self.rigid_optimizer, self.particle_optimizer):
             if optimizer is not None:
                 optimizer.bind(self)
-        self._refresh_kinematic_masks()
         self._work = GraphedWork(self._advance, self.device, use_cuda_graph=False)
 
     # ------------------------------------------------------------------------------------------------- phases
@@ -535,29 +523,40 @@ class SolverNeIO(SolverVBD):
             self._first_iteration = False
         self._evaluate_forces(state_in, state_out, control, contacts, dt)
 
-        # the two passes are independent: neither reads the output of the other
-        body_update = None
+        # The two passes are independent: neither reads the output of the other. The solver never applies a row
+        # of a kinematic body or particle, or a row that is not finite.
+        model = self.model
         if self.rigid_optimizer is not None:
             body_update = self.rigid_optimizer.iterate(self._data, first)
-            keep = torch.isfinite(body_update).all(dim=1) & ~self._body_kinematic
-            body_update = torch.where(keep[:, None], body_update, torch.zeros_like(body_update))
-        self._pending_displacement = None
+            wp.launch(
+                K.filter_body_update,
+                dim=model.body_count,
+                inputs=[wp.from_torch(body_update, requires_grad=False), self.body_inv_mass_effective],
+                outputs=[self._body_update],
+                device=self.device,
+            )
         if self.particle_optimizer is not None:
             displacement = self.particle_optimizer.iterate(self._data, first)
-            keep = torch.isfinite(displacement).all(dim=1) & ~self._particle_kinematic
-            self._pending_displacement = torch.where(keep[:, None], displacement, torch.zeros_like(displacement))
+            wp.launch(
+                K.filter_particle_update,
+                dim=model.particle_count,
+                inputs=[
+                    wp.from_torch(displacement, dtype=wp.vec3, requires_grad=False),
+                    model.particle_flags,
+                    model.particle_mass,
+                ],
+                outputs=[self._particle_update],
+                device=self.device,
+            )
 
-        if body_update is not None:
-            self._apply_rigid_body_update(state_in, contacts, body_update)
+        if self.rigid_optimizer is not None:
+            self._apply_rigid_body_update(state_in, contacts)
 
-    def _apply_rigid_body_update(
-        self, state_in: newton.State, contacts: newton.Contacts | None, body_update: torch.Tensor
-    ) -> None:
+    def _apply_rigid_body_update(self, state_in: newton.State, contacts: newton.Contacts | None) -> None:
         """Apply the body update to the iterate, truncate it when Divide and Truncate is on, and hand the applied
         update to the optimizer."""
         model = self.model
         wp.copy(self._body_q_before, state_in.body_q)
-        wp.to_torch(self._body_update).copy_(body_update)
         wp.launch(
             K.apply_body_update,
             dim=model.body_count,
@@ -565,7 +564,7 @@ class SolverNeIO(SolverVBD):
             outputs=[state_in.body_q],
             device=self.device,
         )
-        applied = body_update
+        applied = self._body_update
         if self.rigid_soft_enable_dat:
             self._rigid_penetration_free_truncation(state_in, contacts)
             wp.launch(
@@ -575,25 +574,40 @@ class SolverNeIO(SolverVBD):
                 outputs=[self._body_applied],
                 device=self.device,
             )
-            # a body that the truncation did not shorten keeps its update bit for bit: the optimizer history then
-            # keeps the exact body-frame step (see NeIORigid.commit)
-            truncated = wp.to_torch(self.body_truncation_ts) < 1.0
-            applied = torch.where(truncated[:, None], wp.to_torch(self._body_applied), body_update)
-        self.rigid_optimizer.commit(applied)
+            wp.launch(
+                K.keep_update_without_truncation,
+                dim=model.body_count,
+                inputs=[self.body_truncation_ts, self._body_update],
+                outputs=[self._body_applied],
+                device=self.device,
+            )
+            applied = self._body_applied
+        self.rigid_optimizer.commit(wp.to_torch(applied))
 
     def _solve_particle_iteration(
         self, state_in: newton.State, state_out: newton.State, contacts: newton.Contacts | None, dt: float
     ) -> None:
         """Apply the particle displacement of this iteration through the inherited truncation."""
-        if self.model.particle_count == 0:
+        model = self.model
+        if model.particle_count == 0:
             return
-        if self._pending_displacement is not None:
-            wp.copy(self._particle_q_before, state_in.particle_q)
-            wp.to_torch(self.particle_displacements).add_(self._pending_displacement)
-            self._penetration_free_truncation(state_in, contacts)  # writes state_in.particle_q
-            applied = wp.to_torch(state_in.particle_q) - wp.to_torch(self._particle_q_before)
-            self.particle_optimizer.commit(applied)
-            self._pending_displacement = None
+        wp.copy(self._particle_q_before, state_in.particle_q)
+        wp.launch(
+            K.add_particle_update,
+            dim=model.particle_count,
+            inputs=[self._particle_update],
+            outputs=[self.particle_displacements],
+            device=self.device,
+        )
+        self._penetration_free_truncation(state_in, contacts)  # writes state_in.particle_q
+        wp.launch(
+            K.particle_position_change,
+            dim=model.particle_count,
+            inputs=[self._particle_q_before, state_in.particle_q],
+            outputs=[self._particle_applied],
+            device=self.device,
+        )
+        self.particle_optimizer.commit(wp.to_torch(self._particle_applied))
         wp.copy(state_out.particle_q, state_in.particle_q)
 
     def _finalize_rigid_bodies(self, state_in: newton.State, state_out: newton.State, dt: float) -> None:
