@@ -1,0 +1,112 @@
+# Local frame, and the neighbour mean of the three vectors in the frame of the vertex as nine more inputs.
+# config.yaml with 200000 training steps and the same schedule shape (matched small budget).
+seed: 317
+data:
+  vto_root: ../../../../datasets/vto-dataset/dress
+  hood_root: ../../../../datasets/hood_data
+  ccraft_root: ../../../../datasets/ccraft_data
+  ccraft_garments:
+    - 'beatrice_019::bottom'
+    - 'ben_004::top_tshirt'
+    - 'ben_004::top_coat'
+    - 'ben_004::scarf'
+    - 'aaron_022::bottom_pants'
+    - 'aaron_022::top_blouse'
+    - 'celina_002::top_blouse'
+    - 'cindy_020::bottom_skirt'
+  motion_root: ../../../../datasets/vto-dataset/motions_dress_shape01_30hz
+  garments: [tshirt, dress, longsleeve, pants, shorts, tank, tshirt_unzipped]
+  body_shape_range: [-3.0, 3.0]
+  origin_start_probability: 0.0
+  # Optional root for recorded-sequence inference.
+  cloth_transformer_root: null
+  smpl_model: ../../../../datasets/SMPL_python_v.1.1.0.zip
+  split: all
+network:
+  width: 96
+  neighbor_projection: true
+  node_update_input: combined
+  depth: 1
+  initial_scale: 0.0001
+  use_pin_feature: false
+  equivariance: local
+  neighbor_vectors: mean
+material:
+  # Inference material; training samples the ranges below per episode.
+  density: 0.2
+  # Membrane stiffnesses in N/m, with thickness already included.
+  tri_ke: 10.0
+  tri_ka: 20.0
+  edge_ke: 0.001
+  friction_coefficient: 0.6
+physics:
+  timestep: 0.0033333333333333335
+  gravity: 9.81
+  gravity_axis: 1
+  # Effective contact stiffnesses in N/m.
+  body_contact_radius: 0.002
+  body_contact_stiffness: 1000.0
+  body_contact_potential: cubic
+  # Continue the signed-distance barrier quadratically below this gap.
+  body_contact_min_distance: 0.0005
+  # Shared by contacts within one cloth and between disconnected cloth pieces.
+  cloth_contact_radius: 0.002
+  cloth_contact_stiffness: 1000.0
+  cloth_contact_potential: cubic
+  friction_smoothing_velocity: 0.01
+  # Squared-length threshold for contact geometry and candidate queries.
+  edge_parallel_epsilon: 0.00001
+  topological_filter_rings: 2
+  vertex_contact_buffer_size: 256
+  edge_contact_buffer_size: 512
+solver:
+  iterations: 30
+  dat: false
+  collision_query_radius: 0.02
+  dat_gamma: 0.85
+  collision_detection: pre_post_init
+  # Used only when collision_detection is 'iterations'.
+  collision_detection_interval: 1
+  collision_rest_exclusion_radius: 0.0
+train:
+  steps: 200000
+  environment_slots: 12
+  sequence_mean_samples: 8
+  timestep_subdivisions: [10]
+  unique_timestep_horizons: []
+  # Sample once per episode; use this budget for every physical step.
+  iteration_budgets: [10, 20,30]
+  static_body_slots: 0
+  # Static slots form a separate group; they may share timesteps with motion slots.
+  static_body_unique_timesteps: true
+  static_body_iterations: 30
+  # Seconds; converted to steps using the sampled episode timestep.
+  static_body_durations: [3, 4, 5]
+  optimizer: muon
+  weight_decay: 0.000001
+  learning_rate_schedule:
+    - {step: 0, rate: 0.0001, interpolation: linear}
+    - {step: 200000, rate: 0.0000001, interpolation: cosine}
+  episode_horizons: [1, 2, 4, 8, 16, 32, 64, 128]
+  episode_horizon_slot_caps: {32: 2, 64: 2, 128: 2}
+  horizon_unlock_steps: 5000
+  horizon_max_active: 6
+  # Dimensionless multiplier shared by body/cloth stiffness; saved for inference.
+  contact_scale_start: 0.0033333333333333335
+  contact_ramp_steps: 100000
+  cloth_contact_probability: 1.0
+  material_ranges:
+    density: [0.1, 1.0]
+    tri_ke: [5, 25]
+    tri_ka: [10, 50]
+    edge_ke: [0.000001, 0.005]
+    friction_coefficient: [0.1, 1.5]
+  free_fall_probability: 0.0
+  free_fall_height: [1.0, 3.0]
+  free_fall_horizontal_radius: 0.2
+  tilt_probability: 0.0
+  tilt_max_degrees: 45.0
+  max_edge_ratio: 4.0
+  max_bad_edge_fraction: 0.05
+  log_every: 100
+  save_every: 10000

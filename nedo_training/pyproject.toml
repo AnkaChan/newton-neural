@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "learned-cloth-optimizer"
+version = "0.1.0"
+description = "A learned optimizer for self-supervised cloth simulation"
+requires-python = ">=3.12"
+dependencies = ["torch>=2.5", "numpy>=2.0", "scipy>=1.14", "PyYAML>=6.0", "warp-lang>=1.10", "smplx>=0.1.28", "trimesh>=5.1", "networkx>=3.7"]
+
+[project.optional-dependencies]
+benchmark = ["matplotlib"]
+newton = ["newton==1.7.0"]
+libuipc = ["pyuipc==0.0.29"]
+test = ["pytest>=9.1"]
+
+[tool.setuptools.packages.find]
+include = ["leco*"]
