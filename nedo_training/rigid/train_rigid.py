@@ -93,12 +93,21 @@ def main():
     parser.add_argument("--budgets", type=int, nargs="+", default=[10, 20, 30],
                         help="iteration counts per time step; each world takes one of them at random at each reset")
     parser.add_argument("--resume", default=None, help="a checkpoint of this run: continue after its step (new random states)")
+    parser.add_argument("--graph-update", action=argparse.BooleanOptionalAction, default=True,
+                        help="replay each iteration of a pool and its weight gradient as two CUDA graphs, with the "
+                             "kernels of the eager code. --no-graph-update: the energy graphs of the original trainer")
+    parser.add_argument("--compile-update", action=argparse.BooleanOptionalAction, default=False,
+                        help="with --graph-update: compile the objective, the update rule and the step functions with "
+                             "torch.compile before the capture. Fewer and larger kernels; float32 rounds in another order")
+    parser.add_argument("--graph-step", action=argparse.BooleanOptionalAction, default=True,
+                        help="replay the start of a time step, its end, the restart of a world and Newton's collision "
+                             "pass as CUDA graphs")
     parser.add_argument("--graph-energy", action=argparse.BooleanOptionalAction, default=True,
-                        help="replay fixed-topology energy and backward kernels on the rigid baseline")
+                        help="with --no-graph-update: replay fixed-topology energy and backward kernels on the rigid baseline")
     parser.add_argument("--graph-contacts", action=argparse.BooleanOptionalAction, default=True,
-                        help="also replay margin-contact kernels in padded row buffers when energy graphs are enabled")
+                        help="with --no-graph-update: also replay margin-contact kernels in padded row buffers")
     parser.add_argument("--graph-network", action="store_true",
-                        help="also capture the packed rigid training network and its parameter backward")
+                        help="with --no-graph-update: also capture the packed rigid training network and its parameter backward")
     parser.add_argument("--verify-cuda", action="store_true", help="Warp checks for a CUDA error after each kernel (names a failing kernel)")
     parser.add_argument("--save-every", type=int, default=2000)
     parser.add_argument("--log-every", type=int, default=100)
@@ -167,7 +176,8 @@ def main():
         sources={source.name: copies for source, copies in zip(pools["assets"].sources, pools["assets"].copies)} if "assets" in pools else {})))
     log = (output / "train.jsonl").open("a")
     print(json.dumps(dict(event="start", rank=rank, world_size=size, global_worlds=global_worlds, first_step=first, parameters=sum(p.numel() for p in network.parameters()), worlds=worlds,
-                          pools={name: dict(worlds=pool.model.worlds, bodies=pool.model.bodies, joints=len(pool.model.joint_child))
+                          pools={name: dict(worlds=pool.model.worlds, bodies=pool.model.bodies, joints=len(pool.model.joint_child),
+                                            contact_rows=pool.collider.contacts.rigid_contact_max)
                                  for name, pool in pools.items()})), flush=True)
 
     for pool_index, pool in enumerate(pools.values()):
@@ -178,10 +188,17 @@ def main():
         pool.reset(range(pool.model.worlds), active_horizons(first - 1, unlock))
         pool.sim.prepare()
         pool.sim.graph_network = args.graph_network
-        if args.graph_energy:
+        if args.graph_step:
+            pool.sim.use_graphs(fuse=args.graph_update and args.compile_update)
+            pool.collider.use_graph()
+        if args.graph_update:
+            from nedo_rigid.training_graph import UpdateGraph
+            pool.sim.update = UpdateGraph(pool.sim, fuse=args.compile_update)
+        elif args.graph_energy:
             from nedo_rigid.training_graph import capture_training_energy
             pool.sim.objective = capture_training_energy(pool.sim, graph_contacts=args.graph_contacts)
     started = time.monotonic()
+    captures = {}       # captures of the update graph that the log has reported, per pool
     skipped = saved.get("skipped", 0) if saved else 0
     step = first - 1
     for pool in pools.values():
@@ -196,7 +213,21 @@ def main():
         contact_scale = args.contact_scale_start + ramp * (1.0 - args.contact_scale_start)
         network.zero_grad(set_to_none=True)
         results, all_valid = {}, True
-        for name, pool in pools.items():
+        if args.graph_update:
+            gradients = None
+            for name, pool in pools.items():
+                sim = pool.sim
+                sim.contact_scale = sim.context.contact_scale = contact_scale
+                results[name] = sim.update.forward()
+                # The gradients of the pools add up, in the order of the pools.
+                gradient = sim.update.backward()
+                gradients = gradient if gradients is None else torch._foreach_add(gradients, gradient)
+            # The backward graphs ran before the validity is known: one host read decides for all pools.
+            all_valid = bool(torch.stack([valid.all() for _, valid in results.values()]).all())
+            if all_valid:
+                for parameter, gradient in zip(network.parameters(), gradients, strict=True):
+                    parameter.grad = gradient
+        for name, pool in () if args.graph_update else pools.items():
             sim = pool.sim
             sim.contact_scale = sim.context.contact_scale = contact_scale
             after, valid = sim.iterate()
@@ -251,6 +282,9 @@ def main():
                         np.savez(output / f"crash_{name}_{step}.npz", body_q=pool.collider.last_body_q,
                                  world_source=np.array(getattr(pool, "world_source", [])))
                     raise
+            if args.graph_update and len(sim.update.capture_log) > captures.get(name, 0):
+                captures[name] = len(sim.update.capture_log)
+                print(json.dumps(dict(event="capture", rank=rank, step=step, pool=name, **sim.update.capture_log[-1])), flush=True)
             if logging:
                 if sim.pose_generator is not None:
                     record[name]["pose_counts_full_velocity_adaptive"] = sim.pose_counts.tolist()

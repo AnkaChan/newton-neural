@@ -616,15 +616,4 @@ class AssetPool:
 def fresh_start(sim: RigidSim, worlds: torch.Tensor):
     """After new states were written for `worlds` (bool [W]): a fresh optimizer state, joint coordinates read anew,
     and each rotation target moved to the turn count of its joint coordinate."""
-    model = sim.model
-    sim.reset_history(worlds)
-    sim.has_acceleration[worlds] = False
-    sim.frozen[worlds] = False
-    if len(model.dof_joint):
-        dofs = worlds[model.joint_world[model.dof_joint]]
-        raw = dof_coordinates(model, *joint_coordinates(model, sim.x, sim.q))
-        turn = 2.0 * math.pi
-        near = raw + torch.remainder(model.dof_target - raw + math.pi, turn) - math.pi
-        model.dof_target[:] = torch.where(dofs & model.dof_angular, near, model.dof_target)
-        if sim.dof_value is not None:
-            sim.dof_value = torch.where(dofs, torch.nan, sim.dof_value)
+    sim.restart(worlds)

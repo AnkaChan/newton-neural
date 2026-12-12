@@ -38,6 +38,18 @@ class NewtonCollider:
         # Newton's rule: two bodies that share a joint do not collide (the world counts as body index `bodies`).
         low, high = torch.minimum(model.joint_parent, model.joint_child), torch.maximum(model.joint_parent, model.joint_child)
         self.joined = torch.unique(low * (model.bodies + 1) + high)
+        self.graph = None
+
+    def use_graph(self):
+        """Record Newton's collision pass in a Warp CUDA graph. The pass is a fixed sequence of kernels over buffers of
+        fixed capacity, so one replay does the work of the many kernel launches from Python."""
+        device = self.state.body_q.device
+        if not device.is_cuda:
+            return
+        self.pipeline.collide(self.state, self.contacts)        # loads the kernels and sizes the buffers before the capture
+        with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+            self.pipeline.collide(self.state, self.contacts)
+        self.graph = capture.graph
 
     @torch.no_grad()
     def detect(self, x: torch.Tensor, q: torch.Tensor) -> Contacts:
@@ -46,7 +58,10 @@ class NewtonCollider:
         self.body_q[:, 3:] = q.float()
         if self.keep_last:
             self.last_body_q = self.body_q.cpu().numpy().copy()
-        self.pipeline.collide(self.state, self.contacts)
+        if self.graph is None:
+            self.pipeline.collide(self.state, self.contacts)
+        else:
+            wp.capture_launch(self.graph)
         return self.unpack(self.contacts, x.dtype)
 
     def unpack(self, contacts, dtype, *, filter_joined=True):

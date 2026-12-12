@@ -55,3 +55,21 @@ def quat_normalize(q: torch.Tensor) -> torch.Tensor:
 def retract(x: torch.Tensor, q: torch.Tensor, step: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply a body step (translation, rotation vector; both in the body frame) on the right."""
     return x + quat_rotate(q, step[..., :3]), quat_normalize(quat_mul(q, quat_exp(step[..., 3:])))
+
+
+def solve3(matrix: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
+    """`matrix^-1 vector` for 3x3 matrices [..., 3, 3], by the adjugate.
+
+    A closed form of elementwise operations: a CUDA graph can record it and a compiler can fuse it, which a
+    LAPACK solve allows neither. It runs in float64 and returns the type of `vector`, so its error is the rounding
+    of the result, below the error of an LU solve in float32."""
+    m, (bx, by, bz) = matrix.double(), vector.double().unbind(-1)
+    a00, a01, a02 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2]
+    a10, a11, a12 = m[..., 1, 0], m[..., 1, 1], m[..., 1, 2]
+    a20, a21, a22 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2]
+    c00, c01, c02 = a11 * a22 - a12 * a21, a02 * a21 - a01 * a22, a01 * a12 - a02 * a11
+    c10, c11, c12 = a12 * a20 - a10 * a22, a00 * a22 - a02 * a20, a02 * a10 - a00 * a12
+    c20, c21, c22 = a10 * a21 - a11 * a20, a01 * a20 - a00 * a21, a00 * a11 - a01 * a10
+    determinant = a00 * c00 + a01 * c10 + a02 * c20
+    result = torch.stack((c00 * bx + c01 * by + c02 * bz, c10 * bx + c11 * by + c12 * bz, c20 * bx + c21 * by + c22 * bz), -1)
+    return (result / determinant[..., None]).to(vector.dtype)

@@ -12,7 +12,7 @@ import torch
 from .baseline import baseline_features, full_inertia_pose
 from .energy import (StepContext, _wrap, body_gradient, continuous_coordinates, dahl_advance, dof_coordinates, energy, energy_terms,
                      joint_coordinates, rod_strain)
-from .lie import quat_relative, quat_exp, quat_log, quat_mul, quat_normalize, quat_rotate, quat_rotate_inv, retract
+from .lie import quat_relative, quat_exp, quat_log, quat_mul, quat_normalize, quat_rotate, quat_rotate_inv, retract, solve3
 from .model import RigidModel
 from .optimizer import NeDORigidTraining
 from .state import History
@@ -68,10 +68,13 @@ class RigidSim:
         self.w = torch.zeros((bodies, 3), device=device, dtype=dtype)
         self.time = torch.zeros(model.worlds, device=device, dtype=dtype)
         self.history = self.initial_history()
-        default_log = self.history.log_scale[0].clone()
+        self.default_log = self.history.log_scale[0].clone()     # start log step scales [2]
         radius = math.log(network.scale_carry_ratio)
-        self.min_carry_log = default_log - radius
-        self.max_carry_log = default_log + radius
+        self.min_carry_log = self.default_log - radius
+        self.max_carry_log = self.default_log + radius
+        # CUDA-graph replays of the step functions, by name; None: the functions run eagerly. See `use_graphs`.
+        self.replays = None
+        self.fuse = False
         self.candidate = self.context = self.pending = None
         self.dof_value = None
         # (bodies, x, q): the pose that kinematic bodies take at the end of the next step. None: they do not move.
@@ -96,13 +99,15 @@ class RigidSim:
 
     def reset_history(self, worlds: torch.Tensor):
         """Fresh optimizer state for the given worlds (bool [W])."""
-        fresh = self.initial_history()
-        bodies = worlds[self.model.world]
-        scale_mask = worlds[self.scale_world][:, None]
-        self.history = History(torch.where(bodies[:, None], fresh.last_gradient, self.history.last_gradient),
-                               torch.where(bodies[:, None], fresh.last_update, self.history.last_update),
-                               torch.where(scale_mask, fresh.log_scale, self.history.log_scale),
-                               None if fresh.older is None else torch.where(bodies[:, None], fresh.older, self.history.older))
+        self.history = self.fresh_history(self.history, worlds)
+
+    def fresh_history(self, history: History, worlds: torch.Tensor) -> History:
+        """`history` with the start values in the given worlds (bool [W])."""
+        bodies = worlds[self.model.world][:, None]
+        zero = history.last_gradient.new_zeros(())
+        return History(torch.where(bodies, zero, history.last_gradient), torch.where(bodies, zero, history.last_update),
+                       torch.where(worlds[self.scale_world][:, None], self.default_log, history.log_scale),
+                       None if history.older is None else torch.where(bodies, zero, history.older))
 
     @staticmethod
     def transport_history(history, old_q, new_q):
@@ -119,54 +124,64 @@ class RigidSim:
         self.pose_generator = torch.Generator(device=self.x.device).manual_seed(seed)
         self.pose_counts = torch.zeros(len(POSE_GUESSES), dtype=torch.long, device=self.x.device)
 
+    def use_graphs(self, *, fuse: bool = False):
+        """Replay the start and the end of a time step as CUDA graphs from now on. `fuse`: compile them first."""
+        self.replays, self.fuse = {}, fuse
+
+    def run(self, name, function, state, *options):
+        """`function(*options, state)`, eagerly or as the replay of a CUDA graph. `state` and the result are dicts
+        of tensors; `options` are values that select a code path, so each combination has its own graph."""
+        if self.replays is None:
+            return function(*options, state)
+        key = (name, *options, *state)
+        if key not in self.replays:
+            from .training_graph import Replay
+            self.replays[key] = Replay(lambda tensors: function(*options, tensors), state, fuse=self.fuse)
+        return self.replays[key](state)
+
     @torch.no_grad()
     def prepare(self, worlds: torch.Tensor | None = None, *, pose_guess: str | None = None):
         """Start a time step at the inertial pose and detect the contacts of this step.
 
         `worlds` (bool [W]) limits this to some worlds; the others stay inside their current step."""
         model = self.model
-        h = model.timestep[model.world][:, None]
-        angular_momentum = (model.inertia @ self.w[:, :, None]).squeeze(-1)
-        # Evaluate the free spin midway through the step in the rotating body frame.
-        mid_momentum = quat_rotate_inv(quat_exp(0.5 * h * self.w), angular_momentum)
-        spin = torch.linalg.solve(model.inertia, mid_momentum.unsqueeze(-1)).squeeze(-1)
-        target_x = self.x + h * self.v
-        target_q = quat_normalize(quat_mul(self.q, quat_exp(h * spin)))
-        target_q = torch.where((spin == 0).all(-1, keepdim=True), self.q, target_q)
-        fixed = model.kinematic
-        if self.driver is not None:
-            driver = self.driver
-            kin_x, kin_q = driver.pose((self.time + model.timestep)[model.world[driver.bodies]])
-            target_x[driver.bodies], target_q[driver.bodies] = kin_x, kin_q
-            fixed = fixed.clone()
-            fixed[driver.bodies] = False
-        if self.kinematic_target is not None:
-            bodies, kin_x, kin_q = self.kinematic_target
-            target_x[bodies], target_q[bodies] = kin_x, kin_q
-            fixed = fixed.clone()
-            fixed[bodies] = False
-        target_x[fixed], target_q[fixed] = self.x[fixed], self.q[fixed]
-        start_dof = start_rate = None
+        mode = self.network.pose_guess if pose_guess is None else pose_guess
+        if mode != "mixed" and mode not in POSE_GUESSES:
+            raise ValueError(f"Unknown pose initialization {mode!r}")
+        every = worlds is None or self.context is None
+        state = dict(selected=torch.ones_like(self.frozen) if every else worlds)
+        if mode == "mixed":
+            if self.pose_generator is None:
+                mode = "full"  # deterministic inference default
+            else:
+                state["modes"] = torch.randint(len(POSE_GUESSES), (model.worlds,), device=self.x.device, generator=self.pose_generator)
+        old = self.context
+        state.update(x=self.x, q=self.q, v=self.v, w=self.w, time=self.time, last_acceleration=self.last_acceleration,
+                     has_acceleration=self.has_acceleration, **self.history.tensors("history_"))
+        # Before the first step every world is selected, so the values of the old step are not read.
+        state["candidate_x"], state["candidate_q"] = self.candidate if self.candidate is not None else (self.x, self.q)
+        state.update(target_x=self.x, target_q=self.q, start_x=self.x, start_q=self.q) if old is None else state.update(
+            target_x=old.target_x, target_q=old.target_q, start_x=old.start_x, start_q=old.start_q)
         if len(model.dof_joint):
             # `dof_value` follows each joint coordinate without the jump at 180 degrees. A caller may set it before the
-            # first step when a joint starts beyond half a turn.
-            raw = dof_coordinates(model, *joint_coordinates(model, self.x, self.q))
-            last = self.dof_value
-            # A coordinate that is NaN marks a world with a new state (a reset in training): it starts anew.
-            fresh = torch.ones_like(raw, dtype=torch.bool) if last is None else torch.isnan(last)
-            last = torch.where(fresh, raw, raw if last is None else last)
-            self.dof_value = torch.where(fresh, raw, continuous_coordinates(model, raw, last))
-            start_dof = self.dof_value
-            # Velocity of each joint coordinate over the last step (zero before the first step); the armature term uses it.
-            dof_h = model.timestep[model.joint_world[model.dof_joint]]
-            start_rate = (self.dof_value - last) / dof_h
+            # first step when a joint starts beyond half a turn. NaN marks a coordinate that starts anew.
+            nan = model.dof_ke.new_full((len(model.dof_joint),), torch.nan)
+            state["dof_value"] = nan if self.dof_value is None else self.dof_value
+            state["start_dof"], state["start_dof_rate"] = (nan, nan) if old is None else (old.start_dof, old.start_dof_rate)
+        if self.kinematic_target is not None or model.rod_dahl_eps is not None:
+            out = self.start_step(mode, state)      # these read values that change outside the model: no graph
+        else:
+            out = self.run("start", self.start_step, state, mode)
+        self.dof_value = out.get("dof_value")
+        self.history = History.from_tensors(out, "history_")
+        if "pose_counts" in out:
+            self.pose_counts += out["pose_counts"]
         rod_stress = None
         if model.rod_dahl_eps is not None:
             assert worlds is None, "Dahl friction: all worlds step together"
             # Newton's rule: the strain at the step start, with the kinematic bodies already at their new pose.
-            pose_x, pose_q = self.x.clone(), self.q.clone()
-            pose_x[~fixed & model.kinematic], pose_q[~fixed & model.kinematic] = target_x[~fixed & model.kinematic], target_q[~fixed & model.kinematic]
-            strain = rod_strain(model, pose_x, pose_q)[:, 3:]
+            moved = model.kinematic[:, None] & ~self.fixed_bodies()[:, None]
+            strain = rod_strain(model, torch.where(moved, out["target_x"], self.x), torch.where(moved, out["target_q"], self.q))[:, 3:]
             if self.dahl is None:
                 self.dahl = (strain, torch.zeros_like(strain), torch.zeros_like(strain))
             last_strain, last_change, stress = self.dahl
@@ -175,48 +190,139 @@ class RigidSim:
             change = torch.cat((change[:, :2], _wrap(change[:, 2:])), -1)
             rod_stress = dahl_advance(change, last_change, stress, limit, model.rod_dahl_tau[:, None])
             rod_stress = torch.maximum(torch.minimum(rod_stress, limit), -limit)
-        guess_x, guess_q = target_x, target_q
-        if self.network.step_history == "reset-scale":
-            previous = self.history.log_scale
-            initial = previous.new_tensor([self.network.initial_scale, self.network.initial_rotational_scale]).log()
-            self.history.log_scale = (initial.expand_as(previous) if worlds is None else
-                                      torch.where(worlds[self.scale_world, None], initial, previous))
-        elif self.network.step_history != "carry":
-            selected = torch.ones_like(self.frozen) if worlds is None else worlds
-            previous_scale = self.history.log_scale
-            self.reset_history(selected)
-            if self.network.step_history == "keep-scale":
-                self.history.log_scale = previous_scale
-        previous = self.history.log_scale
-        bounded = torch.clamp(previous, self.min_carry_log, self.max_carry_log)
-        self.history.log_scale = bounded if worlds is None else torch.where(
-            worlds[self.scale_world, None], bounded, previous)
-        mode = self.network.pose_guess if pose_guess is None else pose_guess
-        if mode != "mixed" and mode not in POSE_GUESSES:
-            raise ValueError(f"Unknown pose initialization {mode!r}")
+        pose_x, pose_q = out["candidate_x"], out["candidate_q"]
+        contacts = None
+        if self.collider is not None:
+            contacts = self.collider.detect(pose_x, pose_q)
+            if not every:
+                keep = (~worlds[old.contacts.world]).nonzero().flatten()
+                take = worlds[contacts.world].nonzero().flatten()
+                contacts = type(contacts)(*[None if a is None or b is None else torch.cat((a[keep], b[take]))
+                                            for a, b in zip(vars(old.contacts).values(), vars(contacts).values())])
+        self.context = StepContext(out["target_x"], out["target_q"], out["start_x"], out["start_q"], contacts, self.contact_scale,
+                                   out.get("start_dof"), out.get("start_dof_rate"), rod_stress, True)
+        self.candidate = (pose_x, pose_q)
+        if every:
+            self.iteration.zero_()
+        else:
+            self.iteration[worlds] = 0
+
+    @torch.no_grad()
+    def restart(self, worlds: torch.Tensor, drive=None):
+        """After new states were written for `worlds` (bool [W]): a fresh optimizer state, joint coordinates read
+        anew, and each rotation target moved to the turn count of its joint coordinate.
+
+        `drive` (offset [D], mask [D]): first put the drive target of the masked coordinates of these worlds at the
+        new coordinate plus the offset, inside the joint limits."""
+        model = self.model
+        state = dict(selected=worlds, has_acceleration=self.has_acceleration, frozen=self.frozen, **self.history.tensors("history_"))
+        if len(model.dof_joint):
+            state.update(x=self.x, q=self.q, dof_target=model.dof_target)
+            if self.dof_value is not None:
+                state["dof_value"] = self.dof_value
+            if drive is not None:
+                state["drive_offset"], state["drive_mask"] = drive
+        out = self.run("restart", self.restart_state, state)
+        self.history = History.from_tensors(out, "history_")
+        self.has_acceleration, self.frozen = out["has_acceleration"], out["frozen"]
+        if "dof_target" in out:
+            model.dof_target.copy_(out["dof_target"])       # the model keeps its storage: graphs read it in place
+        if "dof_value" in out:
+            self.dof_value = out["dof_value"]
+
+    def restart_state(self, state):
+        """`restart` as a function of tensors with fixed shapes."""
+        model, selected = self.model, state["selected"]
+        out = dict(has_acceleration=state["has_acceleration"] & ~selected, frozen=state["frozen"] & ~selected,
+                   **self.fresh_history(History.from_tensors(state, "history_"), selected).tensors("history_"))
+        if "dof_target" in state:
+            dofs = selected[model.joint_world[model.dof_joint]]
+            raw = dof_coordinates(model, *joint_coordinates(model, state["x"], state["q"]))
+            target = state["dof_target"]
+            if "drive_offset" in state:
+                held = torch.maximum(torch.minimum(raw + state["drive_offset"], model.dof_hi), model.dof_lo)
+                target = torch.where(dofs & state["drive_mask"], held, target)
+            turn = 2.0 * math.pi
+            near = raw + torch.remainder(target - raw + math.pi, turn) - math.pi
+            out["dof_target"] = torch.where(dofs & model.dof_angular, near, target)
+            if "dof_value" in state:
+                out["dof_value"] = torch.where(dofs, torch.nan, state["dof_value"])
+        return out
+
+    def fixed_bodies(self):
+        """Kinematic bodies that keep their pose over a step: those without a driver and without a target."""
+        fixed = self.model.kinematic
+        for bodies in ([] if self.driver is None else [self.driver.bodies]) + ([] if self.kinematic_target is None else [self.kinematic_target[0]]):
+            fixed = fixed.index_fill(0, bodies, False)       # no host value: a CUDA graph can record it
+        return fixed
+
+    def start_step(self, mode, state):
+        """The start of a time step for the worlds `selected`, as a function of tensors with fixed shapes.
+
+        `state`: the sim state, the history, the candidate pose and the context of the running step. Returns the
+        context tensors, the candidate pose, the history and the joint coordinates with the new step in the
+        selected worlds and the running step in the others."""
+        model = self.model
+        x, q, v, w, selected = state["x"], state["q"], state["v"], state["w"], state["selected"]
+        body = selected[model.world][:, None]
+        h = model.timestep[model.world][:, None]
+        angular_momentum = (model.inertia @ w[:, :, None]).squeeze(-1)
+        # Evaluate the free spin midway through the step in the rotating body frame.
+        mid_momentum = quat_rotate_inv(quat_exp(0.5 * h * w), angular_momentum)
+        spin = solve3(model.inertia, mid_momentum)
+        target_x = x + h * v
+        target_q = quat_normalize(quat_mul(q, quat_exp(h * spin)))
+        target_q = torch.where((spin == 0).all(-1, keepdim=True), q, target_q)
+        if self.driver is not None:
+            driver = self.driver
+            kin_x, kin_q = driver.pose((state["time"] + model.timestep)[model.world[driver.bodies]])
+            target_x[driver.bodies], target_q[driver.bodies] = kin_x, kin_q
+        if self.kinematic_target is not None:
+            bodies, kin_x, kin_q = self.kinematic_target
+            target_x[bodies], target_q[bodies] = kin_x, kin_q
+        fixed = self.fixed_bodies()[:, None]
+        target_x, target_q = torch.where(fixed, x, target_x), torch.where(fixed, q, target_q)
+        out = {}
+        if "dof_value" in state:
+            raw = dof_coordinates(model, *joint_coordinates(model, x, q))
+            last = state["dof_value"]
+            fresh = torch.isnan(last)
+            last = torch.where(fresh, raw, last)
+            out["dof_value"] = torch.where(fresh, raw, continuous_coordinates(model, raw, last))
+            # Velocity of each joint coordinate over the last step (zero before the first step); the armature term uses it.
+            rate = (out["dof_value"] - last) / model.timestep[model.joint_world[model.dof_joint]]
+            dofs = selected[model.joint_world[model.dof_joint]]
+            out["start_dof"] = torch.where(dofs, out["dof_value"], state["start_dof"])
+            out["start_dof_rate"] = torch.where(dofs, rate, state["start_dof_rate"])
+        history = History.from_tensors(state, "history_")
+        scales = selected[self.scale_world, None]
+        policy = self.network.step_history
+        if policy == "reset-scale":
+            history.log_scale = torch.where(scales, self.default_log, history.log_scale)
+        elif policy != "carry":
+            previous = history.log_scale
+            history = self.fresh_history(history, selected)
+            if policy == "keep-scale":
+                history.log_scale = previous
+        bounded = torch.clamp(history.log_scale, self.min_carry_log, self.max_carry_log)
+        history.log_scale = torch.where(scales, bounded, history.log_scale)
         modes = None
-        if mode == "mixed":
-            if self.pose_generator is None:
-                mode = "full"  # deterministic inference default
-            else:
-                per_world = torch.randint(len(POSE_GUESSES), (model.worlds,), device=self.x.device,
-                                          generator=self.pose_generator)
-                selected = torch.ones_like(self.frozen) if worlds is None else worlds
-                self.pose_counts += torch.stack([(selected & (per_world == i)).sum()
-                                                 for i in range(len(POSE_GUESSES))])
-                modes = per_world[model.world, None]
+        if "modes" in state:
+            out["pose_counts"] = torch.stack([(selected & (state["modes"] == i)).sum() for i in range(len(POSE_GUESSES))])
+            modes = state["modes"][model.world, None]
+        guess_x, guess_q = target_x, target_q
         if mode != "velocity":
             gravity = model.gravity[model.world]
             if mode in ("adaptive-gravity", "mixed"):
                 denom = gravity.square().sum(-1, keepdim=True)
-                fraction = (self.last_acceleration * gravity).sum(-1, keepdim=True) / torch.where(denom > 0, denom, 1)
-                weight = torch.where(self.has_acceleration[model.world, None], fraction.clamp(0, 1), 1)
+                fraction = (state["last_acceleration"] * gravity).sum(-1, keepdim=True) / torch.where(denom > 0, denom, 1)
+                weight = torch.where(state["has_acceleration"][model.world, None], fraction.clamp(0, 1), 1)
                 if modes is not None:
                     weight = torch.where(modes == POSE_GUESSES.index("adaptive-gravity"), weight, 1)
                 gravity = gravity * weight
-            guess_x, guess_q = full_inertia_pose(model, self.q, self.w, target_x, target_q, h, gravity=gravity)
+            guess_x, guess_q = full_inertia_pose(model, q, w, target_x, target_q, h, gravity=gravity)
         if mode == "velocity" or modes is not None:
-            free_q = quat_normalize(quat_mul(self.q, quat_exp(h * self.w)))
+            free_q = quat_normalize(quat_mul(q, quat_exp(h * w)))
             velocity_q = torch.where(model.kinematic[:, None], target_q, free_q)
             if modes is None:
                 guess_q = velocity_q
@@ -224,68 +330,71 @@ class RigidSim:
                 use_velocity = modes == POSE_GUESSES.index("velocity")
                 guess_x = torch.where(use_velocity, target_x, guess_x)
                 guess_q = torch.where(use_velocity, velocity_q, guess_q)
-        old_q = self.candidate[1] if self.candidate is not None else self.q
+        old_q = state["candidate_q"]
         # Reset worlds may have been teleported. Their history is already zero.
-        next_q = guess_q if worlds is None else torch.where(worlds[model.world, None], guess_q, old_q)
-        self.history = self.transport_history(self.history, old_q, next_q)
-        if worlds is None or self.context is None:
-            contacts = self.collider.detect(guess_x, guess_q) if self.collider is not None else None
-            self.context = StepContext(target_x, target_q, self.x.clone(), self.q.clone(), contacts, self.contact_scale, start_dof,
-                                       start_rate, rod_stress, True)
-            self.candidate = (guess_x.clone(), guess_q.clone())
-            self.iteration.zero_()
-            return
-        old, body = self.context, worlds[model.world][:, None]
-        pose_x, pose_q = torch.where(body, guess_x, self.candidate[0]), torch.where(body, guess_q, self.candidate[1])
-        contacts = None
-        if self.collider is not None:
-            new = self.collider.detect(pose_x, pose_q)
-            keep = (~worlds[old.contacts.world]).nonzero().flatten()
-            take = worlds[new.world].nonzero().flatten()
-            contacts = type(new)(*[None if a is None or b is None else torch.cat((a[keep], b[take]))
-                                   for a, b in zip(vars(old.contacts).values(), vars(new).values())])
-        if start_dof is not None:
-            start_dof = torch.where(worlds[model.joint_world[model.dof_joint]], start_dof, old.start_dof)
-            start_rate = torch.where(worlds[model.joint_world[model.dof_joint]], start_rate, old.start_dof_rate)
-        self.context = StepContext(torch.where(body, target_x, old.target_x), torch.where(body, target_q, old.target_q),
-                                   torch.where(body, self.x, old.start_x), torch.where(body, self.q, old.start_q),
-                                   contacts, self.contact_scale, start_dof, start_rate, margin_contact=True)
-        self.candidate = (pose_x, pose_q)
-        self.iteration[worlds] = 0
+        history = self.transport_history(history, old_q, torch.where(body, guess_q, old_q))
+        out.update(target_x=torch.where(body, target_x, state["target_x"]), target_q=torch.where(body, target_q, state["target_q"]),
+                   start_x=torch.where(body, x, state["start_x"]), start_q=torch.where(body, q, state["start_q"]),
+                   candidate_x=torch.where(body, guess_x, state["candidate_x"]), candidate_q=torch.where(body, guess_q, old_q),
+                   **history.tensors("history_"))
+        return out
 
     def features(self, gradient):
         model = self.model
         return baseline_features(gradient, self.history, model.kinematic, model.object_ids, self.object_count)
 
-    def iterate(self):
-        """One optimizer iteration. Returns the objective after the update per world and a validity flag per world.
-        With autograd on, the objective carries the gradient to the network weights."""
+    def proposal(self, x, q, context, history, frozen, objective=energy, rule=None):
+        """One optimizer iteration as a function of tensors: the candidate pose, the step context, the history and
+        the frozen flag of each world. No step reads the host and every shape is fixed, so a CUDA graph can replay it.
+
+        `rule` replaces `update_rule`, for a compiled form of it.
+
+        Returns the objective after the update per world (with autograd on it carries the gradient to the network
+        weights), a validity flag per world, the objective before the update, the proposed pose (x, q) and the
+        four tensors of the history that follows, in the frame of the proposed pose."""
+        gradient, before = body_gradient(self.model, x, q, context, objective)
+        tensors = [value for value in vars(history).values() if value is not None]
+        new_x, new_q, bodies_valid, *next_history = (rule or self.update_rule)(gradient, x, q, frozen, *tensors)
+        after = objective(self.model, new_x, new_q, context)
+        valid = torch.isfinite(after) & bodies_valid
+        if history.older is None:
+            next_history.append(None)
+        return (after, valid, before, new_x.detach(), new_q.detach(), *next_history)
+
+    def update_rule(self, gradient, x, q, frozen, last_gradient, last_update, log_scale, older=None):
+        """From the gradient at the candidate pose to the proposed pose: the features, the network and the step.
+
+        Returns the proposed pose (x, q), which carries the gradient to the network weights, a flag per world that
+        every body got a finite step inside the position limit, and the tensors of the history that follows."""
         model = self.model
-        x, q = self.candidate
-        gradient, before = body_gradient(model, x, q, self.context, self.objective)
-        features, raw_gradient = self.features(gradient)
+        history = History(last_gradient, last_update, log_scale, older)
+        features, raw_gradient = baseline_features(gradient, history, model.kinematic, model.object_ids, self.object_count)
         if self.graph_network:
             from .training_graph import network_proposal
-            direction, log_scale = network_proposal(self, features, self.history.log_scale)
+            direction, log_scale = network_proposal(self, features, history.log_scale)
         else:
-            direction, log_scale = self.network.propose(features, self.history.log_scale, self.topology)
-        direction = direction.masked_fill((model.kinematic | self.frozen[model.world])[:, None], 0.)
+            direction, log_scale = self.network.propose(features, history.log_scale, self.topology)
+        direction = direction.masked_fill((model.kinematic | frozen[model.world])[:, None], 0.)
         body_log_scale = log_scale[self.scale_ids].repeat_interleave(3, dim=-1)
         scale = body_log_scale.exp()
         update = scale * direction
         new_x, new_q = retract(x, q, update)
         stored_update = direction.detach()
-        after = self.objective(model, new_x, new_q, self.context)
         # A body that leaves the position limit makes its world invalid, like a non-finite update. Far-away bodies
         # also break the collision detection: at 1e12 m all bodies overlap in float32 and the contact count explodes.
-        bad_body = ~torch.isfinite(update).all(-1) | (new_x.abs().amax(-1) > self.position_limit)
-        bad_world = torch.zeros(model.worlds, dtype=torch.bool, device=after.device).index_fill_(0, model.world[bad_body], True)
-        valid = torch.isfinite(after) & ~bad_world
-        scale_ok = torch.isfinite(scale) & torch.isfinite(body_log_scale) & torch.isfinite(stored_update)
-        valid &= torch.segment_reduce(scale_ok.all(-1).to(x.dtype), "min", lengths=model.lengths).bool()
-        history = History(raw_gradient, stored_update, log_scale.detach(), self.history.shifted())
-        self.pending = (new_x.detach(), new_q.detach(), self.transport_history(history, q, new_q.detach()))
-        self.before = before
+        body_ok = torch.isfinite(update).all(-1) & ~(new_x.abs().amax(-1) > self.position_limit)
+        body_ok &= (torch.isfinite(scale) & torch.isfinite(body_log_scale) & torch.isfinite(stored_update)).all(-1)
+        bodies_valid = torch.segment_reduce(body_ok.to(x.dtype), "min", lengths=model.lengths, unsafe=True).bool()
+        following = self.transport_history(History(raw_gradient, stored_update, log_scale.detach(), history.shifted()),
+                                           q, new_q.detach())
+        return (new_x, new_q, bodies_valid, *(value for value in vars(following).values() if value is not None))
+
+    def iterate(self):
+        """One optimizer iteration. Returns the objective after the update per world and a validity flag per world.
+        With autograd on, the objective carries the gradient to the network weights."""
+        after, valid, self.before, new_x, new_q, *history = self.proposal(
+            *self.candidate, self.context, self.history, self.frozen, self.objective)
+        self.pending = (new_x, new_q, History(*history))
         return after, valid
 
     @torch.no_grad()
@@ -307,12 +416,7 @@ class RigidSim:
     def finish(self, worlds: torch.Tensor | None = None):
         """End the time step of all worlds, or of the given worlds (bool [W])."""
         model = self.model
-        h = model.timestep[model.world][:, None]
         new_x, new_q = self.candidate
-        v = (new_x - self.x) / h
-        selected = torch.ones_like(self.frozen) if worlds is None else worlds
-        self.last_acceleration = torch.where(selected[model.world, None], (v - self.v) / h, self.last_acceleration)
-        self.has_acceleration |= selected
         if model.rod_dahl_eps is not None:
             last_strain, last_change, stress = self.dahl
             strain = rod_strain(model, new_x, new_q)[:, 3:]
@@ -320,22 +424,33 @@ class RigidSim:
             change = torch.cat((change[:, :2], _wrap(change[:, 2:])), -1)
             limit = model.rod_ke[:, 3:] * model.rod_dahl_eps[:, None]
             self.dahl = (strain, change, dahl_advance(change, last_change, stress, limit, model.rod_dahl_tau[:, None]))
-        turn = quat_relative(self.q, new_q)
+        state = dict(selected=torch.ones_like(self.frozen) if worlds is None else worlds, new_x=new_x, new_q=new_q,
+                     x=self.x, q=self.q, v=self.v, w=self.w, time=self.time, target_q=self.context.target_q,
+                     last_acceleration=self.last_acceleration, has_acceleration=self.has_acceleration)
+        out = self.run("end", self.end_step, state)
+        self.x, self.q, self.v, self.w, self.time = out["x"], out["q"], out["v"], out["w"], out["time"]
+        self.last_acceleration, self.has_acceleration = out["last_acceleration"], out["has_acceleration"]
+
+    def end_step(self, state):
+        """The end of a time step for the worlds `selected`, as a function of tensors with fixed shapes: the new
+        pose becomes the state, and the velocities follow from the motion over the step."""
+        model = self.model
+        selected, new_x, new_q, x, q = state["selected"], state["new_x"], state["new_q"], state["x"], state["q"]
+        h = model.timestep[model.world][:, None]
+        v = (new_x - x) / h
+        body = selected[model.world][:, None]
+        turn = quat_relative(q, new_q)
         # Free rotation carries constant world angular momentum. The optimized rotation
         # relative to the inertia target contributes the impulse from the step objective.
-        start_momentum = (model.inertia @ self.w.unsqueeze(-1)).squeeze(-1)
+        start_momentum = (model.inertia @ state["w"].unsqueeze(-1)).squeeze(-1)
         end_momentum = quat_rotate_inv(turn, start_momentum)
-        free_spin = torch.linalg.solve(model.inertia, end_momentum.unsqueeze(-1)).squeeze(-1)
-        correction = quat_log(quat_relative(self.context.target_q, new_q)) / h
+        free_spin = solve3(model.inertia, end_momentum)
+        correction = quat_log(quat_relative(state["target_q"], new_q)) / h
         w = torch.where(model.kinematic[:, None], quat_log(turn) / h, free_spin + correction)
-        if worlds is None:
-            self.v, self.w, self.x, self.q = v, w, new_x, new_q
-            self.time = self.time + model.timestep
-            return
-        body = worlds[model.world][:, None]
-        self.v, self.w = torch.where(body, v, self.v), torch.where(body, w, self.w)
-        self.x, self.q = torch.where(body, new_x, self.x), torch.where(body, new_q, self.q)
-        self.time = torch.where(worlds, self.time + model.timestep, self.time)
+        return dict(x=torch.where(body, new_x, x), q=torch.where(body, new_q, q), v=torch.where(body, v, state["v"]),
+                    w=torch.where(body, w, state["w"]), time=torch.where(selected, state["time"] + model.timestep, state["time"]),
+                    last_acceleration=torch.where(body, (v - state["v"]) / h, state["last_acceleration"]),
+                    has_acceleration=state["has_acceleration"] | selected)
 
     @torch.no_grad()
     def step(self, iterations: int | None = None, *, pose_guess: str | None = None):

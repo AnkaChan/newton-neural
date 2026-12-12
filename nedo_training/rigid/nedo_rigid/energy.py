@@ -127,19 +127,34 @@ def continuous_coordinates(model: RigidModel, value, start):
     return torch.where(model.dof_angular, near, value)
 
 
+def _contact_poses(contacts: Contacts, x, q):
+    """Positions and rotations to index with the two bodies of each contact: (xe, qe, index0, index1).
+
+    The world is a body of most contacts. `_extended` gives it one row, and the derivative of `xe[index]` sorts the
+    index and adds each run of equal entries in one GPU thread: with thousands of contacts on the ground that run
+    took most of the GPU time of a training update. Here each contact has a world row of its own, so the runs are
+    as short as the contact count of a body. The values and the sums for the bodies are those of `_extended`."""
+    rows, bodies = len(contacts.body0), len(x)
+    identity = q.new_zeros((1, 4))
+    identity[0, 3].fill_(1.0)
+    xe, qe = torch.cat((x, x.new_zeros((rows, 3)))), torch.cat((q, identity.expand(rows, 4)))
+    own = bodies + torch.arange(rows, device=x.device)
+    return xe, qe, torch.where(contacts.body0 == bodies, own, contacts.body0), torch.where(contacts.body1 == bodies, own, contacts.body1)
+
+
 def contact_points(contacts: Contacts, x, q):
-    xe, qe = _extended(x, q)
-    return (xe[contacts.body0] + quat_rotate(qe[contacts.body0], contacts.point0),
-            xe[contacts.body1] + quat_rotate(qe[contacts.body1], contacts.point1))
+    xe, qe, body0, body1 = _contact_poses(contacts, x, q)
+    return (xe[body0] + quat_rotate(qe[body0], contacts.point0),
+            xe[body1] + quat_rotate(qe[body1], contacts.point1))
 
 
 def contact_anchors(contacts: Contacts, x, q):
     """World position of the friction anchors of each contact."""
     if contacts.anchor0 is None:
         return contact_points(contacts, x, q)
-    xe, qe = _extended(x, q)
-    return (xe[contacts.body0] + quat_rotate(qe[contacts.body0], contacts.anchor0),
-            xe[contacts.body1] + quat_rotate(qe[contacts.body1], contacts.anchor1))
+    xe, qe, body0, body1 = _contact_poses(contacts, x, q)
+    return (xe[body0] + quat_rotate(qe[body0], contacts.anchor0),
+            xe[body1] + quat_rotate(qe[body1], contacts.anchor1))
 
 
 def _contact_energies(model, context, point0, point1, anchor0, anchor1):

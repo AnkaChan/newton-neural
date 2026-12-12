@@ -3,14 +3,14 @@ from dataclasses import dataclass, field
 import math
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 import torch
 import warp as wp
 import newton
 
 from .contact import NewtonCollider
-from .model import FREE, RigidModel, from_newton
+from .model import FREE, from_newton
 from .solver import Driver, RigidSim
+from .turn import Turn, relative_turns, rotation_vectors
 
 TRAIN_JOINTS = ("revolute", "prismatic", "ball", "fixed")
 HELD_OUT_JOINTS = ("distance", "universal", "cylindrical", "planar", "rod")
@@ -48,9 +48,14 @@ def _unit(rng):
 
 def _perpendicular(axis):
     other = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    first = np.cross(axis, other)
+    first = _cross(axis, other)
     first /= np.linalg.norm(first)
-    return first, np.cross(axis, first)
+    return first, _cross(axis, first)
+
+
+def _cross(a, b):
+    """The cross product of two vectors [3]; `numpy.cross` takes ten times as long for one pair."""
+    return np.array((a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]))
 
 
 def random_world(rng, *, joints=TRAIN_JOINTS, max_links=8, max_free=3, world_root=0.0, floating=0.0) -> WorldSpec:
@@ -152,7 +157,7 @@ def add_world(builder, spec: WorldSpec):
     if spec.loop is not None:
         end = np.array([spec.links[-1][0], 0.0, 0.0])
         if spec.loop_to < 0:
-            anchor = x[-1] + Rotation.from_quat(q[-1]).apply(end)
+            anchor = x[-1] + Turn.from_quat(q[-1]).apply(end)
             _add_joint(builder, spec.loop, -1, links[-1], anchor, end)
         else:
             _add_joint(builder, spec.loop, links[spec.loop_to], links[-1], np.array([-spec.links[spec.loop_to][0], 0.0, 0.0]), end)
@@ -166,24 +171,24 @@ def _joint_transform(spec: JointSpec, coordinates):
     """Rotation and translation of the child joint frame in the parent joint frame."""
     a = spec.axis
     if spec.kind == "revolute":
-        return Rotation.from_rotvec(a * coordinates[0]), np.zeros(3)
+        return Turn.from_rotvec(a * coordinates[0]), np.zeros(3)
     if spec.kind == "prismatic":
-        return Rotation.identity(), a * coordinates[0]
+        return Turn.identity(), a * coordinates[0]
     if spec.kind == "ball":
-        return Rotation.from_rotvec(coordinates[:3]), np.zeros(3)
+        return Turn.from_rotvec(coordinates[:3]), np.zeros(3)
     if spec.kind == "universal":
         b, c = _perpendicular(a)
-        return Rotation.from_rotvec(b * coordinates[0]) * Rotation.from_rotvec(c * coordinates[1]), np.zeros(3)
+        return Turn.from_rotvec(b * coordinates[0]) * Turn.from_rotvec(c * coordinates[1]), np.zeros(3)
     if spec.kind == "cylindrical":
-        return Rotation.from_rotvec(a * coordinates[1]), a * coordinates[0]
+        return Turn.from_rotvec(a * coordinates[1]), a * coordinates[0]
     if spec.kind == "planar":
         b, c = _perpendicular(a)
-        return Rotation.from_rotvec(a * coordinates[2]), b * coordinates[0] + c * coordinates[1]
+        return Turn.from_rotvec(a * coordinates[2]), b * coordinates[0] + c * coordinates[1]
     if spec.kind == "distance":
-        return Rotation.from_rotvec(coordinates[3:6]), coordinates[:3]
+        return Turn.from_rotvec(coordinates[3:6]), coordinates[:3]
     if spec.kind == "rod" and len(coordinates) == 6:
-        return Rotation.from_rotvec(coordinates[3:]), coordinates[:3]
-    return Rotation.identity(), np.zeros(3)     # fixed, rod at rest
+        return Turn.from_rotvec(coordinates[3:]), coordinates[:3]
+    return Turn.identity(), np.zeros(3)     # fixed, rod at rest
 
 
 def _sample_coordinates(spec: JointSpec, rng, spread=1.0):
@@ -220,7 +225,7 @@ def chain_poses(spec: WorldSpec, root_rotation, root_position, coordinates):
         positions.append(position)
         rotations.append(rotation.as_quat())
     else:
-        rotation, position = Rotation.identity(), np.zeros(3)
+        rotation, position = Turn.identity(), np.zeros(3)
     for index, (half, joint) in enumerate(zip(spec.links, spec.joints)):
         parent_anchor, child_anchor = _anchors(spec, index)
         if index == 0 and spec.floating:        # a free first link: `root_rotation` and `root_position` are its pose
@@ -240,15 +245,14 @@ def chain_poses(spec: WorldSpec, root_rotation, root_position, coordinates):
 def neutral_poses(spec: WorldSpec):
     """Poses of the root (if a body) and the links at the initial joint coordinates."""
     initial = spec.initial if spec.initial is not None else [np.zeros(6) for _ in spec.joints]
-    return chain_poses(spec, Rotation.identity(), spec.root_position, initial)
+    return chain_poses(spec, Turn.identity(), spec.root_position, initial)
 
 
 def _velocities(positions0, rotations0, positions1, rotations1, epsilon):
     if not len(positions0):
         return np.zeros((0, 3)), np.zeros((0, 3))
     linear = (positions1 - positions0) / epsilon
-    angular = (Rotation.from_quat(rotations0).inv() * Rotation.from_quat(rotations1)).as_rotvec() / epsilon
-    return linear, angular.reshape(-1, 3)
+    return linear, rotation_vectors(relative_turns(rotations0, rotations1)) / epsilon
 
 
 def sample_state(spec: WorldSpec, rng, *, moving_root=True, spread=1.0, velocity=1.0):
@@ -266,23 +270,23 @@ def sample_state(spec: WorldSpec, rng, *, moving_root=True, spread=1.0, velocity
     drift = (amplitude * 2.0 * math.pi * frequency * np.cos(phase)).sum(0) * epsilon
     for attempt in range(20):
         moves = spec.root_half is not None or spec.floating      # a root body or a free first link: a random pose
-        root_rotation = Rotation.random(random_state=rng) if moves else Rotation.identity()
+        root_rotation = Turn.random(rng) if moves else Turn.identity()
         root_position = np.array([0.0, 0.0, rng.uniform(0.4, 2.2) + 0.5 * (attempt // 5)]) if moves else spec.root_position
         pairs = [_sample_coordinates(joint, rng, spread) for joint in spec.joints]
         coordinates = [pair[0] for pair in pairs]
         moved = [pair[0] + epsilon * velocity * pair[1] if joint.kind != "ball" else
-                 (Rotation.from_rotvec(pair[0]) * Rotation.from_rotvec(epsilon * velocity * pair[1])).as_rotvec()
+                 (Turn.from_rotvec(pair[0]) * Turn.from_rotvec(epsilon * velocity * pair[1])).as_rotvec()
                  for pair, joint in zip(pairs, spec.joints)]
         x, q = chain_poses(spec, root_rotation, root_position, coordinates)
         if not moves or np.all(x[:, 2] > 0.2):
             break
     if spec.floating:                   # the free first link starts with a random velocity
         drift = np.concatenate((rng.normal(0.0, 0.5, 3), rng.normal(0.0, 1.5, 3))) * velocity * epsilon
-    x1, q1 = chain_poses(spec, root_rotation * Rotation.from_rotvec(drift[3:]), root_position + drift[:3], moved)
+    x1, q1 = chain_poses(spec, root_rotation * Turn.from_rotvec(drift[3:]), root_position + drift[:3], moved)
     v, w = _velocities(x, q, x1, q1, epsilon)
     for half in spec.free:
         x = np.concatenate((x, [[rng.uniform(-0.8, 0.8), rng.uniform(-0.8, 0.8), rng.uniform(0.2, 1.2)]]))
-        q = np.concatenate((q, Rotation.random(random_state=rng).as_quat()[None]))
+        q = np.concatenate((q, Turn.random(rng).as_quat()[None]))
         v = np.concatenate((v, rng.normal(0.0, 1.0, (1, 3)) * velocity))
         w = np.concatenate((w, rng.normal(0.0, 3.0, (1, 3)) * velocity))
     return x, q, v, w, (amplitude, frequency, phase)
@@ -324,6 +328,14 @@ def sample_damping(rng, share, time_range, k_lin, k_ang, k_contact):
     return min(joint * k_lin, DAMPING_CAP), min(joint * k_ang, DAMPING_CAP), min(contact * k_contact, DAMPING_CAP)
 
 
+def _upload(arrays, dtype, device):
+    """The host arrays of a dict on the device, with one copy for all of them."""
+    arrays = {name: np.asarray(value, dtype) for name, value in arrays.items()}
+    packed = torch.from_numpy(np.concatenate([value.ravel() for value in arrays.values()])).to(device)
+    parts = packed.split([value.size for value in arrays.values()])
+    return {name: part.reshape(value.shape) for (name, value), part in zip(arrays.items(), parts)}
+
+
 class Pool:
     """Worlds of random chains that train together. Topology and shapes are fixed; states and parameters are resampled."""
 
@@ -349,6 +361,10 @@ class Pool:
         dof_world = model.joint_world[model.dof_joint]
         self.dof_offsets = np.concatenate(([0], np.cumsum(np.bincount(dof_world.cpu().numpy(), minlength=worlds)))).tolist()
         self.rod_ke = model.dof_ke.clone()        # the springs of the soft joints; a drive goes on the other coordinates
+        # host copies of what a reset reads, so that the sampling loop makes no device call
+        self.host_rod_ke, self.host_angular = self.rod_ke.cpu().numpy(), model.dof_angular.cpu().numpy()
+        self.host_hard = self.host_rod_ke == 0.0
+        self.hard = self.rod_ke == 0.0
         if drives > 0.0:
             model.dof_armature = torch.zeros_like(model.dof_ke)
         kinematic = model.kinematic.nonzero().flatten()
@@ -367,6 +383,7 @@ class Pool:
             model.body_wrench = model.mass.new_zeros((model.bodies, 6))
             self.pulse = model.body_wrench[:pulse_worlds].clone()
             self.load_time = model.timestep[:pulse_worlds].clone()
+            self.host_mass, self.host_inertia = model.mass[:pulse_worlds].cpu().numpy(), model.inertia[:pulse_worlds].cpu().numpy()
             model.gravity[:pulse_worlds] = 0
 
     def apply_pulses(self):
@@ -374,71 +391,96 @@ class Pool:
         self.model.body_wrench[:n] = self.pulse * (self.sim.time[:n] >= self.load_time)[:, None]
 
     def reset(self, worlds, horizons):
-        """New start state, parameters and horizon for the given world indices."""
+        """New start state, parameters and horizon for the given world indices.
+
+        The loop draws every number on the host, in one fixed order, and writes nothing to the device. One packed
+        upload follows: a reset costs the same number of device calls for one world and for all worlds."""
+        worlds = list(worlds)
         sim, model, rng, device = self.sim, self.model, self.rng, self.model.world.device
-        log_uniform = lambda low, high: float(np.exp(rng.uniform(math.log(low), math.log(high))))
+        f32 = np.float32
+        log_uniform = lambda low, high: f32(np.exp(rng.uniform(math.log(low), math.log(high))))
+        ranges = self.ranges
+        state, drivers, scalars, budgets, drives, pulses = [], [], [], [], [], []
         for world in worlds:
             if world < self.pulse_worlds:
                 half = self.specs[world].free[0]
                 x = np.array([[0., 0., np.linalg.norm(half) + rng.uniform(0.01, 0.15)]])
-                q = Rotation.random(random_state=rng).as_quat()[None]
+                q = Turn.random(rng).as_quat()[None]
                 v = w = np.zeros((1, 3))
             else:
-                x, q, v, w, (amplitude, frequency, phase) = sample_state(self.specs[world], rng)
-            rows = slice(self.offsets[world], self.offsets[world + 1])
-            as_tensor = lambda value: torch.as_tensor(value, dtype=torch.float32, device=device)
-            sim.x[rows], sim.q[rows], sim.v[rows], sim.w[rows] = as_tensor(x), as_tensor(q), as_tensor(v), as_tensor(w)
+                x, q, v, w, path = sample_state(self.specs[world], rng)
+            state.append(np.concatenate((x, q, v, w), axis=1))
             row = self.driver_row.get(world)
             if row is not None:
-                self.driver.position[row], self.driver.rotation[row] = as_tensor(x[0]), as_tensor(q[0])
-                self.driver.amplitude[row], self.driver.frequency[row], self.driver.phase[row] = \
-                    as_tensor(amplitude), as_tensor(frequency), as_tensor(phase)
-            dt_range = self.ranges["dt_range"]
-            model.timestep[world] = float(rng.uniform(*dt_range) if dt_range else rng.choice(self.ranges["timesteps"]))
-            model.k_lin[world] = log_uniform(*self.ranges["k_lin"])
-            model.k_ang[world] = log_uniform(*self.ranges["k_ang"])
-            model.k_contact[world] = log_uniform(*self.ranges["k_contact"])
-            model.friction[world] = rng.uniform(*self.ranges["friction"])
-            if model.kd_lin is not None:
-                model.kd_lin[world], model.kd_ang[world], model.kd_contact[world] = sample_damping(
-                    rng, self.ranges["damping"], self.ranges["damping_time"],
-                    float(model.k_lin[world]), float(model.k_ang[world]), float(model.k_contact[world]))
+                drivers.append((row, np.concatenate((x[0], q[0], *(part.ravel() for part in path)))))
+            dt_range = ranges["dt_range"]
+            timestep = f32(rng.uniform(*dt_range) if dt_range else rng.choice(ranges["timesteps"]))
+            k_lin, k_ang, k_contact = log_uniform(*ranges["k_lin"]), log_uniform(*ranges["k_ang"]), log_uniform(*ranges["k_contact"])
+            friction = rng.uniform(*ranges["friction"])
+            damping = (0.0, 0.0, 0.0)
+            if model.kd_lin is not None:        # the dampers follow the float32 stiffness that the model holds
+                damping = sample_damping(rng, ranges["damping"], ranges["damping_time"], float(k_lin), float(k_ang), float(k_contact))
+            scalars.append((timestep, k_lin, k_ang, k_contact, friction, *damping))
             dof = slice(self.dof_offsets[world], self.dof_offsets[world + 1])
             if self.drives > 0.0 and dof.stop > dof.start:
                 # A position drive towards a point near the start coordinate, as a robot holds a pose.
-                hard = self.rod_ke[dof] == 0.0
-                angular = model.dof_angular[dof]
-                ke = torch.zeros_like(model.dof_ke[dof])
-                kd, armature = ke.clone(), ke.clone()
+                hard, angular = self.host_hard[dof], self.host_angular[dof]
+                ke = np.zeros(dof.stop - dof.start, f32)
+                kd, armature = ke, ke
                 if rng.random() < self.drives:
-                    ke = torch.where(angular, log_uniform(10.0, 2000.0), log_uniform(1.0e3, 1.0e5)) * hard
+                    ke = np.where(angular, log_uniform(10.0, 2000.0), log_uniform(1.0e3, 1.0e5)) * hard
                     kd = ke * log_uniform(0.005, 0.1)
                     if rng.random() < 0.5:
                         armature = hard * log_uniform(1.0e-3, 0.1)
-                model.dof_ke[dof], model.dof_kd[dof], model.dof_armature[dof] = torch.where(hard, ke, self.rod_ke[dof]), kd, armature
-                offset = torch.as_tensor(rng.uniform(-0.3, 0.3, dof.stop - dof.start), dtype=torch.float32, device=device)
-                self.target_offset[dof] = torch.where(angular, offset, 0.1 * offset) * hard
-            sim.time[world] = 0.0
-            sim.budget[world] = int(rng.choice(self.budgets))
+                offset = rng.uniform(-0.3, 0.3, dof.stop - dof.start).astype(f32)
+                target_offset = np.where(angular, offset, f32(0.1) * offset) * hard
+                drives.append((dof, np.stack((np.where(hard, ke, self.host_rod_ke[dof]), kd, armature, target_offset), 1)))
+            budgets.append(int(rng.choice(self.budgets)))
             self.steps_left[world] = int(rng.choice(horizons))
             if world < self.pulse_worlds:
                 rest = int(rng.choice([1, 5, 50]))
                 self.steps_left[world] += rest
-                self.load_time[world] = (rest - 0.5) * model.timestep[world]
                 acceleration = rng.normal(0, 4, 3)
                 acceleration[2] = -rng.uniform(5, 30)
-                self.pulse[world, :3] = model.mass[world] * as_tensor(acceleration)
-                self.pulse[world, 3:] = model.inertia[world] @ as_tensor(rng.normal(0, 15, 3))
-                model.body_wrench[world] = 0
+                force = self.host_mass[world] * acceleration.astype(f32)
+                torque = self.host_inertia[world] @ rng.normal(0, 15, 3).astype(f32)
+                pulses.append((world, np.concatenate((force, torque, [f32(rest - 0.5) * timestep]))))
+        if len(worlds):
+            arrays = dict(state=np.concatenate(state), scalars=np.array(scalars))
+            indices = dict(world=np.array(worlds), budget=np.array(budgets),
+                           body=np.concatenate([np.arange(self.offsets[world], self.offsets[world + 1]) for world in worlds]))
+            for name, rows in (("driver", drivers), ("pulse", pulses)):
+                if rows:
+                    indices[name], arrays[name] = np.array([row for row, _ in rows]), np.stack([value for _, value in rows])
+            if drives:
+                indices["dof"] = np.concatenate([np.arange(dof.start, dof.stop) for dof, _ in drives])
+                arrays["dof"] = np.concatenate([value for _, value in drives])
+            arrays, indices = _upload(arrays, np.float32, device), _upload(indices, np.int64, device)
+
+            def write(index, values, *targets):
+                """Columns of `values` go to the rows `index` of the targets, in order."""
+                widths = [target[0].numel() for target in targets]
+                for target, part in zip(targets, values.split(widths, dim=1)):
+                    target[index] = part.reshape(-1, *target.shape[1:]).to(target.dtype)
+
+            world = indices["world"]
+            write(indices["body"], arrays["state"], sim.x, sim.q, sim.v, sim.w)
+            write(world, arrays["scalars"][:, :5], model.timestep, model.k_lin, model.k_ang, model.k_contact, model.friction)
+            if model.kd_lin is not None:
+                write(world, arrays["scalars"][:, 5:], model.kd_lin, model.kd_ang, model.kd_contact)
+            sim.time[world] = 0.0
+            sim.budget[world] = indices["budget"].to(sim.budget.dtype)
+            if "driver" in arrays:
+                driver = self.driver
+                write(indices["driver"], arrays["driver"], driver.position, driver.rotation, driver.amplitude, driver.frequency, driver.phase)
+            if "dof" in arrays:
+                write(indices["dof"], arrays["dof"], model.dof_ke, model.dof_kd, model.dof_armature, self.target_offset)
+            if "pulse" in arrays:
+                write(indices["pulse"], arrays["pulse"], self.pulse, self.load_time)
+                model.body_wrench[indices["pulse"]] = 0
         if len(worlds):
             mask = torch.zeros(model.worlds, dtype=torch.bool, device=device)
-            mask[torch.as_tensor(list(worlds), device=device)] = True
-            if self.drives > 0.0 and len(model.dof_joint):
-                from .energy import dof_coordinates, joint_coordinates
-                dofs = mask[model.joint_world[model.dof_joint]]
-                raw = dof_coordinates(model, *joint_coordinates(model, sim.x, sim.q))
-                target = torch.maximum(torch.minimum(raw + self.target_offset, model.dof_hi), model.dof_lo)
-                model.dof_target[:] = torch.where(dofs & (self.rod_ke == 0.0), target, model.dof_target)
-            from .assets import fresh_start
-            fresh_start(sim, mask)
+            mask[world] = True
+            # A drive holds a point near the start coordinate: the target of the hard coordinates follows the new state.
+            sim.restart(mask, (self.target_offset, self.hard) if self.drives > 0.0 and len(model.dof_joint) else None)
             self.resets += len(worlds)

@@ -22,3 +22,11 @@ class History:
             return None
         width = self.older.shape[-1]
         return torch.cat((self.last_gradient, self.last_update, self.older), -1)[..., :width]
+
+    def tensors(self, prefix: str = "") -> dict[str, torch.Tensor]:
+        """The tensors of the history by name, without `older` when the window is one pair."""
+        return {prefix + name: value for name, value in vars(self).items() if value is not None}
+
+    @classmethod
+    def from_tensors(cls, tensors: dict[str, torch.Tensor], prefix: str = "") -> "History":
+        return cls(*(tensors.get(prefix + name) for name in ("last_gradient", "last_update", "log_scale", "older")))

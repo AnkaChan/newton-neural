@@ -5,7 +5,7 @@ import torch
 
 from newton_neural._src.nedo.network import SOFT_CLIP
 
-from .lie import quat_mul, quat_normalize, quat_rotate_inv
+from .lie import quat_mul, quat_normalize, quat_rotate_inv, solve3
 
 
 def soft_clip(value: torch.Tensor) -> torch.Tensor:
@@ -58,7 +58,7 @@ def full_inertia_pose(model, q, omega, target_x, target_q, h, gravity=None):
         mass = torch.where(model.kinematic, 1, model.mass)
         acceleration = acceleration + model.body_wrench[:, :3] / mass[:, None]
         torque = torque + quat_rotate_inv(q, model.body_wrench[:, 3:])
-    alpha = torch.linalg.solve(model.inertia, torque.unsqueeze(-1)).squeeze(-1)
+    alpha = solve3(model.inertia, torque)
     half_turn = 0.5 * h * (omega + h * alpha)
     increment = torch.cat((half_turn, torch.ones_like(h)), dim=-1)
     predicted_q = quat_normalize(quat_mul(q, increment))
