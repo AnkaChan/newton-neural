@@ -10,12 +10,12 @@ import time
 start = time.perf_counter()
 import train_rigid as trainer
 import torch
-import leco
+import nedo_rigid
 from phases import PhaseTimers
 
 runtime = Path.cwd()
-assert Path(trainer.__file__).parent == runtime and Path(leco.__file__).parent.parent == runtime
-print("Benchmark imports", trainer.__file__, leco.__file__)
+assert Path(trainer.__file__).parent == runtime and Path(nedo_rigid.__file__).parent.parent == runtime
+print("Benchmark imports", trainer.__file__, nedo_rigid.__file__)
 output = Path(sys.argv[sys.argv.index("--output") + 1])
 ranks = int(os.environ["WORLD_SIZE"])
 if ranks > 1:
@@ -23,8 +23,8 @@ if ranks > 1:
 warmup = int(os.getenv("BENCH_WARMUP", "8"))
 count = int(os.getenv("BENCH_UPDATES", "40"))
 capture_seconds = []
-if (runtime / "leco/_src/rigid/training_graph.py").is_file():
-    from leco._src.rigid import training_graph
+if True:
+    from nedo_rigid import training_graph
     original_capture = training_graph.capture_training_energy
 
     def timed_capture(sim, **kwargs):
@@ -58,11 +58,13 @@ def learning_rate(schedule, update):
         first = update
     tick = update - first
     if os.getenv("BENCH_PARITY_REFERENCE") and tick in (0, 5, 15):
-        from parity import compare
+        from parity import check_errors, compare
         path = output / f"parity-{update}.json"
         if not path.exists():
             result = compare(sys._getframe(1).f_locals, os.environ["BENCH_PARITY_REFERENCE"])
             path.write_text(json.dumps(result, indent=2))
+            if os.getenv("BENCH_PARITY_GATE", "1") != "0":
+                check_errors(result)
     if tick in (0, warmup, warmup + count, profile_end, profile_end + trace_steps) and tick not in times:
         if ranks > 1:
             torch.distributed.barrier()

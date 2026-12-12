@@ -4,8 +4,6 @@ from dataclasses import dataclass, fields, replace
 import numpy as np
 import torch
 
-from ..nn.features import MeshGraph
-
 # Newton joint types (newton.JointType).
 PRISMATIC, REVOLUTE, BALL, FIXED, FREE, DISTANCE, D6, ROD = 0, 1, 2, 3, 4, 5, 6, 7
 _LIMIT_NONE = 1.0e5
@@ -51,8 +49,8 @@ class RigidModel:
     k_ang: torch.Tensor        # joint spring on constrained rotations [N m/rad]
     k_contact: torch.Tensor    # contact stiffness of the cubic law [N/m]
     friction: torch.Tensor
-    # network graph over bodies
-    graph: MeshGraph
+    # network graph over bodies: the pairs of bodies that a joint connects [M, 2]
+    pairs: torch.Tensor
     object_ids: torch.Tensor | None = None
     contact_radius: float | torch.Tensor = 0.005    # one value, or one per world [W]
     friction_velocity: float = 0.01
@@ -89,8 +87,6 @@ class RigidModel:
             value = getattr(self, item.name)
             if isinstance(value, torch.Tensor):
                 value = value.to(device=device, dtype=dtype if value.is_floating_point() else None)
-            elif isinstance(value, MeshGraph):
-                value = MeshGraph(value.edges.to(device), value.row_ptr.to(device), value.max_degree)
             values[item.name] = value
         return RigidModel(**values)
 
@@ -156,10 +152,7 @@ def from_newton(model, *, device="cuda", timestep=1.0 / 240.0, k_lin=1.0e5, k_an
             limited = joint_type[j] != BALL and (lo > -_LIMIT_NONE or hi < _LIMIT_NONE)
             dof["lo"].append(lo if limited else -np.inf)
             dof["hi"].append(hi if limited else np.inf)
-    pairs = [(parent[j], child[j]) for j in keep if parent[j] >= 0]
-    loops = np.arange(bodies)
-    edges = np.concatenate([np.array([[p, c] for p, c in pairs] + [[c, p] for p, c in pairs], dtype=np.int64).reshape(-1, 2).T,
-                            np.stack((loops, loops))], axis=1)
+    pairs = np.array([(parent[j], child[j]) for j in keep if parent[j] >= 0], dtype=np.int64).reshape(-1, 2)
     # A body with a zero principal moment (a thin part in a robot file) has no inertia about one axis. Raise the
     # small moments to 1 % of the largest moment of the body, so that the rotation has a finite inertia term.
     inertia = array("body_inertia").reshape(-1, 3, 3).astype(np.float64)
@@ -196,7 +189,7 @@ def from_newton(model, *, device="cuda", timestep=1.0 / 240.0, k_lin=1.0e5, k_an
         dof_target=torch.zeros(len(dof["joint"]), device=device),
         gravity=f32(gravity), timestep=per_world(timestep), k_lin=per_world(k_lin), k_ang=per_world(k_ang),
         k_contact=per_world(k_contact), friction=per_world(friction),
-        graph=MeshGraph.build(torch.as_tensor(edges, device=device), bodies), **rods)
+        pairs=i64(pairs), **rods)
     if rods:
         # Newton's VBD takes the rod's rest shape from the body poses of the model.
         from .energy import joint_relative, rod_measure

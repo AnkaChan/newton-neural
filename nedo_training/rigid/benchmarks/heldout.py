@@ -5,14 +5,13 @@ from pathlib import Path
 
 import torch
 
-from leco._src.nn.network import LearnedOptimizer
-from leco._src.rigid.cpu import enable_cpu_network
-from leco._src.rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
+from nedo_rigid.optimizer import NeDORigidTraining
+from nedo_rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
 
 
 @torch.no_grad()
 def score(net, seed):
-    pool = Pool(net.eval(), device="cpu", worlds=32, seed=seed, damping=.85, drives=.5,
+    pool = Pool(net, device="cpu", worlds=32, seed=seed, damping=.85, drives=.5,
                 dt_range=(.001, .020), world_root=.25, floating=.2, pulse_worlds=4,
                 joints=TRAIN_JOINTS + HELD_OUT_JOINTS, k_lin=(30, 6e7), k_ang=(30, 6e6),
                 k_contact=(300, 3e8))
@@ -46,16 +45,13 @@ def main():
     parser.add_argument("checkpoints", nargs="+", type=Path)
     args = parser.parse_args()
     torch.set_num_threads(1)
-    enable_cpu_network()
     results = {}
     for path in args.checkpoints:
         saved = torch.load(path, map_location="cpu", weights_only=True)
-        torch.manual_seed(394327)
-        net = LearnedOptimizer(**saved["config"])
         if not results:
-            results["initial"] = score(net, 926813)
-        net.load_state_dict(saved["network"])
-        results[str(path)] = score(net, 926813)
+            torch.manual_seed(394327)
+            results["initial"] = score(NeDORigidTraining.from_training(saved["config"]), 926813)
+        results[str(path)] = score(NeDORigidTraining.from_training(saved["config"], saved["network"]), 926813)
     args.output.write_text(json.dumps(results, indent=2))
     print(results)
 

@@ -99,18 +99,15 @@ def capture_training_energy(sim, *, graph_contacts=True):
 
 
 class _TrainingNetwork(torch.nn.Module):
-    """Bind the fixed graph topology to the network whose parameters autograd must see."""
+    """Bind the fixed topology of a pool to the optimizer whose parameters autograd must see."""
 
     def __init__(self, sim):
         super().__init__()
         self.net = sim.network
-        self.model = sim.model
-        self.scale_groups = sim.scale_groups
+        self.topology = sim.topology
 
     def forward(self, features, log_scale):
-        return self.net.forward_packed(features, self.model.graph, log_scale,
-                                       self.model.lengths, self.model.world,
-                                       scale_groups=self.scale_groups, unscaled_direction=True)
+        return self.net.propose(features, log_scale, self.topology)
 
 
 def network_proposal(sim, features, log_scale):

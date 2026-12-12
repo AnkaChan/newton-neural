@@ -1,18 +1,17 @@
-"""Train the rigid LeCO: LeCO's training scheme on random chains of rigid bodies.
+"""Train NeDO rigid, the optimizer of the bodies of ``SolverNeDO``, with gradients of the physical step objective.
 
-    python train_rigid.py --output runs/rigid_a --steps 40000
-    python train_rigid.py --output runs/rigid_c --steps 80000 --joints all --floating 0.15 --drives 0.3 \
-        --assets runs/dataset --asset-worlds 2048        # chains and Newton's own scenes and robots
+    bash run.sh a7-uniform-dt NEW_OUTPUT       # the recipe of the weights that newton-neural ships
 
-With --assets, two pools of worlds train together: the random chains and the worlds of the dataset that
-experiments/rigid/build_dataset.py makes from Newton's examples and robot files.
+The weights that train belong to a ``NeDORigidTraining``, a subclass of ``newton_neural.nedo.NeDORigid``. Two pools
+of worlds train together: random chains of boxes, and with --assets the worlds of a bank that holds states of
+Newton's examples and robot files. Each save writes ``weights_N.pt`` (this trainer resumes from it) and
+``nedo_rigid_N.pt`` (``NeDORigid(checkpoint=...)`` loads it).
 """
 import argparse
 import json
 import math
 from pathlib import Path
 import time
-from types import SimpleNamespace
 
 import multigpu
 multigpu.bind_gpu()
@@ -23,14 +22,13 @@ import warp as wp
 
 wp.config.quiet = True
 
-from leco._src.nn.network import LearnedOptimizer
-from leco._src.rigid.assets import AssetPool
-from leco._src.rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
-from leco._src.training.runner import build_optimizers
-from leco._src.training.schedule import learning_rate
+from nedo_rigid.assets import AssetPool
+from nedo_rigid.optim import build_optimizers, learning_rate
+from nedo_rigid.optimizer import NeDORigidTraining
+from nedo_rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
 
-NETWORK = dict(width=192, depth=1, initial_scale=1.0e-4, use_pin_feature=False, vector_size=6)
-UNIT_FREE_SCALE = 2.0e-3        # start step scale of --unit-free, as a multiple of the body size of the world
+NETWORK = dict(width=192, depth=1, use_pin_feature=False, vector_size=6, rigid_baseline=True, scale_split=True,
+               scale_mode="global")
 HORIZONS = (1, 2, 4, 8, 16, 32, 64, 128)
 
 
@@ -39,14 +37,23 @@ def active_horizons(step, unlock, max_active=6):
     return HORIZONS[max(0, count - max_active):count]
 
 
+def initial_weights(source, config):
+    """Weights of --initialize-from: `packaged`, a newton-neural checkpoint or a training file."""
+    if source == "packaged":
+        return NeDORigidTraining().network.state_dict()
+    saved = torch.load(source, map_location="cpu", weights_only=True)
+    return saved["state"] if "manifest" in saved else saved["network"]
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--rigid-baseline", action="store_true", help="split force/torque RMS per object, learned steps per world")
-    parser.add_argument("--initial-linear-scale", type=float, help="baseline initial translation step [m]")
+    parser.add_argument("--rigid-baseline", action="store_true",
+                        help="accepted for the launch scripts of the original trainer; this trainer has no other design")
+    parser.add_argument("--initial-linear-scale", type=float, default=1e-4, help="initial translation step [m]")
     parser.add_argument("--scale-carry-ratio", type=float, default=1e6,
-                        help="rigid baseline: bound the incoming scale relative to each channel's default")
-    parser.add_argument("--initial-rotational-scale", type=float, default=1e-4, help="baseline initial angular step [rad]")
+                        help="bound the incoming scale relative to each channel's default")
+    parser.add_argument("--initial-rotational-scale", type=float, default=1e-4, help="initial angular step [rad]")
     parser.add_argument("--steps", type=int, default=40000)
     parser.add_argument("--worlds", type=int, default=1024, help="worlds of random chains")
     parser.add_argument("--seed", type=int, default=317)
@@ -63,17 +70,6 @@ def main():
                         help="asset worlds: keep the stiffness inside the ranges --k-lin, --k-ang, --k-contact")
     parser.add_argument("--damping", type=float, default=0.0, help="share of the resets with Newton VBD's joint and contact dampers")
     parser.add_argument("--damping-time", type=float, nargs=2, default=[1.0e-4, 0.2], help="range of the damping time kd / k [s]")
-    parser.add_argument("--unit-free", action="store_true",
-                        help="the design of the equivariance study: one step scale, rotation as an arc length at the radius of "
-                             "gyration, start step scale as a multiple of the body size")
-    parser.add_argument("--scales", type=int, choices=(1, 2, 6), default=1,
-                        help="with --unit-free: step scales per world; 1: one for all six numbers, 2: translation and rotation, "
-                             "6: one for each number in the body frame")
-    parser.add_argument("--local-scale", action="store_true", help="step scales for each body (LeCO scale_mode per_node), not for each world")
-    parser.add_argument("--lever", choices=("body", "world"), default="body",
-                        help="with --unit-free: the length that turns a rotation into an arc; body: radius of gyration of each body, "
-                             "world: the mean of it over the world's bodies")
-    parser.add_argument("--initial-scale", type=float, default=None, help="start step scale [m]; with --unit-free a multiple of the body size")
     parser.add_argument("--world-root", type=float, default=0.0, help="share of chains that hang from a fixed point of the world")
     parser.add_argument("--joints", choices=("train", "all"), default="train", help="all: also the joint kinds that the first networks did not see")
     parser.add_argument("--floating", type=float, default=0.0, help="share of chains whose first link is a free body")
@@ -83,13 +79,12 @@ def main():
     parser.add_argument("--asset-names", nargs="*", default=None, help="only these sources of the dataset")
     parser.add_argument("--asset-exclude", nargs="*", default=[], help="sources of the dataset to leave out")
     parser.add_argument("--body-cap", type=int, default=4000, help="most bodies that the copies of one source have together")
-    parser.add_argument("--history-window", type=int, default=1,
-                        help="number of earlier iterations whose gradient and update the network reads (LeCO: 1)")
-    parser.add_argument("--acceleration-scale", type=float, help="start each rigid step with this acceleration times dt squared [m]")
-    parser.add_argument("--inertial-scale", action="store_true", help="supply a residual-dependent length per body and coordinate group")
-    parser.add_argument("--initialize-from", help="initialize network weights for a new run with a fresh optimizer")
+    parser.add_argument("--history-window", type=int, default=3,
+                        help="number of earlier iterations whose gradient and update the network reads")
+    parser.add_argument("--initialize-from",
+                        help="start a new run from these weights with a fresh optimizer: a training file, a newton-neural "
+                             "checkpoint, or 'packaged' for the rigid weights of newton-neural")
     parser.add_argument("--short-horizons", action="store_true", help="continue sampling short trajectories after longer horizons unlock")
-    parser.add_argument("--gradient-magnitude", action="store_true")
     step_sizes = parser.add_mutually_exclusive_group()
     step_sizes.add_argument("--dt-range", type=float, nargs=2, metavar=("MIN", "MAX"),
                             help="sample dt uniformly in seconds per world at episode reset, including authored starts")
@@ -107,7 +102,7 @@ def main():
     parser.add_argument("--verify-cuda", action="store_true", help="Warp checks for a CUDA error after each kernel (names a failing kernel)")
     parser.add_argument("--save-every", type=int, default=2000)
     parser.add_argument("--log-every", type=int, default=100)
-    parser.add_argument("--scale-scope", choices=("world", "articulation", "body"), default="world")
+    parser.add_argument("--scale-scope", choices=("world", "articulation"), default="world")
     parser.add_argument("--step-history", choices=("carry", "clear", "keep-scale", "reset-scale"), default="carry")
     parser.add_argument("--scale-response", choices=("original", "log-reciprocal"), default="original")
     parser.add_argument("--pose-guess", choices=("full", "velocity", "adaptive-gravity", "mixed"), default="full")
@@ -122,47 +117,19 @@ def main():
     first = saved["step"] + 1 if saved else 1
     seed = args.seed + first - 1        # a resumed run takes new random states
     torch.manual_seed(seed)
-    config = dict(NETWORK, history_window=args.history_window) if args.history_window != 1 else dict(NETWORK)
-    if args.unit_free:
-        config.update(isotropic_scale=args.scales == 1, initial_scale_unit="body", initial_scale=UNIT_FREE_SCALE,
-                      rotation_unit="arc" if args.lever == "body" else "world_arc")
-        if args.scales == 2:
-            config.update(scale_split=True)
-    if args.local_scale:
-        config.update(scale_mode="per_node")
-    if args.initial_scale is not None:
-        config.update(initial_scale=args.initial_scale)
-    if args.acceleration_scale is not None:
-        config.update(initial_scale_unit="acceleration", initial_scale=args.acceleration_scale)
-    if args.gradient_magnitude:
-        config.update(use_gradient_magnitude=True)
-    if args.inertial_scale:
-        if not (args.local_scale and args.unit_free and args.scales == 2):
-            parser.error("--inertial-scale needs --local-scale --unit-free --scales 2")
-        config.update(initial_scale_unit="inertial", initial_scale=1. if args.initial_scale is None else args.initial_scale)
-    if args.initial_linear_scale is not None and (not args.rigid_baseline or args.initial_scale is not None):
-        parser.error("use --initial-linear-scale with --rigid-baseline and supply the linear scale only once")
-    if args.rigid_baseline:
-        if args.unit_free or args.local_scale or args.gradient_magnitude or args.acceleration_scale or args.inertial_scale:
-            parser.error("--rigid-baseline uses native units, per-world scales and 42 direction/history features")
-        linear_scale = config.pop("initial_scale")
-        config.update(rigid_baseline=True, scale_carry_ratio=args.scale_carry_ratio, history_window=3, scale_split=True, scale_mode="global",
-                      initial_linear_scale=linear_scale if args.initial_linear_scale is None else args.initial_linear_scale,
-                      initial_rotational_scale=args.initial_rotational_scale, scale_scope=args.scale_scope,
-                      step_history=args.step_history, pose_guess=args.pose_guess, scale_response=args.scale_response)
+    config = dict(NETWORK, history_window=args.history_window, scale_carry_ratio=args.scale_carry_ratio,
+                  initial_linear_scale=args.initial_linear_scale, initial_rotational_scale=args.initial_rotational_scale,
+                  scale_scope=args.scale_scope, step_history=args.step_history, pose_guess=args.pose_guess,
+                  scale_response=args.scale_response)
+    state = None
     if saved:
-        if args.rigid_baseline and not saved["config"].get("rigid_baseline"):
-            parser.error("the resume checkpoint is not a rigid baseline")
-        config = saved["config"]
-    baseline = config.get("rigid_baseline", False)
-    network = LearnedOptimizer(**config).cuda().train()
-    if args.initialize_from:
-        network.load_state_dict(torch.load(args.initialize_from, map_location="cuda", weights_only=True)["network"])
-    if saved:
-        network.load_state_dict(saved["network"])
-    schedule = SimpleNamespace(optimizer="muon", weight_decay=1.0e-6, learning_rate_schedule=[
-        dict(step=0, rate=args.rate, interpolation="linear"), dict(step=args.steps, rate=1.0e-7, interpolation="cosine")])
-    optimizers = build_optimizers(network, schedule)
+        config, state = saved["config"], saved["network"]
+    elif args.initialize_from:
+        state = initial_weights(args.initialize_from, config)
+    learned = NeDORigidTraining.from_training(config, state).cuda()
+    network = learned.network       # the NeDONetwork: its parameters train, and its state is the `network` of a file
+    schedule = [dict(step=0, rate=args.rate, interpolation="linear"), dict(step=args.steps, rate=1.0e-7, interpolation="cosine")]
+    optimizers = build_optimizers(network, rate=args.rate, weight_decay=1.0e-6)
     if saved and "optimizers" in saved:
         for name, optimizer in optimizers.items():
             optimizer.load_state_dict(saved["optimizers"][name])
@@ -174,7 +141,7 @@ def main():
         sampling = dict(dt_range=tuple(args.dt_range))
     pools = {}
     if args.worlds:
-        pools["chains"] = Pool(network, worlds=args.worlds, seed=seed, k_lin=tuple(args.k_lin), k_ang=tuple(args.k_ang),
+        pools["chains"] = Pool(learned, worlds=args.worlds, seed=seed, k_lin=tuple(args.k_lin), k_ang=tuple(args.k_ang),
                                k_contact=tuple(args.k_contact),
                                world_root=args.world_root, joints=TRAIN_JOINTS + (HELD_OUT_JOINTS if args.joints == "all" else ()),
                                floating=args.floating, drives=args.drives, damping=args.damping, damping_time=tuple(args.damping_time),
@@ -185,7 +152,7 @@ def main():
             listed = [path.stem for path in sorted(Path(args.assets).glob("*.json")) if path.name != "manifest.json"]
             names = [name for name in (names or listed) if name not in args.asset_exclude]
         limits = dict(k_lin=tuple(args.k_lin), k_ang=tuple(args.k_ang), k_contact=tuple(args.k_contact)) if args.asset_limits else {}
-        pools["assets"] = AssetPool(network, args.assets, worlds=args.asset_worlds, seed=seed + 1, names=names, body_cap=args.body_cap,
+        pools["assets"] = AssetPool(learned, args.assets, worlds=args.asset_worlds, seed=seed + 1, names=names, body_cap=args.body_cap,
                                     authored_share=args.authored_share, spread=args.asset_spread, damping=args.damping, damping_time=tuple(args.damping_time),
                                     budgets=tuple(args.budgets), **sampling, **limits)
     worlds = sum(pool.model.worlds for pool in pools.values())
@@ -204,24 +171,24 @@ def main():
                                  for name, pool in pools.items()})), flush=True)
 
     for pool_index, pool in enumerate(pools.values()):
-        if network.pose_guess == "mixed":
+        if learned.pose_guess == "mixed":
             pool.sim.sample_training_initializations(seed + 2 + pool_index)
         pool.sim.contact_scale = args.contact_scale_start
         pool.failures = 0
         pool.reset(range(pool.model.worlds), active_horizons(first - 1, unlock))
         pool.sim.prepare()
-        pool.sim.graph_network = baseline and args.graph_network
-        if baseline and args.graph_energy:
-            from leco._src.rigid.training_graph import capture_training_energy
+        pool.sim.graph_network = args.graph_network
+        if args.graph_energy:
+            from nedo_rigid.training_graph import capture_training_energy
             pool.sim.objective = capture_training_energy(pool.sim, graph_contacts=args.graph_contacts)
     started = time.monotonic()
     skipped = saved.get("skipped", 0) if saved else 0
     step = first - 1
     for pool in pools.values():
         pool.collider.keep_last = args.verify_cuda
-    while (step - skipped if baseline else step) < args.steps:
+    while step - skipped < args.steps:
         step += 1
-        rate = learning_rate(schedule, step - skipped if baseline else step)
+        rate = learning_rate(schedule, step - skipped)
         for optimizer in optimizers.values():
             for group in optimizer.param_groups:
                 group["lr"] = rate
@@ -301,12 +268,13 @@ def main():
             log.flush()
             if step % (10 * args.log_every) == 0 or step == first:
                 print(json.dumps(record), flush=True)
-        if step % args.save_every == 0 or (step - skipped if baseline else step) == args.steps:
+        if step % args.save_every == 0 or step - skipped == args.steps:
             if rank == 0:
                 temp = run_output / f"weights_{step}.part"
-                torch.save(dict(network=network.state_dict(), config=config, step=step, skipped=skipped,
+                torch.save(dict(learned.training_state(), step=step, skipped=skipped,
                                 optimizers={k: opt.state_dict() for k, opt in optimizers.items()}), temp)
                 temp.replace(run_output / f"weights_{step}.pt")
+                learned.export(run_output / f"nedo_rigid_{step}.pt", name=run_output.name, training_step=step, skipped=skipped)
             if "assets" in pools:
                 pool = pools["assets"]
                 (output / "sources.json").write_text(json.dumps({source.name: dict(

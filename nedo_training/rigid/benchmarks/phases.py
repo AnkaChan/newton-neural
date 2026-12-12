@@ -5,11 +5,11 @@ from time import perf_counter
 
 import torch
 
-from leco._src.nn.network import LearnedOptimizer
-from leco._src.rigid import solver
-from leco._src.rigid.assets import AssetPool
-from leco._src.rigid.contact import NewtonCollider
-from leco._src.rigid.scenes import Pool
+from nedo_rigid import solver
+from nedo_rigid.assets import AssetPool
+from nedo_rigid.contact import NewtonCollider
+from nedo_rigid.optimizer import NeDORigidTraining
+from nedo_rigid.scenes import Pool
 import multigpu
 
 
@@ -36,7 +36,7 @@ class PhaseTimers:
         for owner, name, label in [
             (solver, "body_gradient", "body_force_and_energy"),
             (solver.RigidSim, "iterate", "complete_proposal"),
-            (LearnedOptimizer, "forward_packed", "network_forward"),
+            (NeDORigidTraining, "propose", "network_forward"),
             (torch.Tensor, "backward", "proposal_energy_and_network_backward"),
             (torch.optim.AdamW, "step", "adamw"), (torch.optim.Muon, "step", "muon"),
             (multigpu, "synchronize", "pack_reduce_check_unpack"),

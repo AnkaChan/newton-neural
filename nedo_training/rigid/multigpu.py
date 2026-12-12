@@ -1,4 +1,4 @@
-"""Single-node data parallelism over the frozen NEIO world batch."""
+"""Single-node data parallelism over the world batch of the rigid training."""
 import os
 from datetime import timedelta
 
@@ -17,8 +17,11 @@ def initialize():
     return dist.get_rank(), dist.get_world_size()
 
 def shard(args, rank, size):
-    if not args.rigid_baseline or not args.asset_names or args.asset_worlds != len(args.asset_names):
-        raise ValueError("expected the frozen baseline with one world per named asset")
+    """Give this rank its share of the worlds. Returns the number of worlds of all ranks."""
+    if not args.assets:
+        args.asset_names, args.asset_worlds = [], 0
+    elif not args.asset_names or args.asset_worlds != len(args.asset_names):
+        raise ValueError("expected one world per named asset")
     total = args.worlds + args.asset_worlds
     args.worlds = len(range(rank, args.worlds, size))
     args.pulse_worlds = len(range(rank, args.pulse_worlds, size))

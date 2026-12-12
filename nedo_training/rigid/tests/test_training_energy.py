@@ -1,22 +1,29 @@
-"""Run with PYTHONPATH set to the deployed training_runtime."""
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The CUDA-graph replays of the training energy and of the packed network against their eager forms.
+
+Run from ``nedo_training/rigid`` with ``python -m unittest discover -s tests``.
+"""
+
 import copy
-from dataclasses import replace
 import unittest
+from dataclasses import replace
 
 import torch
+from nedo_rigid import NeDORigidTraining
+from nedo_rigid.energy import body_gradient, energy
+from nedo_rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
+from nedo_rigid.training_graph import capture_training_energy, network_proposal
 
-from leco._src.nn.network import LearnedOptimizer
-from leco._src.rigid.energy import body_gradient, energy
-from leco._src.rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
-from leco._src.rigid.training_graph import capture_training_energy
+from .test_optimizer import A7
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA graph test")
 class TrainingEnergyTest(unittest.TestCase):
     def test_partial_reset_and_changing_contacts(self):
         torch.manual_seed(311)
-        net = LearnedOptimizer(width=192, rigid_baseline=True, history_window=3, vector_size=6,
-                               scale_split=True, use_pin_feature=False).cuda()
+        net = NeDORigidTraining.from_training(A7).cuda()
         pool = Pool(net, worlds=12, pulse_worlds=2, seed=986, damping=1., drives=1.,
                     dt_range=(.001, .020), joints=TRAIN_JOINTS + HELD_OUT_JOINTS)
         sim = pool.sim
@@ -71,11 +78,12 @@ class TrainingEnergyTest(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=.02, rtol=4e-4)
 
     def test_packed_network_replay_tracks_weights_and_features(self):
-        from leco._src.rigid.training_graph import network_proposal
-
         torch.manual_seed(138)
-        net = LearnedOptimizer(width=192, rigid_baseline=True, history_window=3, vector_size=6,
-                               scale_split=True, use_pin_feature=False).cuda()
+        net = NeDORigidTraining.from_training(A7).cuda()
+        with torch.no_grad():       # the heads of new weights are zero, and a zero proposal tests nothing
+            for parameter in net.network.parameters():
+                if not parameter.count_nonzero():
+                    parameter.normal_(std=0.05)
         reference = copy.deepcopy(net)
         pool = Pool(net, worlds=6, seed=201, joints=TRAIN_JOINTS)
         sim, model = pool.sim, pool.model
@@ -83,8 +91,7 @@ class TrainingEnergyTest(unittest.TestCase):
             gradient = torch.randn(model.bodies, 6, device=model.world.device)
             features, _ = sim.features(gradient)
             scale = sim.history.log_scale + iteration
-            eager = reference.forward_packed(features, model.graph, scale, model.lengths, model.world,
-                                      scale_groups=sim.scale_groups, unscaled_direction=True)
+            eager = reference.propose(features, scale, sim.topology)
             weights = tuple(torch.randn_like(out) for out in eager)
             expected = torch.autograd.grad(eager, tuple(reference.parameters()), weights)
             outputs = network_proposal(sim, features, scale)
@@ -97,3 +104,4 @@ class TrainingEnergyTest(unittest.TestCase):
                 for a, b, grad in zip(net.parameters(), reference.parameters(), expected, strict=True):
                     a.add_(grad, alpha=-.001)
                     b.add_(grad, alpha=-.001)
+

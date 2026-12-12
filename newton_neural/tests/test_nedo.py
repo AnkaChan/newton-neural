@@ -283,6 +283,18 @@ def test_optimizer_options(test: TestNeDOCheckpoints, device: torch.device) -> N
     with test.assertRaisesRegex(ValueError, "holds the weights of NeDODeformable"):
         NeDORigid(checkpoint=WEIGHTS / "nedo_deformable.pt")
 
+    # A class that derives from the holder of a file loads the file; the holder stays the registered class.
+    class Derived(NeDORigid):
+        pass
+
+    try:
+        test.assertEqual(Derived().checkpoint.name, "nedo_rigid.pt")
+        test.assertIs(NeuralDynamicsOptimizer.registered("NeDORigid"), NeDORigid)
+        with test.assertRaisesRegex(ValueError, "holds the weights of NeDODeformable"):
+            Derived(checkpoint=WEIGHTS / "nedo_deformable.pt")
+    finally:
+        del NeuralDynamicsOptimizer.registry["Derived"]  # the class of this test leaves no name behind
+
 
 def test_unsupported_setting_raises(test: TestNeDOCheckpoints, device: torch.device) -> None:
     """A checkpoint with a network setting outside the closed list is an error, not a fallback."""
@@ -746,6 +758,14 @@ def test_scale_response(test: TestNeDONetwork, device: torch.device) -> None:
         NeDONetwork(18, 16, 6, 2, scale_response="linear", **arguments)
     with test.assertRaisesRegex(ValueError, "two step scales"):
         NeDONetwork(9, 16, 3, 1, scale_response="log_reciprocal")
+    # A scale head at exactly zero, the start of a training, still has the unit derivative of the response.
+    net = NeDONetwork(18, 16, 6, 2, scale_response="log_reciprocal", **arguments).to(device)
+    torch.nn.init.zeros_(net.scale_head[-1].weight)
+    torch.nn.init.zeros_(net.scale_head[-1].bias)
+    _, new_scale = net(features, graph.source, graph.target, graph.inv_degree, group, graph.inv_group_size, log_scale)
+    test.assertTrue(torch.equal(new_scale, log_scale))
+    new_scale.sum().backward()
+    np.testing.assert_allclose(net.scale_head[-1].bias.grad.cpu().numpy(), [3.0, 3.0])
 
 
 # ----------------------------------------------------------------------------------------------------- solver

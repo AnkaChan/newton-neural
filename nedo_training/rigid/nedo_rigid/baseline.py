@@ -1,10 +1,15 @@
-"""Body-frame features and the full-inertia initial guess for the NEIO baseline."""
+"""Body-frame features and the full-inertia initial guess of NeDO rigid training."""
 
 import numpy as np
 import torch
 
-from ..nn.features import soft_clip
+from newton_neural._src.nedo.network import SOFT_CLIP
+
 from .lie import quat_mul, quat_normalize, quat_rotate_inv
+
+
+def soft_clip(value: torch.Tensor) -> torch.Tensor:
+    return SOFT_CLIP * torch.tanh(value / SOFT_CLIP)
 
 
 def body_object_ids(world, parent, child, articulation):
@@ -34,7 +39,9 @@ def baseline_features(gradient, history, kinematic, object_ids, object_count):
     rms = peaks * (sums / (3 * counts.clamp_min(1))[:, None]).sqrt()
     rms = rms[object_ids].clamp_min(torch.finfo(gradient.dtype).tiny).repeat_interleave(3, dim=-1)
 
-    slots = torch.cat((history.last_gradient, history.last_update, history.older), dim=-1)
+    slots = torch.cat((history.last_gradient, history.last_update), dim=-1)
+    if history.older is not None:
+        slots = torch.cat((slots, history.older), dim=-1)
     channels = [soft_clip(gradient / rms)]
     for slot in slots.split(12, dim=-1):
         previous_gradient, normalized_step = slot.split(6, dim=-1)

@@ -1,16 +1,21 @@
-"""The rigid LeCO loop: LeCO's loop with one node per body and all vectors in the body frame."""
+"""The training loop of NeDO rigid: one node per body and all vectors in the body frame.
+
+The learned part of an iteration is a :class:`~nedo_rigid.optimizer.NeDORigidTraining`, the trainable form of the
+rigid optimizer of ``SolverNeDO``. This module keeps the states of a batch of training worlds, builds the step
+objective around them and applies the proposal of the optimizer.
+"""
 from dataclasses import dataclass
 import math
 
 import torch
 
-from ..nn.features import packed_node_features
-from ..sim.state import History
 from .baseline import baseline_features, full_inertia_pose
 from .energy import (StepContext, _wrap, body_gradient, continuous_coordinates, dahl_advance, dof_coordinates, energy, energy_terms,
                      joint_coordinates, rod_strain)
 from .lie import quat_relative, quat_exp, quat_log, quat_mul, quat_normalize, quat_rotate, quat_rotate_inv, retract
 from .model import RigidModel
+from .optimizer import NeDORigidTraining
+from .state import History
 
 
 @dataclass
@@ -41,43 +46,32 @@ class RigidSim:
     """A batch of worlds that advance together. State: centre-of-mass position `x`, rotation `q`,
     world linear velocity `v`, body-frame angular velocity `w`."""
 
-    def __init__(self, model: RigidModel, network, *, collider=None, driver: Driver | None = None, iterations: int = 10):
+    def __init__(self, model: RigidModel, network: NeDORigidTraining, *, collider=None, driver: Driver | None = None,
+                 iterations: int = 10):
         self.model, self.network, self.collider, self.driver = model, network, collider, driver
         self.graph_network = False
         self.network_replay = None
         self.objective = energy
         self.iterations = iterations
-        self.scale_groups = None
-        self.baseline = getattr(network, "rigid_baseline", False)
-        if self.baseline:
-            self.object_count = int(model.object_ids.max().item()) + 1
-            self.scale_ids = model.world
-            self.scale_world = torch.arange(model.worlds, device=model.world.device)
-            if network.scale_scope != "world":
-                self.scale_ids = (model.object_ids if network.scale_scope == "articulation" else
-                                  torch.arange(model.bodies, device=model.world.device))
-                counts = torch.bincount(self.scale_ids)
-                self.scale_world = torch.empty_like(counts).scatter_(0, self.scale_ids, model.world)
-                self.scale_groups = (self.scale_ids, counts, self.scale_world,
-                                     torch.bincount(self.scale_world, minlength=model.worlds))
+        self.object_count = int(model.object_ids.max().item()) + 1
+        self.topology = network.topology(model)
+        self.scale_ids = self.topology.group          # scale group of each body [N]
+        self.scale_world = self.topology.group_world  # world of each scale group [G]
         bodies, device, dtype = model.bodies, model.world.device, model.mass.dtype
         self.x = torch.zeros((bodies, 3), device=device, dtype=dtype)
         self.q = torch.zeros((bodies, 4), device=device, dtype=dtype)
         self.q[:, 3] = 1.0
         self.v = torch.zeros((bodies, 3), device=device, dtype=dtype)
-        self.last_acceleration = None
         self.pose_generator = None
-        if self.baseline:
-            self.last_acceleration = torch.zeros_like(self.v)
-            self.has_acceleration = torch.zeros(model.worlds, dtype=torch.bool, device=device)
+        self.last_acceleration = torch.zeros_like(self.v)
+        self.has_acceleration = torch.zeros(model.worlds, dtype=torch.bool, device=device)
         self.w = torch.zeros((bodies, 3), device=device, dtype=dtype)
         self.time = torch.zeros(model.worlds, device=device, dtype=dtype)
         self.history = self.initial_history()
-        if self.baseline:
-            default_log = self.history.log_scale[0, 0].clone()
-            radius = math.log(network.scale_carry_ratio)
-            self.min_carry_log = default_log - radius
-            self.max_carry_log = default_log + radius
+        default_log = self.history.log_scale[0].clone()
+        radius = math.log(network.scale_carry_ratio)
+        self.min_carry_log = default_log - radius
+        self.max_carry_log = default_log + radius
         self.candidate = self.context = self.pending = None
         self.dof_value = None
         # (bodies, x, q): the pose that kinematic bodies take at the end of the next step. None: they do not move.
@@ -92,57 +86,19 @@ class RigidSim:
         self.contact_scale = 1.0
         self.position_limit = 1.0e3     # [m] see `iterate`
 
-    @property
-    def local_scale(self) -> bool:
-        """True if the network keeps step scales for each body (`scale_mode: per_node`), not for each world."""
-        return getattr(self.network, "scale_mode", "global") == "per_node"
-
-    def lever(self):
-        """Length of each body [N, 1] that turns its rotation into an arc length, and the body size of each world [W].
-
-        The length is the radius of gyration, sqrt(trace(inertia) / (3 mass)). The body size of a world is the mean of
-        this length over its moving bodies. With `rotation_unit: world_arc` every body takes the body size of its world.
-        With `rotation_unit: radian` the length is 1 (no change of the vectors)."""
-        model = self.model
-        moving = ~model.kinematic & (model.mass > 0.0)
-        gyration = (model.inertia.diagonal(dim1=-2, dim2=-1).sum(-1) / (3.0 * model.mass.clamp_min(1.0e-30))).sqrt()
-        gyration = torch.where(moving, gyration, torch.ones_like(gyration))
-        count = torch.zeros(model.worlds, dtype=gyration.dtype, device=gyration.device).index_add_(0, model.world, moving.to(gyration.dtype))
-        total = torch.zeros_like(count).index_add_(0, model.world, gyration * moving)
-        size = torch.where(count > 0, total / count.clamp_min(1.0), torch.ones_like(total))
-        unit = getattr(self.network, "rotation_unit", "radian")
-        if unit == "world_arc":         # one length for all bodies of a world: its body size
-            return size[model.world][:, None], size
-        if unit != "arc":
-            return torch.ones_like(gyration)[:, None], size
-        # A body that is much smaller than the others of its world keeps a lever of 1 % of the body size of the world.
-        return torch.maximum(gyration, 0.01 * size[model.world])[:, None], size
-
     def initial_history(self) -> History:
         model = self.model
         zeros = torch.zeros((model.bodies, 6), device=model.world.device, dtype=model.mass.dtype)
-        if self.baseline:
-            log_scale = zeros.new_tensor([self.network.initial_scale, self.network.initial_rotational_scale]).log()
-            return History(zeros, zeros.clone(), log_scale.expand(len(self.scale_world), 1, 2).clone(),
-                           zeros.new_zeros((model.bodies, 24)))
-        scales = 1 if getattr(self.network, "isotropic_scale", False) else 6
-        scale = torch.full((model.worlds, 1, scales), math.log(self.network.initial_scale), device=model.world.device, dtype=model.mass.dtype)
-        if getattr(self.network, "initial_scale_unit", "meter") == "body":
-            scale = scale + self.lever()[1].log()[:, None, None]
-        if getattr(self.network, "initial_scale_unit", "meter") == "acceleration":
-            scale = scale + 2 * model.timestep.log()[:, None, None]
-        if self.local_scale:            # scale_mode per_node: each body has its own step scales, [N, scales]; same start value
-            scale = scale[:, 0][model.world]
-        window = getattr(self.network, "history_window", 1)
+        log_scale = zeros.new_tensor([self.network.initial_scale, self.network.initial_rotational_scale]).log()
+        window = self.network.history_window
         older = zeros.new_zeros((model.bodies, 12 * (window - 1))) if window > 1 else None
-        return History(zeros, zeros.clone(), scale, older)
+        return History(zeros, zeros.clone(), log_scale.expand(len(self.scale_world), 2).clone(), older)
 
     def reset_history(self, worlds: torch.Tensor):
         """Fresh optimizer state for the given worlds (bool [W])."""
         fresh = self.initial_history()
         bodies = worlds[self.model.world]
-        scale_mask = worlds[self.scale_world][:, None, None] if self.baseline else (
-            bodies[:, None] if self.local_scale else worlds[:, None, None])
+        scale_mask = worlds[self.scale_world][:, None]
         self.history = History(torch.where(bodies[:, None], fresh.last_gradient, self.history.last_gradient),
                                torch.where(bodies[:, None], fresh.last_update, self.history.last_update),
                                torch.where(scale_mask, fresh.log_scale, self.history.log_scale),
@@ -219,65 +175,55 @@ class RigidSim:
             change = torch.cat((change[:, :2], _wrap(change[:, 2:])), -1)
             rod_stress = dahl_advance(change, last_change, stress, limit, model.rod_dahl_tau[:, None])
             rod_stress = torch.maximum(torch.minimum(rod_stress, limit), -limit)
-        if getattr(self.network, "initial_scale_unit", "meter") == "acceleration":
-            # The first learned displacement uses a length proportional to dt squared. Within a
-            # solve the controller adapts it freely. Keep all three vector pairs across steps.
-            base_scale = self.initial_history().log_scale
-            if worlds is None:
-                self.history.log_scale = base_scale
-            else:
-                select = worlds[model.world, None] if self.local_scale else worlds[:, None, None]
-                self.history.log_scale = torch.where(select, base_scale, self.history.log_scale)
         guess_x, guess_q = target_x, target_q
-        if self.baseline:
-            if self.network.step_history == "reset-scale":
-                previous = self.history.log_scale
-                initial = previous.new_tensor([self.network.initial_scale, self.network.initial_rotational_scale]).log()
-                self.history.log_scale = (initial.expand_as(previous) if worlds is None else
-                                          torch.where(worlds[self.scale_world, None, None], initial, previous))
-            elif self.network.step_history != "carry":
-                selected = torch.ones_like(self.frozen) if worlds is None else worlds
-                previous_scale = self.history.log_scale
-                self.reset_history(selected)
-                if self.network.step_history == "keep-scale":
-                    self.history.log_scale = previous_scale
+        if self.network.step_history == "reset-scale":
             previous = self.history.log_scale
-            bounded = torch.clamp(previous, self.min_carry_log, self.max_carry_log)
-            self.history.log_scale = bounded if worlds is None else torch.where(
-                worlds[self.scale_world, None, None], bounded, previous)
-            mode = self.network.pose_guess if pose_guess is None else pose_guess
-            if mode != "mixed" and mode not in POSE_GUESSES:
-                raise ValueError(f"Unknown pose initialization {mode!r}")
-            modes = None
-            if mode == "mixed":
-                if self.pose_generator is None:
-                    mode = "full"  # deterministic inference default
-                else:
-                    per_world = torch.randint(len(POSE_GUESSES), (model.worlds,), device=self.x.device,
-                                              generator=self.pose_generator)
-                    selected = torch.ones_like(self.frozen) if worlds is None else worlds
-                    self.pose_counts += torch.stack([(selected & (per_world == i)).sum()
-                                                     for i in range(len(POSE_GUESSES))])
-                    modes = per_world[model.world, None]
-            if mode != "velocity":
-                gravity = model.gravity[model.world]
-                if mode in ("adaptive-gravity", "mixed"):
-                    denom = gravity.square().sum(-1, keepdim=True)
-                    fraction = (self.last_acceleration * gravity).sum(-1, keepdim=True) / torch.where(denom > 0, denom, 1)
-                    weight = torch.where(self.has_acceleration[model.world, None], fraction.clamp(0, 1), 1)
-                    if modes is not None:
-                        weight = torch.where(modes == POSE_GUESSES.index("adaptive-gravity"), weight, 1)
-                    gravity = gravity * weight
-                guess_x, guess_q = full_inertia_pose(model, self.q, self.w, target_x, target_q, h, gravity=gravity)
-            if mode == "velocity" or modes is not None:
-                free_q = quat_normalize(quat_mul(self.q, quat_exp(h * self.w)))
-                velocity_q = torch.where(model.kinematic[:, None], target_q, free_q)
-                if modes is None:
-                    guess_q = velocity_q
-                else:
-                    use_velocity = modes == POSE_GUESSES.index("velocity")
-                    guess_x = torch.where(use_velocity, target_x, guess_x)
-                    guess_q = torch.where(use_velocity, velocity_q, guess_q)
+            initial = previous.new_tensor([self.network.initial_scale, self.network.initial_rotational_scale]).log()
+            self.history.log_scale = (initial.expand_as(previous) if worlds is None else
+                                      torch.where(worlds[self.scale_world, None], initial, previous))
+        elif self.network.step_history != "carry":
+            selected = torch.ones_like(self.frozen) if worlds is None else worlds
+            previous_scale = self.history.log_scale
+            self.reset_history(selected)
+            if self.network.step_history == "keep-scale":
+                self.history.log_scale = previous_scale
+        previous = self.history.log_scale
+        bounded = torch.clamp(previous, self.min_carry_log, self.max_carry_log)
+        self.history.log_scale = bounded if worlds is None else torch.where(
+            worlds[self.scale_world, None], bounded, previous)
+        mode = self.network.pose_guess if pose_guess is None else pose_guess
+        if mode != "mixed" and mode not in POSE_GUESSES:
+            raise ValueError(f"Unknown pose initialization {mode!r}")
+        modes = None
+        if mode == "mixed":
+            if self.pose_generator is None:
+                mode = "full"  # deterministic inference default
+            else:
+                per_world = torch.randint(len(POSE_GUESSES), (model.worlds,), device=self.x.device,
+                                          generator=self.pose_generator)
+                selected = torch.ones_like(self.frozen) if worlds is None else worlds
+                self.pose_counts += torch.stack([(selected & (per_world == i)).sum()
+                                                 for i in range(len(POSE_GUESSES))])
+                modes = per_world[model.world, None]
+        if mode != "velocity":
+            gravity = model.gravity[model.world]
+            if mode in ("adaptive-gravity", "mixed"):
+                denom = gravity.square().sum(-1, keepdim=True)
+                fraction = (self.last_acceleration * gravity).sum(-1, keepdim=True) / torch.where(denom > 0, denom, 1)
+                weight = torch.where(self.has_acceleration[model.world, None], fraction.clamp(0, 1), 1)
+                if modes is not None:
+                    weight = torch.where(modes == POSE_GUESSES.index("adaptive-gravity"), weight, 1)
+                gravity = gravity * weight
+            guess_x, guess_q = full_inertia_pose(model, self.q, self.w, target_x, target_q, h, gravity=gravity)
+        if mode == "velocity" or modes is not None:
+            free_q = quat_normalize(quat_mul(self.q, quat_exp(h * self.w)))
+            velocity_q = torch.where(model.kinematic[:, None], target_q, free_q)
+            if modes is None:
+                guess_q = velocity_q
+            else:
+                use_velocity = modes == POSE_GUESSES.index("velocity")
+                guess_x = torch.where(use_velocity, target_x, guess_x)
+                guess_q = torch.where(use_velocity, velocity_q, guess_q)
         old_q = self.candidate[1] if self.candidate is not None else self.q
         # Reset worlds may have been teleported. Their history is already zero.
         next_q = guess_q if worlds is None else torch.where(worlds[model.world, None], guess_q, old_q)
@@ -285,7 +231,7 @@ class RigidSim:
         if worlds is None or self.context is None:
             contacts = self.collider.detect(guess_x, guess_q) if self.collider is not None else None
             self.context = StepContext(target_x, target_q, self.x.clone(), self.q.clone(), contacts, self.contact_scale, start_dof,
-                                       start_rate, rod_stress, self.baseline)
+                                       start_rate, rod_stress, True)
             self.candidate = (guess_x.clone(), guess_q.clone())
             self.iteration.zero_()
             return
@@ -303,20 +249,13 @@ class RigidSim:
             start_rate = torch.where(worlds[model.joint_world[model.dof_joint]], start_rate, old.start_dof_rate)
         self.context = StepContext(torch.where(body, target_x, old.target_x), torch.where(body, target_q, old.target_q),
                                    torch.where(body, self.x, old.start_x), torch.where(body, self.q, old.start_q),
-                                   contacts, self.contact_scale, start_dof, start_rate, margin_contact=self.baseline)
+                                   contacts, self.contact_scale, start_dof, start_rate, margin_contact=True)
         self.candidate = (pose_x, pose_q)
         self.iteration[worlds] = 0
 
     def features(self, gradient):
-        network, model = self.network, self.model
-        if self.baseline:
-            return baseline_features(gradient, self.history, model.kinematic, model.object_ids, self.object_count)
-        return packed_node_features(
-            gradient=gradient, history=self.history, pinned=model.kinematic, lengths=model.lengths, node_ids=model.world,
-            use_current_gradient=network.use_current_gradient, use_history_gradient=network.use_history_gradient,
-            use_history_update=network.use_history_update, use_gradient_magnitude=network.use_gradient_magnitude,
-            use_pin_feature=network.use_pin_feature, gradient_normalization=network.gradient_normalization,
-            history_update_normalization=network.history_update_normalization, per_node_scale=self.local_scale)
+        model = self.model
+        return baseline_features(gradient, self.history, model.kinematic, model.object_ids, self.object_count)
 
     def iterate(self):
         """One optimizer iteration. Returns the objective after the update per world and a validity flag per world.
@@ -324,68 +263,30 @@ class RigidSim:
         model = self.model
         x, q = self.candidate
         gradient, before = body_gradient(model, x, q, self.context, self.objective)
-        if self.baseline:
-            features, raw_gradient = self.features(gradient)
-            if self.graph_network:
-                from .training_graph import network_proposal
-                direction, log_scale = network_proposal(self, features, self.history.log_scale)
-            else:
-                direction, log_scale = self.network.forward_packed(
-                    features, model.graph, self.history.log_scale, model.lengths, model.world, scale_groups=self.scale_groups, unscaled_direction=True)
-            direction = direction.masked_fill((model.kinematic | self.frozen[model.world])[:, None], 0.)
-            body_log_scale = log_scale[:, 0][self.scale_ids].repeat_interleave(3, dim=-1)
-            scale = body_log_scale.exp()
-            update = scale * direction
-            new_x, new_q = retract(x, q, update)
-            stored_update = direction.detach()
+        features, raw_gradient = self.features(gradient)
+        if self.graph_network:
+            from .training_graph import network_proposal
+            direction, log_scale = network_proposal(self, features, self.history.log_scale)
         else:
-            raw_gradient, update, log_scale, new_x, new_q = self.legacy_proposal(x, q, gradient)
-            stored_update = update.detach()
+            direction, log_scale = self.network.propose(features, self.history.log_scale, self.topology)
+        direction = direction.masked_fill((model.kinematic | self.frozen[model.world])[:, None], 0.)
+        body_log_scale = log_scale[self.scale_ids].repeat_interleave(3, dim=-1)
+        scale = body_log_scale.exp()
+        update = scale * direction
+        new_x, new_q = retract(x, q, update)
+        stored_update = direction.detach()
         after = self.objective(model, new_x, new_q, self.context)
         # A body that leaves the position limit makes its world invalid, like a non-finite update. Far-away bodies
         # also break the collision detection: at 1e12 m all bodies overlap in float32 and the contact count explodes.
         bad_body = ~torch.isfinite(update).all(-1) | (new_x.abs().amax(-1) > self.position_limit)
         bad_world = torch.zeros(model.worlds, dtype=torch.bool, device=after.device).index_fill_(0, model.world[bad_body], True)
-        if self.baseline:
-            valid = torch.isfinite(after) & ~bad_world
-        elif self.local_scale:
-            bad_world = bad_world.index_fill(0, model.world[~torch.isfinite(log_scale).all(-1)], True)
-            valid = torch.isfinite(after) & ~bad_world
-        else:
-            valid = torch.isfinite(after) & torch.isfinite(log_scale).all(dim=(1, 2)) & ~bad_world
-        if self.baseline:
-            scale_ok = torch.isfinite(scale) & torch.isfinite(body_log_scale) & torch.isfinite(stored_update)
-            valid &= torch.segment_reduce(scale_ok.all(-1).to(x.dtype), "min", lengths=model.lengths).bool()
+        valid = torch.isfinite(after) & ~bad_world
+        scale_ok = torch.isfinite(scale) & torch.isfinite(body_log_scale) & torch.isfinite(stored_update)
+        valid &= torch.segment_reduce(scale_ok.all(-1).to(x.dtype), "min", lengths=model.lengths).bool()
         history = History(raw_gradient, stored_update, log_scale.detach(), self.history.shifted())
         self.pending = (new_x.detach(), new_q.detach(), self.transport_history(history, q, new_q.detach()))
         self.before = before
         return after, valid
-
-    def legacy_proposal(self, x, q, gradient):
-        model = self.model
-        # The network works with the rotation as an arc length at the lever of the body (lever 1: a rotation vector).
-        # Its gradient is the torque divided by the lever, and its update is the rotation vector times the lever.
-        lever = self.lever()[0]
-        arc_gradient = torch.cat((gradient[:, :3], gradient[:, 3:] / lever), -1)
-        if getattr(self.network, "initial_scale_unit", "meter") == "inertial":
-            # Supply only two lengths. The network supplies the direction and multiplier.
-            # dt^2 |force| / mass has length units for both force and torque / lever.
-            # Bound the free-motion estimate at the body radius for stiff impacts.
-            force = arc_gradient.reshape(model.bodies, 2, 3).norm(dim=-1)
-            h = model.timestep[model.world, None]
-            length = h.square() * force / model.mass[:, None].clamp_min(1e-20)
-            length = torch.minimum(self.network.initial_scale * lever, length).clamp_min(torch.finfo(x.dtype).tiny)
-            self.history.log_scale = length.log().repeat_interleave(3, dim=-1)
-        features, raw_gradient = self.features(arc_gradient)
-        update, log_scale = self.network.forward_packed(features, model.graph, self.history.log_scale, model.lengths, model.world)
-        # At an exact stationary point there is no step to learn. Preserve the scale for the next load.
-        active = torch.segment_reduce(raw_gradient.abs().amax(-1), "max", lengths=model.lengths) != 0
-        update = update.masked_fill((model.kinematic | self.frozen[model.world] | ~active[model.world])[:, None], 0.0)
-        scale_active = active[model.world, None] if self.local_scale else active[:, None, None]
-        log_scale = torch.where(scale_active, log_scale, self.history.log_scale)
-        new_x, new_q = retract(x, q, torch.cat((update[:, :3], update[:, 3:] / lever), -1))
-        new_q = torch.where(active[model.world, None], new_q, q)
-        return raw_gradient, update, log_scale, new_x, new_q
 
     @torch.no_grad()
     def accept(self, valid: torch.Tensor | None = None):
@@ -409,10 +310,9 @@ class RigidSim:
         h = model.timestep[model.world][:, None]
         new_x, new_q = self.candidate
         v = (new_x - self.x) / h
-        if self.last_acceleration is not None:
-            selected = torch.ones_like(self.frozen) if worlds is None else worlds
-            self.last_acceleration = torch.where(selected[model.world, None], (v - self.v) / h, self.last_acceleration)
-            self.has_acceleration |= selected
+        selected = torch.ones_like(self.frozen) if worlds is None else worlds
+        self.last_acceleration = torch.where(selected[model.world, None], (v - self.v) / h, self.last_acceleration)
+        self.has_acceleration |= selected
         if model.rod_dahl_eps is not None:
             last_strain, last_change, stress = self.dahl
             strain = rod_strain(model, new_x, new_q)[:, 3:]

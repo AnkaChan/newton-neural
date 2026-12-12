@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 # Launch from the repository root in a GPU-claimed shell.
-# Usage: PYTHON=/path/to/python bash experiments/rigid/retrain_astra.sh bounded|extended|500k|baseline NEW_OUTPUT TRAIN_BANK [PARENT]
+# Usage: PYTHON=/path/to/python bash experiments/rigid/retrain_astra.sh baseline NEW_OUTPUT TRAIN_BANK [trainer options]
 set -euo pipefail
 stage=${1:?stage required}
 output=${2:?new output directory required}
 bank=${3:?training bank required}
-if [[ "$stage" == baseline ]]; then
-    model_args=(--rigid-baseline --initial-linear-scale 0.0001 --initial-rotational-scale 0.0001)
-else
-    model_args=(--initialize-from "${4:?parent checkpoint required}" --history-window 3 --unit-free --scales 2
-                --local-scale --gradient-magnitude --inertial-scale --initial-scale .02)
-fi
+model_args=(--rigid-baseline --initial-linear-scale 0.0001 --initial-rotational-scale 0.0001)
 if [[ -e "$output" ]]; then
     echo "Choose a new output directory to preserve the existing run." >&2
     exit 2
@@ -26,18 +21,11 @@ sources=(
     scene_controller_joint_impedance_heterogeneous
 )
 case "$stage" in
-    bounded)
-        run=(--seed 72419 --steps 3500 --rate 0.00005 --save-every 500)
-        budgets=(1 1 1 2 2 4 5 5 10 20 30)
-        ;;
-    extended|500k|baseline)
+    baseline)
         sources+=(scene_kamino_basic_heterogeneous scene_robot_anymal_d scene_robot_allegro_hand
                   scene_sensor_contact scene_sensor_imu scene_robot_g1 scene_robot_h1 scene_ik_cube_stacking
                   scene_kamino_robot_dr_legs robot_anymal_d_0 robot_g1_0)
-        run=(--seed 84729 --steps 12000 --rate 0.000035 --save-every 2000)
-        if [[ "$stage" == 500k || "$stage" == baseline ]]; then
-            run=(--seed 394327 --steps 1000000 --rate 0.000035 --save-every 5000)
-        fi
+        run=(--seed 394327 --steps 1000000 --rate 0.000035 --save-every 5000)
         budgets=(1 1 2 2 4 5 5 5 10 10 20 30)
         ;;
     *) echo "Unknown stage $stage" >&2; exit 2 ;;

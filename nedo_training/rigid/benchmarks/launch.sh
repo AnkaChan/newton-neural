@@ -6,7 +6,7 @@ runtime=$(realpath "$1")
 output=$(realpath -m "$2")
 cache=$(realpath -m "$3")
 shift 3
-source /home/horde/Code/AI-Docs/Envs/scripts/gpu-claim.sh neio-rigid-training-speed-astra compete
+source /home/horde/Code/AI-Docs/Envs/scripts/gpu-claim.sh "${GPU_AGENT:-nedo-rigid-training}" "${GPU_MODE:-compete}"
 if [[ -n ${BENCH_GPU:-} && $CUDA_VISIBLE_DEVICES != "$BENCH_GPU" ]]; then
     echo "The requested benchmark GPU is unavailable under the compete claim." >&2
     exit 75
@@ -42,4 +42,4 @@ export TORCHINDUCTOR_CACHE_DIR="$cache/inductor" TRITON_CACHE_DIR="$cache/triton
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1 NCCL_MAX_NCHANNELS=1 NCCL_BUFFSIZE=65536
 export BENCH_DRIVER="$script_dir/measure.py" PYTHON="$script_dir/torchrun.sh"
-exec bash experiments/rigid/retrain_astra.sh baseline "$output" "$runtime/bank" --scale-carry-ratio 100000000 --scale-response log-reciprocal --pose-guess mixed "$@"
+exec bash experiments/rigid/retrain_astra.sh baseline "$output" "${BANK:?training bank required}" --scale-carry-ratio 100000000 --scale-response log-reciprocal --pose-guess mixed "$@"

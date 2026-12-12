@@ -408,7 +408,7 @@ class AssetPool:
         self.sources = []
         for meta in metas:
             try:
-                self.sources.append(load_source(folder, meta, preserve_shape_parameters=getattr(network, "rigid_baseline", False)))
+                self.sources.append(load_source(folder, meta, preserve_shape_parameters=True))
             except Exception as error:      # a source that does not rebuild is left out, with a note
                 if names is not None:
                     raise
@@ -437,18 +437,17 @@ class AssetPool:
                 self.world_source.append(index)
         self.worlds = len(self.world_source)
         self.newton_model = builder.finalize(device=device, skip_validation_joints=True)
-        if getattr(network, "rigid_baseline", False):
-            for field in ("shape_margin", "shape_gap"):
-                actual = getattr(self.newton_model, field).numpy()
-                offset = 0
-                for source_index in self.world_source:
-                    source = sources[source_index]
-                    expected = np.asarray(getattr(source.builder, field), dtype=actual.dtype)
-                    values = actual[offset:offset + len(expected)]
-                    np.testing.assert_array_equal(values, expected, err_msg=f"{source.name}: imported {field}")
-                    offset += len(expected)
-                if offset != len(actual):
-                    raise ValueError(f"unexpected additional shapes in packed {field}")
+        for field in ("shape_margin", "shape_gap"):
+            actual = getattr(self.newton_model, field).numpy()
+            offset = 0
+            for source_index in self.world_source:
+                source = sources[source_index]
+                expected = np.asarray(getattr(source.builder, field), dtype=actual.dtype)
+                values = actual[offset:offset + len(expected)]
+                np.testing.assert_array_equal(values, expected, err_msg=f"{source.name}: imported {field}")
+                offset += len(expected)
+            if offset != len(actual):
+                raise ValueError(f"unexpected additional shapes in packed {field}")
         self.model = model = from_newton(self.newton_model, device=device)
         self.authored_share = authored_share
         self.budgets, self.spread = budgets, spread
@@ -619,8 +618,7 @@ def fresh_start(sim: RigidSim, worlds: torch.Tensor):
     and each rotation target moved to the turn count of its joint coordinate."""
     model = sim.model
     sim.reset_history(worlds)
-    if sim.last_acceleration is not None:
-        sim.has_acceleration[worlds] = False
+    sim.has_acceleration[worlds] = False
     sim.frozen[worlds] = False
     if len(model.dof_joint):
         dofs = worlds[model.joint_world[model.dof_joint]]
