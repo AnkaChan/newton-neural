@@ -85,12 +85,14 @@ The reference is the source trainer at `ca9a53a` in the same Python environment.
 | Trainer | Updates/s (two runs) | Factor |
 | --- | --- | --- |
 | Reference | 15.9, 15.3 | 1.0 |
-| This trainer, `--no-graph-update` | 30.2, 29.4 | 1.9 |
-| This trainer, default | 32.2, 35.4 | 2.2 |
-| This trainer, `--compile-update` | 62.6, 62.8 | 4.0 |
+| This trainer, `--no-graph-update` | 29.6, 29.9 | 1.9 |
+| This trainer, default | 35.1, 34.9 | 2.2 |
+| This trainer, `--compile-update` | 61.5, 61.4 | 3.9 |
 
-A training of 4,000 updates from the same seed takes 305 s to 315 s with the reference, 103 s with
-the default and 64 s with `--compile-update` (two runs each, loop time without the start-up).
+Longer runs with `--steps N` reach the long horizons and the large contact counts of the recipe
+sooner. There the reference holds 12.7 updates/s (4,000 updates in 305 s to 315 s, two runs). The
+default holds 38.9 updates/s (20,000 updates in 517 s) and `--compile-update` holds 80.6 updates/s
+between its compiles (20,000 updates in 325 s, of which 67 s are two compiles after the start).
 
 The techniques, in the order of their effect:
 
@@ -151,8 +153,12 @@ less than the two runs of the reference do.
 ## Limits
 
 - `--compile-update` compiles again when the contact count of a pool outgrows the padded rows
-  (half as many spare rows as contacts). A compile takes 3 s to 36 s; a run of 4,000 updates had
-  three to four of them.
+  (half as many spare rows as contacts). A compile takes 3 s to 37 s; a run of 20,000 updates had
+  two of them after the start.
+- One training run in the default mode stopped at update 2,100 with a CUDA launch failure. That
+  run used an earlier form of the contact gather (`index_select`). The cause is not known. Runs
+  after it did not repeat the failure: three of 4,000 updates with `CUDA_LAUNCH_BLOCKING=1` and
+  one of 20,000 updates in each graph mode. A stopped run continues with `--resume`.
 - The update graphs cover the A7 objective. A pool with Dahl friction, a kinematic target or the
   captured network (`--graph-network`) needs `--no-graph-update`.
 - The environment of the measurements has torch 2.14.1+cu126 and warp-lang 1.18.0, because the

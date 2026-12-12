@@ -23,7 +23,6 @@ import newton.examples
 import newton.viewer
 
 from .contact import NewtonCollider
-from .energy import dof_coordinates, joint_coordinates
 from .lie import quat_rotate, quat_rotate_inv
 from .model import BALL, D6, DISTANCE, FREE, PRISMATIC, REVOLUTE, ROD, dof_map, from_newton, stiffness_rule, world_mass
 from .scenes import sample_damping

@@ -53,7 +53,7 @@ class NewtonCollider:
 
     @torch.no_grad()
     def detect(self, x: torch.Tensor, q: torch.Tensor) -> Contacts:
-        model, bodies = self.model, self.model.bodies
+        model = self.model
         self.body_q[:, :3] = (x - quat_rotate(q, model.com)).float()
         self.body_q[:, 3:] = q.float()
         if self.keep_last:
