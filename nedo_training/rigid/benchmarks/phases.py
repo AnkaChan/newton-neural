@@ -10,6 +10,7 @@ from nedo_rigid.assets import AssetPool
 from nedo_rigid.contact import NewtonCollider
 from nedo_rigid.optimizer import NeDORigidTraining
 from nedo_rigid.scenes import Pool
+from nedo_rigid.training_graph import UpdateGraph
 import multigpu
 
 
@@ -22,6 +23,8 @@ class PhaseTimers:
 
         @wraps(original)
         def timed(*args, **kwargs):
+            if torch.cuda.is_current_stream_capturing():    # an event of a capture has no time
+                return original(*args, **kwargs)
             begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
             begin.record()
             started = perf_counter()
@@ -38,6 +41,8 @@ class PhaseTimers:
             (solver.RigidSim, "iterate", "complete_proposal"),
             (NeDORigidTraining, "propose", "network_forward"),
             (torch.Tensor, "backward", "proposal_energy_and_network_backward"),
+            (UpdateGraph, "forward", "update_graph_forward"), (UpdateGraph, "backward", "update_graph_backward"),
+            (UpdateGraph, "load", "update_graph_load"),
             (torch.optim.AdamW, "step", "adamw"), (torch.optim.Muon, "step", "muon"),
             (multigpu, "synchronize", "pack_reduce_check_unpack"),
             (solver.RigidSim, "prepare", "prepare_including_collision"),

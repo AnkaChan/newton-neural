@@ -1,0 +1,1 @@
+Fix the log-reciprocal scale response of `NeDONetwork`, whose derivative was zero at a controller output of exactly zero. The value does not change. The scale head of a new training starts at zero, so it received no gradient.

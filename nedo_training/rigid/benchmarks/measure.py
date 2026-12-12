@@ -64,7 +64,7 @@ def learning_rate(schedule, update):
             result = compare(sys._getframe(1).f_locals, os.environ["BENCH_PARITY_REFERENCE"])
             path.write_text(json.dumps(result, indent=2))
             if os.getenv("BENCH_PARITY_GATE", "1") != "0":
-                check_errors(result)
+                check_errors(result, float(os.getenv("BENCH_PARITY_LIMIT", "1e-5")))
     if tick in (0, warmup, warmup + count, profile_end, profile_end + trace_steps) and tick not in times:
         if ranks > 1:
             torch.distributed.barrier()
@@ -116,6 +116,7 @@ def learning_rate(schedule, update):
                 trace.export_chrome_trace(str(output / "update.trace.json.gz"))
                 events = trace.key_averages()
                 (output / "operators.txt").write_text(events.table(sort_by="self_cpu_time_total", row_limit=75))
+                (output / "operators_gpu.txt").write_text(events.table(sort_by="self_cuda_time_total", row_limit=75))
             raise Finished
     return original_rate(schedule, update)
 

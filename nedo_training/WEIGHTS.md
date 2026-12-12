@@ -55,4 +55,4 @@ The final checkpoint is `runs/train/local_iso_500k/weights_500000.pt`.
   marks the deformable model family.
 - The rigid weight `nedo_rigid.pt` comes from a different study (source
   `a7-uniform-dt`, step 1,000,025, a larger network with a rotational step
-  scale). Its setup is not in this directory.
+  scale). Its recipe is in `rigid/` (`run.sh a7-uniform-dt`); see `rigid/README.md`.

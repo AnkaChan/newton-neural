@@ -18,6 +18,8 @@ own Python package named `leco` (the code's original name).
   ranges, schedule). `local_iso_500k.yaml` is the equivariant design; the
   `*_edge_*` and `*_h3_damped_wide_*` configs are the later variants.
 - `pyproject.toml` — packaging for `leco` (project name `learned-cloth-optimizer`).
+- `rigid/` — the training of the rigid optimizer. Unlike the code above, it trains a class of
+  `newton_neural`: `NeDORigidTraining` derives from `NeDORigid`. See `rigid/README.md`.
 
 ## Run
 
