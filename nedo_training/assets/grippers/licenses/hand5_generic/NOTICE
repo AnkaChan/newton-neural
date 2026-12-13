@@ -1,0 +1,9 @@
+hand5_generic: generic five-finger hand (palm, thumb and four fingers).
+
+This asset is original procedural geometry made for this repository.
+build_assets.py builds it from one box and sixteen capsules (build_hand5_generic, HAND5_GENERIC).
+All dimensions, joint positions, joint limits and joint values were chosen for this repository.
+The asset uses no mesh, vertex data, URDF, MJCF or joint table of any product or of any other asset.
+It is not a model of a product.
+
+License: the same license as this repository.

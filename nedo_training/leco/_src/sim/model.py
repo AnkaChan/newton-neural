@@ -36,6 +36,33 @@ class Material:
             raise ValueError("density, tri_ke, and edge_ke must be positive")
 
 
+@dataclass(frozen=True)
+class TetMaterial:
+    """Volumetric solid of the stable Neo-Hookean tets, with the parameters of Newton's soft meshes.
+
+    Density in kg/m^3, Young's modulus in Pa. `lame` gives the Lame pair (k_mu, k_lambda) that Newton takes.
+    `damping` is Newton's k_damp in Pa s: it acts on the change of the metric C = F^T F in one step, with the
+    energy rest volume * damping / (2 * timestep) * |C - C_start|^2. Zero is off.
+    """
+
+    density: float = 1000.0
+    young_modulus: float = 1e5
+    poisson_ratio: float = 0.4
+    damping: float = 0.0
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if self.density == 0 or self.young_modulus == 0 or self.poisson_ratio >= 0.5:
+            raise ValueError("density and young_modulus must be positive; poisson_ratio must be below 0.5")
+
+    @property
+    def lame(self) -> tuple[float, float]:
+        mu = self.young_modulus / (2 * (1 + self.poisson_ratio))
+        return mu, self.young_modulus * self.poisson_ratio / ((1 + self.poisson_ratio) * (1 - 2 * self.poisson_ratio))
+
+
 
 @dataclass(frozen=True)
 class PhysicsConfig:
@@ -108,6 +135,27 @@ class Model:
     edge_edge_filter: torch.Tensor
     material: Material
     config: PhysicsConfig
+    # Tetrahedral bodies, None without tets. The vertices of cloth and tets share one array. `faces` and
+    # `edges` are the contact surface: the cloth triangles, then the boundary triangles of the tets with
+    # zero `face_area`, so they have contact but no membrane energy. Bending is on the cloth only.
+    tets: torch.Tensor | None = None
+    tet_dm_inverse: torch.Tensor | None = None
+    # Per tet (k_mu, k_lambda, k_damp): the Lame pair and the damping, as Newton's tet_materials.
+    tet_materials: torch.Tensor | None = None
+    # Edges of all elements (cloth triangles and tets, interior edges too) with their rest lengths: the
+    # graph of the network and the edge-ratio guard. None: `edges`.
+    element_edges: torch.Tensor | None = None
+    element_edge_length: torch.Tensor | None = None
+    # Vertex counts of the deformable objects (the cloth, then each tet body), which are consecutive vertex
+    # ranges. An object is one normalisation group of the network. None: the whole mesh is one object.
+    object_sizes: tuple[int, ...] | None = None
+
+    def graph_edges(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Element edges [M, 2] and their rest lengths [M]."""
+        if self.element_edges is None:
+            return self.edges, self.rest_edge_length
+        return self.element_edges, self.element_edge_length
 
     def edge_ratios(self, positions: torch.Tensor) -> torch.Tensor:
-        return (positions[self.edges[:, 1]] - positions[self.edges[:, 0]]).norm(dim=-1) / self.rest_edge_length
+        edges, rest_length = self.graph_edges()
+        return (positions[..., edges[:, 1], :] - positions[..., edges[:, 0], :]).norm(dim=-1) / rest_length

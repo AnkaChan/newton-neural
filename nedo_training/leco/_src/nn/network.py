@@ -98,8 +98,8 @@ class LearnedOptimizer(nn.Module):
                                                    output_layer_norm, scale_layer_norm,
                                                    share_message_passing, isotropic_scale)):
             raise ValueError("feature switches must be booleans")
-        if gradient_normalization not in {"global", "per_axis", "per_node"}:
-            raise ValueError("gradient_normalization must be global, per_axis or per_node")
+        if gradient_normalization not in {"global", "per_axis", "per_node", "asinh"}:
+            raise ValueError("gradient_normalization must be global, per_axis, per_node or asinh")
         if history_update_normalization not in {"scale", "rms"}:
             raise ValueError("history_update_normalization must be scale or rms")
         if node_feature_mode not in {"optimizer", "cloth_state", "combined"}:

@@ -21,6 +21,10 @@ class Sequence:
 
     ``pin_frames`` contains only prescribed boundary vertices, in ``pin_mask``
     order. Free cloth positions exist only in the initial state.
+
+    ``tets`` [T, 4] are tetrahedra in the same vertex array as the cloth triangles ``faces``; ``faces``
+    may be empty then. ``objects`` [N] gives the deformable object of each vertex (see ModelBuilder).
+    ``metadata["tet_material"]`` holds the fields of the TetMaterial, or a list with one per tet body.
     """
 
     name: str
@@ -37,6 +41,8 @@ class Sequence:
     source_dt: float
     num_steps: int
     metadata: dict = field(default_factory=dict)
+    tets: torch.Tensor | None = None
+    objects: torch.Tensor | None = None
 
     def __post_init__(self):
         factor = subdivision(self.source_dt, self.dt)
@@ -51,6 +57,10 @@ class Sequence:
                 raise ValueError("pinned vertices need prescribed targets")
         elif self.pin_frames.shape != (len(self.body_frames), int(self.pin_mask.sum()), 3):
             raise ValueError("pin_frames must match the body timeline and pinned vertex count")
+        if self.tets is not None and (self.tets.ndim != 2 or self.tets.shape[1] != 4):
+            raise ValueError("tets must contain tetrahedra [T, 4]")
+        if self.objects is not None and self.objects.shape != (len(self.rest),):
+            raise ValueError("objects must give one object per vertex")
 
     def _at(self, frames: torch.Tensor, step: int) -> torch.Tensor:
         if not 0 <= step <= self.num_steps:

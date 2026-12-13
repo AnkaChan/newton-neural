@@ -1,5 +1,6 @@
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
+import os
 from pathlib import Path
 
 import torch
@@ -22,10 +23,29 @@ class DataConfig:
     cloth_transformer_root: str | None = None
     smpl_model: str = "../datasets/SMPL_python_v.1.1.0.zip"
     split: str = "all"
+    # Share of the episodes that are deformable unit tests: random cloth pieces with kinematic colliders,
+    # clamps and pushers (leco/_src/data/unit_tests.py). 0 keeps the garment-on-body data and its random stream.
+    unit_test_probability: float = 0.0
+    # Upper bound of the vertices (cloth and solids) of one unit-test scene.
+    unit_test_max_vertices: int = 6000
+    # Unit tests with tetrahedral solids: random blocks, and the tet meshes (*.npz) of tet_root if it is set.
+    unit_test_solids: bool = True
+    tet_root: str | None = None
+    # Tet meshes with a vertex of more edges than this are not used (cost of the neighbour mean of the network).
+    unit_test_max_degree: int = 32
+    # Stiffness number of a solid, S = Young's modulus * timestep^2 / (density * L^2), log-uniform; density in kg/m^3.
+    unit_test_tet_stiffness_range: list[float] = field(default_factory=lambda: [0.1, 1000.0])
+    unit_test_tet_density_range: list[float] = field(default_factory=lambda: [100.0, 1500.0])
+    # Folder with grippers.py and the gripper assets (*.npz). Without it the clamps are plates and rods.
+    gripper_root: str | None = None
 
     def __post_init__(self):
         if self.split not in {"all", "train", "validation", "test"}:
             raise ValueError("split must be all, train, validation, or test")
+        if not 0 <= self.unit_test_probability <= 1:
+            raise ValueError("unit_test_probability must lie in [0, 1]")
+        if type(self.unit_test_max_vertices) is not int or self.unit_test_max_vertices < 100:
+            raise ValueError("unit_test_max_vertices must be an integer of at least 100")
         if not self.garments or len(set(self.garments)) != len(self.garments):
             raise ValueError("garments must be nonempty and unique")
         if len(set(self.ccraft_garments)) != len(self.ccraft_garments):
@@ -194,6 +214,26 @@ class TrainConfig:
     # Optional damping times in seconds (log-uniform; one sample for the membrane and one for bending per episode):
     # tri_kd = time * tri_ke / 2 and edge_kd = time * edge_ke. Each stiffness of one step then grows by 1 + time / timestep.
     damping_time_range: list[float] | None = None
+    # Share of the episodes that get the damping of damping_time_range; the others have no damping.
+    damping_probability: float = 1.0
+    # Optional sampling of the stiffness by its dimensionless number, log-uniform in this range per episode:
+    # S = tri_ke * timestep^2 / (density * L^2), with L the mean rest edge length of the mesh. It replaces the
+    # ranges of tri_ke, tri_ka and edge_ke. The bending number edge_ke * timestep^2 / (density * L^3) is
+    # log-uniform between bending_number_min and S. tri_ka follows from a Poisson ratio, uniform in poisson_range:
+    # tri_ka = tri_ke * 2 * ratio / (1 - ratio).
+    stiffness_number_range: list[float] | None = None
+    # Two physical bounds narrow the range of S for one episode.
+    # Soft end: the strain of the mesh under its own weight, gravity * size * density / tri_ke, stays below
+    # stiffness_gravity_strain (size = square root of the rest area).
+    # Stiff end: S times the start strain (99th percentile of |edge length / rest length - 1|) stays below
+    # stiffness_start_load, so a stretched start state does not release an extreme force.
+    stiffness_gravity_strain: float = 1.0
+    stiffness_start_load: float = 10.0
+    bending_number_min: float = 1e-5
+    poisson_range: list[float] = field(default_factory=lambda: [0.2, 0.6])
+    # Optional friction coefficient of cloth-cloth contacts, uniform in this range per episode. Without it
+    # cloth-cloth contacts use the material friction coefficient (physics.cloth_friction_coefficient).
+    cloth_friction_range: list[float] | None = None
     free_fall_probability: float = 0.02
     free_fall_height: list[float] = field(default_factory=lambda: [1.0, 3.0])
     free_fall_horizontal_radius: float = 0.2
@@ -259,7 +299,20 @@ class TrainConfig:
         if any(min(self.episode_horizon_slot_caps.get(h, motion_slots), motion_slots) > len(self.timestep_subdivisions)
                for h in self.unique_timestep_horizons):
             raise ValueError("distinct horizon timesteps require enough subdivisions for the horizon slot cap")
-        for name in ("static_body_probability", "cloth_contact_probability", "free_fall_probability", "tilt_probability", "max_bad_edge_fraction"):
+        for name, low in (("stiffness_number_range", 0.0), ("cloth_friction_range", -1e-30), ("poisson_range", 0.0)):
+            bounds = getattr(self, name)
+            if bounds is not None and (len(bounds) != 2 or not all(math.isfinite(x) for x in bounds)
+                                       or not low < bounds[0] < bounds[1]):
+                raise ValueError(f"{name} must contain finite ordered bounds")
+        if self.poisson_range[1] >= 1:
+            raise ValueError("poisson_range must stay below 1")
+        for name in ("bending_number_min", "stiffness_gravity_strain", "stiffness_start_load"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if self.stiffness_number_range is not None and self.bending_number_min >= self.stiffness_number_range[0]:
+            raise ValueError("bending_number_min must lie below the stiffness number range")
+        for name in ("static_body_probability", "cloth_contact_probability", "free_fall_probability", "tilt_probability",
+                     "max_bad_edge_fraction", "damping_probability"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"{name} must lie in [0, 1]")
         if (len(self.free_fall_height) != 2 or not all(math.isfinite(x) for x in self.free_fall_height)
@@ -319,6 +372,20 @@ class Config:
         return asdict(self)
 
 
+def _data_path(folder: Path, value: str) -> Path:
+    """A data path of a config file: relative to the file, or under ``NEDO_DATASETS`` if that is set.
+
+    The configs name their data as ``<some prefix>/datasets/<name>``. With the environment variable
+    ``NEDO_DATASETS`` set, the part after ``datasets/`` is looked up in that folder instead, so one
+    config works on machines that keep the data sets elsewhere.
+    """
+    root = os.environ.get("NEDO_DATASETS")
+    parts = Path(value).parts
+    if root and "datasets" in parts:
+        return Path(root).joinpath(*parts[len(parts) - parts[::-1].index("datasets"):]).resolve()
+    return (folder / value).resolve()
+
+
 def load_config(path: str | Path) -> Config:
     path = Path(path).resolve()
     raw = yaml.safe_load(path.read_text())
@@ -331,10 +398,11 @@ def load_config(path: str | Path) -> Config:
         raise ValueError(f"unknown configuration sections: {sorted(unknown)}")
     values = {name: cls(**raw.get(name, {})) for name, cls in sections.items()}
     paths = {}
-    for name in ("vto_root", "cloth_transformer_root", "smpl_model", "hood_root", "ccraft_root", "motion_root"):
+    for name in ("vto_root", "cloth_transformer_root", "smpl_model", "hood_root", "ccraft_root", "motion_root",
+                 "tet_root", "gripper_root"):
         value = getattr(values["data"], name)
         if value is not None:
-            paths[name] = str((path.parent / value).resolve())
+            paths[name] = str(_data_path(path.parent, value))
     values["data"] = replace(values["data"], **paths)
     training = values["train"]
     if training.initial_checkpoint is not None:

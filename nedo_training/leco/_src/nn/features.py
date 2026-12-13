@@ -9,6 +9,18 @@ def soft_clip(value: torch.Tensor) -> torch.Tensor:
     return 10.0 * torch.tanh(value / 10.0)
 
 
+def asinh_compress(value: torch.Tensor) -> torch.Tensor:
+    """Radial compression that keeps the direction: v / |v| * asinh(|v|).
+
+    gradient_normalization "asinh": the network sees the absolute size of each vertex gradient, compressed by
+    asinh, instead of the gradient divided by the mesh RMS. The turning point is one solver unit; below it the
+    curve is linear, above it logarithmic. The norm is over the three components, so the direction is unchanged.
+    """
+    norm = value.norm(dim=-1, keepdim=True)
+    tiny = torch.finfo(value.dtype).tiny
+    return value / norm.clamp_min(tiny) * torch.asinh(norm)
+
+
 # Per-node gradient normalisation: a vertex whose gradient is below this share of the mesh RMS is
 # divided by that floor, not by its own size, so numerical noise at converged vertices stays small.
 NODE_RMS_FLOOR = 1.0e-3
@@ -31,16 +43,18 @@ def free_rms(value: torch.Tensor, pinned: torch.Tensor, *, per_axis: bool = Fals
     return (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)
 
 
-def older_channels(older, mask, gradient_rms, update_scale, use_gradient, use_update, clip=soft_clip):
+def older_channels(older, mask, gradient_rms, update_scale, use_gradient, use_update, clip=soft_clip, asinh=False):
     """Channels of the (gradient, update) pairs before the last pair (network.history_window > 1).
 
-    Every old gradient is divided by the RMS of the current gradient, and every old update by the scale that
-    divides the last update. The network therefore sees how the sizes changed over the window.
+    Every old gradient is divided by the RMS of the current gradient (or asinh-compressed when asinh is set),
+    and every old update by the scale that divides the last update. The network therefore sees how the sizes
+    changed over the window.
     """
     channels = []
     for start in range(0, older.shape[-1], 6):
         if use_gradient:
-            channels.append(clip(older[..., start:start + 3].masked_fill(mask, 0) / gradient_rms))
+            old_gradient = older[..., start:start + 3].masked_fill(mask, 0)
+            channels.append(asinh_compress(old_gradient) if asinh else clip(old_gradient / gradient_rms))
         if use_update:
             channels.append(clip(older[..., start + 3:start + 6].masked_fill(mask, 0) / update_scale))
     return channels
@@ -68,6 +82,7 @@ def node_features(
     is; the local-frame network divides it by the step scales in frame coordinates.
     """
     vector_clip = soft_clip if clip else (lambda value: value)
+    asinh = gradient_normalization == "asinh"
     batch, vertices, _ = gradient.shape
     mask = pinned[None, :, None]
     raw_gradient = gradient.detach().masked_fill(mask, 0)
@@ -77,9 +92,10 @@ def node_features(
         gradient_rms = node_rms(raw_gradient, gradient_rms)
     channels = []
     if use_current_gradient:
-        channels.append(vector_clip(raw_gradient / gradient_rms))
+        channels.append(asinh_compress(raw_gradient) if asinh else vector_clip(raw_gradient / gradient_rms))
     if use_history_gradient:
-        channels.append(vector_clip(history.last_gradient.masked_fill(mask, 0) / gradient_rms))
+        last_gradient = history.last_gradient.masked_fill(mask, 0)
+        channels.append(asinh_compress(last_gradient) if asinh else vector_clip(last_gradient / gradient_rms))
     if use_history_update:
         last_update = history.last_update.masked_fill(mask, 0)
         tiny = torch.finfo(last_update.dtype).tiny
@@ -95,7 +111,7 @@ def node_features(
         channels.append(vector_clip(last_update / update_scale))
     if history.older is not None:
         channels += older_channels(history.older, mask, gradient_rms, update_scale if use_history_update else None,
-                                   use_history_gradient, use_history_update, vector_clip)
+                                   use_history_gradient, use_history_update, vector_clip, asinh=asinh)
     if use_gradient_magnitude:
         magnitude_rms = (free_rms(raw_gradient, pinned)
                          if gradient_normalization == "per_axis" else gradient_rms)
@@ -153,12 +169,14 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids,
                          clip=True):
     """The same node channels and per-trajectory RMS for different mesh sizes."""
     vector_clip = soft_clip if clip else (lambda value: value)
+    asinh = gradient_normalization == "asinh"
     def reduce(value, operation):
         return torch.segment_reduce(value, operation, lengths=lengths, unsafe=True)
 
     mask = pinned[:, None]
     raw_gradient = gradient.detach().masked_fill(mask, 0)
     tiny = torch.finfo(raw_gradient.dtype).tiny
+    gradient_rms = magnitude_rms = None
     if gradient_normalization in ("global", "per_node") or use_gradient_magnitude:
         peak = reduce(raw_gradient.abs().amax(-1), "max")
         scaled = raw_gradient / torch.where(peak > 0, peak, 1)[node_ids, None]
@@ -178,9 +196,10 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids,
         gradient_rms = (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids]
     channels = []
     if use_current_gradient:
-        channels.append(vector_clip(raw_gradient / gradient_rms))
+        channels.append(asinh_compress(raw_gradient) if asinh else vector_clip(raw_gradient / gradient_rms))
     if use_history_gradient:
-        channels.append(vector_clip(history.last_gradient.masked_fill(mask, 0) / gradient_rms))
+        last_gradient = history.last_gradient.masked_fill(mask, 0)
+        channels.append(asinh_compress(last_gradient) if asinh else vector_clip(last_gradient / gradient_rms))
     if use_history_update:
         last_update = history.last_update.masked_fill(mask, 0)
         if history_update_normalization == "none":
@@ -197,7 +216,7 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids,
         channels.append(vector_clip(last_update / update_scale))
     if history.older is not None:
         channels += older_channels(history.older, mask, gradient_rms, update_scale if use_history_update else None,
-                                   use_history_gradient, use_history_update, vector_clip)
+                                   use_history_gradient, use_history_update, vector_clip, asinh=asinh)
     if use_gradient_magnitude:
         channels.append(soft_clip(magnitude_rms.log10()))
     if use_pin_feature:
