@@ -1,0 +1,37 @@
+# Deformable training-data review
+
+Scripts that measure the deformable training data, run weights on fixed scene
+sets, and build a static site from the results. The outputs (`raw/`, and the
+pages, data files, figures and videos under `site/`) are not in the repository.
+
+Run the scripts from this folder with `PYTHONPATH=..:.`.
+
+## Environment variables
+
+| Variable | Use |
+| --- | --- |
+| `NEDO_DATASETS` | Folder of the data sets. Without it, the paths of the config file are used. |
+| `NEDO_RUN` | Optional. Folder of the training run of the shipped weight (`weights_500000.pt`, `train.jsonl`). Only `measure_assets.py` reads it. |
+| `NEDO_EXAMPLE_CONFIGS` | Optional. Folder with the configs of the five benchmark sequences. Only `aggregate.py` reads it. |
+
+## Evaluate weights on the v2 data
+
+Every weight runs the same scenes: the first N scenes drawn from one seed. The
+metric is the residual of the implicit Euler step; there is no pass line.
+
+```bash
+# One run per scene set and weight. The default weight is the one newton-neural ships.
+python rollout_v2.py --config ../configs/local_iso_500k.yaml --name old__shipped --episodes 36 --keep-states 0
+python rollout_v2.py --name body__shipped --unit-share 0 --episodes 48 --keep-states 0
+python rollout_v2.py --name unit__shipped --unit-share 1 --episodes 120 --keep-states 0
+# Another weight: its file and the training config that holds its network section.
+python rollout_v2.py --name unit__mine --unit-share 1 --episodes 120 --keep-states 0 \
+    --weights <weights.pt> --network-config <config.yaml> --training-step <step>
+
+python compare_weights.py     # table of the weights it knows (edit WEIGHTS in the file)
+python render_v2.py <name>    # videos of the episodes whose states were kept (--keep-ids)
+python aggregate_v2.py && python build_site.py && python serve.py
+```
+
+Runs are not bit-reproducible: a rerun can move the count of finished scenes by
+one or two.

@@ -1,0 +1,6 @@
+# Outputs of the review scripts: rollout states, videos, figures, data files and built pages.
+raw/
+site/*.html
+site/data/
+site/img/
+site/video/
