@@ -5,10 +5,10 @@ from contextlib import contextmanager
 import torch
 
 from ..data.sequence import Sequence
-from ..data.garments import GarmentDataset
+from ..data.mixed import MixedDataset
 from ..sim.builder import ModelBuilder
 from ..sim.control import Control
-from ..sim.model import Material
+from ..sim.model import Material, TetMaterial
 from ..sim.contacts import CollisionInfo
 from ..sim.state import CollisionSnapshot, History, State
 from ..solver.solver_learned import SolverLearned
@@ -54,6 +54,33 @@ def augment(sequence, config, generator, gravity_axis):
     return sequence
 
 
+def stiffness_from_numbers(config, physics, generator, sequence, density):
+    """Membrane and bending stiffness from dimensionless numbers; see TrainConfig.stiffness_number_range."""
+    def log_uniform(low, high):
+        return math.exp(math.log(low) + float(torch.rand((), generator=generator)) * math.log(high / low))
+
+    faces = sequence.faces
+    if not len(faces):                                                    # a scene of solids only: no cloth to set
+        return {}
+    edges = torch.cat((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+    rest_length = (sequence.rest[edges[:, 0]] - sequence.rest[edges[:, 1]]).norm(dim=-1)
+    start_length = (sequence.initial_positions[edges[:, 0]] - sequence.initial_positions[edges[:, 1]]).norm(dim=-1)
+    length = float(rest_length.mean())
+    unit = density * length ** 2 / sequence.dt ** 2                       # N/m for one stiffness number
+    corners = sequence.rest[faces]
+    size = math.sqrt(0.5 * float(torch.linalg.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]).norm(dim=-1).sum()))
+    strain = float(torch.quantile((start_length / rest_length - 1).abs(), 0.99))
+    low, high = config.stiffness_number_range
+    low = max(low, physics.gravity * size * density / (config.stiffness_gravity_strain * unit))
+    high = min(high, config.stiffness_start_load / max(strain, 1e-9))
+    membrane = log_uniform(min(low, high), high) if low < high else high
+    bending = log_uniform(config.bending_number_min, membrane)
+    bounds = config.poisson_range
+    ratio = bounds[0] + (bounds[1] - bounds[0]) * float(torch.rand((), generator=generator))
+    tri_ke = membrane * unit
+    return {"tri_ke": tri_ke, "tri_ka": tri_ke * 2 * ratio / (1 - ratio), "edge_ke": bending * unit * length}
+
+
 def cpu_fields(instance):
     """Store checkpoint data without pickling application classes."""
     result = {}
@@ -85,7 +112,7 @@ class EpisodePool:
     def __init__(self, config, network, device, generator, *, saved=None, step=0):
         self.config, self.network, self.device = config, network, device
         self.generator = generator
-        self.dataset = GarmentDataset(config.data, config.seed)
+        self.dataset = MixedDataset(config.data, config.seed, config.physics)
         self.episodes = []
         self.resets = 0
         self._builder_cache = {}
@@ -139,14 +166,26 @@ class EpisodePool:
 
     def build_episode(self, sequence, material, cloth_contact, state=None, *, iterations=None):
         inputs = (sequence.rest, sequence.faces, sequence.pin_mask)
-        key = (sequence.source, sequence.metadata.get("garment", ""), bool(sequence.pin_mask.any()))
+        # Optional geometry of a scene with tets or with several objects.
+        optional = {name: getattr(sequence, name) for name in ("tets", "objects") if getattr(sequence, name) is not None}
+        inputs += tuple(optional.values())
+        key = (sequence.source, sequence.metadata.get("garment", ""), bool(sequence.pin_mask.any()), *optional)
         cached = self._builder_cache.get(key)
         if cached is None or any(current.dtype != saved.dtype or not torch.equal(current, saved)
                                  for current, saved in zip(inputs, cached[0])):
             inputs = tuple(tensor.detach().clone() for tensor in inputs)
-            cached = inputs, ModelBuilder(inputs[0].to(self.device), inputs[1].to(self.device), pinned=inputs[2].to(self.device))
+            cached = inputs, ModelBuilder(inputs[0].to(self.device), inputs[1].to(self.device), pinned=inputs[2].to(self.device),
+                                          **{name: tensor.to(self.device) for name, tensor in zip(optional, inputs[3:])})
             self._builder_cache[key] = cached
-        model = cached[1].build(material, replace(self.config.physics, timestep=sequence.dt))
+        physics = replace(self.config.physics, timestep=sequence.dt)
+        if "cloth_friction" in sequence.metadata:
+            physics = replace(physics, cloth_friction_coefficient=sequence.metadata["cloth_friction"])
+        # metadata["tet_material"]: the fields of one TetMaterial, or a list with one per tet body.
+        tet_material = sequence.metadata.get("tet_material")
+        if tet_material is not None:
+            tet_material = (TetMaterial(**tet_material) if isinstance(tet_material, dict)
+                            else [TetMaterial(**fields) for fields in tet_material])
+        model = cached[1].build(material, physics, tet_material)
         solver_config = self.config.solver if iterations is None else replace(self.config.solver, iterations=iterations)
         solver = SolverLearned(model, self.network, sequence.body_faces.to(self.device),
                                config=solver_config)
@@ -213,7 +252,15 @@ class EpisodePool:
                 values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
             else:
                 values[name] = low + fraction * (high - low)
-        if config.damping_time_range is not None:
+        if config.stiffness_number_range is not None:
+            values.update(stiffness_from_numbers(config, self.config.physics, self.generator, sequence, values["density"]))
+        if config.cloth_friction_range is not None:
+            low, high = config.cloth_friction_range
+            friction = low + (high - low) * float(torch.rand((), generator=self.generator))
+            sequence = replace(sequence, metadata=sequence.metadata | {"cloth_friction": friction})
+        if config.damping_time_range is not None and (
+                config.damping_probability >= 1
+                or float(torch.rand((), generator=self.generator)) < config.damping_probability):
             low, high = config.damping_time_range
             membrane, bending = (math.exp(math.log(low) + float(torch.rand((), generator=self.generator)) * math.log(high / low))
                                  for _ in range(2))
@@ -247,7 +294,8 @@ class EpisodePool:
             model = self.episodes[indices[0]].solver.model
             positions = torch.stack([self.episodes[i].state.candidate for i in indices])
             previous = torch.stack([self.episodes[i].state.positions for i in indices])
-            ratios = (positions[:, model.edges[:, 1]] - positions[:, model.edges[:, 0]]).norm(dim=-1) / model.rest_edge_length
+            # The edges of all elements: with tets, every tet edge and no boundary edge twice.
+            ratios = model.edge_ratios(positions)
             failed = ((ratios > self.config.train.max_edge_ratio).float().mean(-1)
                       > self.config.train.max_bad_edge_fraction)
             checks.append(failed)

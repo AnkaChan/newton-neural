@@ -24,6 +24,15 @@ CUDA_VISIBLE_DEVICES=0 python prepare_data.py --config config.yaml
 
 The default configuration expects HOOD, ContourCraft, VTO and SMPL assets under
 `../datasets/`. Paths in YAML files are relative to the file containing them.
+If the environment variable `NEDO_DATASETS` is set, a data path of the form
+`<prefix>/datasets/<name>` is read as `$NEDO_DATASETS/<name>` instead, so one
+config works on machines that keep the data sets elsewhere.
+
+`configs/deformable_v2.yaml` is the recipe of the deformable data set v2: the
+garment-on-body data plus random deformable unit tests (cloth pieces and tet
+solids with colliders, clamps, pushers and grippers). It also needs the tet
+meshes in `datasets/gaia-tet-meshes` (`*.npz` with `vertices` and `tets`);
+without them the solids are random blocks only.
 
 ## Train
 

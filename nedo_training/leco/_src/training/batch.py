@@ -111,6 +111,14 @@ class TrainingBatch:
         lengths = torch.tensor(sizes).to(candidate.device, non_blocking=True)
         node_ids = torch.repeat_interleave(torch.arange(len(sizes), device=candidate.device), lengths,
                                            output_size=len(candidate))
+        # Normalisation groups of the network: the objects of each episode (the cloth, each tet body), as
+        # SolverNeDO with scale_by "object". An episode with one object is one group, as before.
+        group_counts = [len(e.solver.object_sizes) for e in group]
+        group_lengths, group_ids = lengths, node_ids
+        if sum(group_counts) != len(sizes):
+            group_lengths = torch.tensor([n for e in group for n in e.solver.object_sizes]).to(candidate.device, non_blocking=True)
+            group_ids = torch.repeat_interleave(torch.arange(len(group_lengths), device=candidate.device), group_lengths,
+                                                output_size=len(candidate))
         history = History(torch.cat([s.history.last_gradient[0] for s in states]),
                           torch.cat([s.history.last_update[0] for s in states]),
                           (torch.cat([s.history.log_scale[0] for s in states]) if self.per_node_scale
@@ -121,7 +129,7 @@ class TrainingBatch:
         else:
             features, raw_gradient = self.features(
                 gradient=gradient, history=history, pinned=pinned,
-                lengths=lengths, node_ids=node_ids,
+                lengths=group_lengths, node_ids=group_ids,
                 per_node_scale=self.per_node_scale,
                 use_current_gradient=self.use_current_gradient,
                 use_history_gradient=self.use_history_gradient,
@@ -137,11 +145,11 @@ class TrainingBatch:
             features = (state_features if self.node_feature_mode == "cloth_state"
                         else torch.cat((features, state_features), -1))
         if self.needs_frames:
-            updates, log_scales = self.forward(features, graph, history.log_scale, lengths, node_ids,
+            updates, log_scales = self.forward(features, graph, history.log_scale, group_lengths, group_ids,
                                                None, local_frames(candidate, graph))
         else:
-            updates, log_scales = (self.forward(features, graph, history.log_scale, lengths, node_ids, candidate)
-                                   if self.needs_positions else self.forward(features, graph, history.log_scale, lengths, node_ids))
+            updates, log_scales = (self.forward(features, graph, history.log_scale, group_lengths, group_ids, candidate)
+                                   if self.needs_positions else self.forward(features, graph, history.log_scale, group_lengths, group_ids))
         scales = log_scales.detach().exp()
         valid_scale = (torch.isfinite(scales) & (scales >= torch.finfo(scales.dtype).tiny))
         if self.per_node_scale:
@@ -149,6 +157,8 @@ class TrainingBatch:
                                                 lengths=lengths, unsafe=True).bool()
         else:
             valid_scale = valid_scale.all(dim=(1, 2))
+            if group_ids is not node_ids:
+                valid_scale = torch.stack([valid.all() for valid in valid_scale.split(group_counts)])
         proposal = candidate + updates
         if pins is not None:
             proposal[pins] = targets
@@ -188,7 +198,7 @@ class TrainingBatch:
         gradients = raw_gradient.split(sizes)
         updates = (proposal - candidate).split(sizes)
         histories = ([scale[None] for scale in log_scales.split(sizes)] if self.per_node_scale
-                     else [log_scales[row:row + 1] for row in range(len(sizes))])
+                     else log_scales.split(group_counts))
         olders = ([older[None] for older in history.shifted().split(sizes)] if self.history_window > 1
                   else [None] * len(sizes))
         return [(index, CellResult(positions[row], History(gradients[row][None], updates[row][None],
@@ -241,4 +251,4 @@ def prepare_batch(episodes):
             state.inertial, state.candidate = inertial[row], candidate[row]
             state.iteration = 0
             if state.history is None:
-                state.history = solver.network.initial_history(state.positions[None], episode.solver.mean_edge_length)
+                state.history = episode.solver.initial_history(state.positions)

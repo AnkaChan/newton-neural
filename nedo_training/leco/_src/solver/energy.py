@@ -7,6 +7,7 @@ from .kernels import (physical_energy, physical_gradient, physical_values,
                       physical_energy_batch, EnergyTrajectory,
                       sum_gradients as _sum_gradients, weighted_gradients)
 from .launch import KernelCache
+from .tet_elasticity import TET_TERM_NAMES, TetTrajectory, tet_energy, tet_energy_batch
 
 
 # The two damping terms are the last rows: they are zero when material.tri_kd and material.edge_kd are zero.
@@ -80,6 +81,12 @@ class Energy:
         self.static = [_from_torch(tensor) for tensor in (
             model.vertex_mass, model.faces, model.dm_inverse, model.face_area,
             model.bending_indices, model.bending_weight, model.edges)]
+        # With tets the objective has the rows of TET_TERM_NAMES after the rows of TERM_NAMES.
+        self.term_names, self.tets = TERM_NAMES, None
+        if model.tets is not None:
+            self.term_names = TERM_NAMES + TET_TERM_NAMES
+            self.tets = [_from_torch(model.tets), _from_torch(model.tet_dm_inverse, dtype=wp.mat33),
+                         _from_torch(model.tet_materials)]
 
     @torch.no_grad()
     def _evaluate(self, candidate, inertial, current, body_contact=None,
@@ -95,9 +102,10 @@ class Energy:
         pair_count = 0 if pairs is None or cloth_k == 0 else len(pairs.vertex_ids) + len(pairs.first_edge_ids)
         count = max(len(candidate), len(model.faces), len(model.bending_indices), pair_count)
         # Contact candidates need launch threads, not a dense value row per pair.
-        bins = max(len(candidate), len(model.faces), len(model.bending_indices))
-        values = candidate.new_zeros((len(TERM_NAMES), bins)) if compute_values else self.empty_values
-        gradients = (candidate.new_zeros((len(TERM_NAMES), len(candidate), 3)) if compute_gradients
+        bins = max(len(candidate), len(model.faces), len(model.bending_indices),
+                   0 if self.tets is None else len(model.tets))
+        values = candidate.new_zeros((len(self.term_names), bins)) if compute_values else self.empty_values
+        gradients = (candidate.new_zeros((len(self.term_names), len(candidate), 3)) if compute_gradients
                      else self.empty_gradients)
         mass, faces, dm, area, hinges, bending_weight, edges = self.static
         x, inertia, previous = [self.kernels.array(name, t, wp.vec3) for name, t in
@@ -124,6 +132,10 @@ class Energy:
                 config.body_contact_potential == "cubic", config.cloth_contact_radius, cloth_k,
                 config.cloth_contact_potential == "cubic", material.friction_coefficient, cloth_friction, epsilon,
                 config.edge_parallel_epsilon, not config.undirected_edge_contacts, counts, launch_size, *outputs])
+            if self.tets is not None:
+                rows = len(TERM_NAMES)
+                wp.launch(tet_energy, len(model.tets), inputs=[x, previous, *self.tets, config.timestep,
+                          _from_torch(values[rows:]), _from_torch(gradients[rows:], dtype=wp.vec3)], device=x.device)
         return values.sum(1) if compute_values else None, gradients
 
     def evaluate(self, candidate, *args, **kwargs):
@@ -131,7 +143,7 @@ class Energy:
         values, gradients = self._evaluate(candidate, *args, compute_gradients=differentiate, **kwargs)
         if differentiate:
             values = _EnergyTerms.apply(candidate, values, gradients, None)
-        return values.sum(), dict(zip(TERM_NAMES, values.unbind()))
+        return values.sum(), dict(zip(self.term_names, values.unbind()))
 
     def gradient(self, candidate, *args, external_forces=None, **kwargs):
         _, gradients = self._evaluate(candidate, *args, compute_values=False, **kwargs)
@@ -145,7 +157,7 @@ class Energy:
 
     def value_and_gradient(self, candidate, *args, **kwargs):
         values, gradients = self._evaluate(candidate, *args, **kwargs)
-        return values.sum(), sum_gradients(gradients), dict(zip(TERM_NAMES, values.unbind()))
+        return values.sum(), sum_gradients(gradients), dict(zip(self.term_names, values.unbind()))
 
 
 class BatchedEnergy:
@@ -159,8 +171,15 @@ class BatchedEnergy:
                             len(e.solver.model.bending_indices)) for e in episodes)
         self.count = self.bins
         self.trajectories = []
-        for episode in episodes:
+        # Episodes with tets, by row: a second launch writes their rows of TET_TERM_NAMES.
+        self.tets = {}
+        for row, episode in enumerate(episodes):
             model = episode.solver.model
+            if model.tets is not None:
+                tet = self.tets[row] = TetTrajectory()
+                tet.tets, tet.dm_inverse, tet.materials = episode.solver.energy.tets
+                tet.dt = model.config.timestep
+                self.bins = max(self.bins, len(model.tets))
             t = EnergyTrajectory()
             for name, array in zip(("mass", "faces", "dm", "area", "hinges", "bending_weight", "edges"),
                                    episode.solver.energy.static):
@@ -188,6 +207,8 @@ class BatchedEnergy:
                           len(pairs.vertex_ids) + len(pairs.first_edge_ids))
             self.count = max(self.count, t.count)
             self.trajectories.append(t)
+        self.term_names = TERM_NAMES + TET_TERM_NAMES if self.tets else TERM_NAMES
+        self.tet_count = max((tet.tets.shape[0] for tet in self.tets.values()), default=0)
         c = episodes[0].solver.model.config
         self.constants = [c.gravity, c.gravity_axis,
                           c.body_contact_radius, c.body_contact_min_distance, c.body_contact_potential == "cubic",
@@ -196,21 +217,29 @@ class BatchedEnergy:
 
     @torch.no_grad()
     def raw(self, candidate, inertial, current):
-        values = candidate.new_zeros((len(self.sizes), len(TERM_NAMES), self.bins))
-        gradients = candidate.new_zeros((len(TERM_NAMES), len(candidate), 3))
+        values = candidate.new_zeros((len(self.sizes), len(self.term_names), self.bins))
+        gradients = candidate.new_zeros((len(self.term_names), len(candidate), 3))
         offset = 0
         for row, (t, size) in enumerate(zip(self.trajectories, self.sizes)):
             for name, tensor in (("x", candidate), ("inertial", inertial), ("current", current)):
                 setattr(t, name, _from_torch(tensor[offset:offset + size], dtype=wp.vec3))
             t.values = _from_torch(values[row])
             t.gradients = _from_torch(gradients[:, offset:offset + size], dtype=wp.vec3)
+            if row in self.tets:
+                tet = self.tets[row]
+                tet.x, tet.current = t.x, t.current
+                tet.values = _from_torch(values[row, len(TERM_NAMES):])
+                tet.gradients = _from_torch(gradients[len(TERM_NAMES):, offset:offset + size], dtype=wp.vec3)
             offset += size
         with wp.ScopedStream(_warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             trajectories = wp.array(self.trajectories, dtype=EnergyTrajectory, device=str(candidate.device))
             wp.launch(physical_energy_batch, (len(self.sizes), self.count), inputs=[trajectories, *self.constants])
+            if self.tets:
+                tets = wp.array(list(self.tets.values()), dtype=TetTrajectory, device=str(candidate.device))
+                wp.launch(tet_energy_batch, (len(self.tets), self.tet_count), inputs=[tets])
         return values.sum(-1), gradients
 
     def evaluate(self, candidate, inertial, current, node_ids):
         values, gradients = self.raw(candidate, inertial, current)
         values = _EnergyTerms.apply(candidate, values, gradients, node_ids)
-        return values.sum(-1), dict(zip(TERM_NAMES, values.unbind(1)))
+        return values.sum(-1), dict(zip(self.term_names, values.unbind(1)))

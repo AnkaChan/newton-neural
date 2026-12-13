@@ -4,8 +4,8 @@ import torch
 
 from ..config import SolverConfig
 from ..geometry.body_contact import BodyContactQuery
-from ..geometry.collision import Detector
-from ..nn.features import MeshGraph
+from ..geometry.collision import Detector, SurfaceDetector
+from ..nn.features import MeshGraph, packed_node_features
 from ..nn.cloth_state import cloth_state_inputs
 from ..nn.inference_graph import InferenceGraph
 from ..nn.local_frame import local_frames, with_rest_frames
@@ -42,14 +42,26 @@ class SolverLearned:
         self.inference_graph = None
         self.iteration_graph = None
         self.energy = Energy(model)
-        self.detector = Detector(model, broad_phase=self.config.collision_broad_phase)
+        if model.tets is not None and network.state_features is not None:
+            raise NotImplementedError("the cloth-state features have no inputs for tets")
+        # With tets the interior vertices are no contact queries, and the graph has every tet edge.
+        self.detector = (Detector if model.tets is None else SurfaceDetector)(
+            model, broad_phase=self.config.collision_broad_phase)
         self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
         self.timestep = model.rest.new_tensor(model.config.timestep)
+        graph_edges, graph_edge_length = model.graph_edges()
         # The start step scale of the network can be a multiple of this length (network.initial_scale_unit: edge).
-        self.mean_edge_length = (float(model.rest_edge_length.mean())
+        self.mean_edge_length = (float(graph_edge_length.mean())
                                  if getattr(network, "initial_scale_unit", "meter") == "edge" else None)
+        # Normalisation groups of the network: the objects of the model, as SolverNeDO with scale_by "object".
+        self.object_sizes = model.object_sizes or (len(model.rest),)
+        self.object_lengths = self.object_ids = None
+        if len(self.object_sizes) > 1:
+            self.object_lengths = torch.tensor(self.object_sizes, device=model.rest.device)
+            self.object_ids = torch.repeat_interleave(torch.arange(len(self.object_sizes), device=model.rest.device),
+                                                      self.object_lengths)
         loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
-        edges = torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1)
+        edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
         self.graph = MeshGraph.build(edges, len(model.rest), rest=model.rest)
         if getattr(network, "needs_frames", False):
             self.graph = with_rest_frames(self.graph, model.rest, model.faces, model.config.gravity_axis)
@@ -103,7 +115,14 @@ class SolverLearned:
             state.collision_snapshot = self.detect(state.candidate)
         state.iteration = 0
         if state.history is None:
-            state.history = self.network.initial_history(state.positions[None], self.mean_edge_length)
+            state.history = self.initial_history(state.positions)
+
+    def initial_history(self, positions):
+        """History of the first iteration; a model with several objects has one step scale per object."""
+        history = self.network.initial_history(positions[None], self.mean_edge_length)
+        if self.object_ids is not None and getattr(self.network, "scale_mode", None) != "per_node":
+            history.log_scale = history.log_scale.repeat(len(self.object_sizes), 1, 1)
+        return history
 
     def network_inputs(self, state: State, control: Control, *, body_stiffness=None,
                        cloth_stiffness=None, gradient=None):
@@ -162,6 +181,8 @@ class SolverLearned:
         return CellResult(proposal, history, after, terms, gradient)
 
     def network_update(self, inputs):
+        if self.object_ids is not None:
+            return self._object_update(inputs)
         if self.config.cuda_graph and not self.network.training and not torch.is_grad_enabled():
             if self.inference_graph is None:
                 self.inference_graph = InferenceGraph(self.network, inputs)
@@ -169,6 +190,27 @@ class SolverLearned:
         else:
             update, history = self.network(**inputs)
         return update, history
+
+    def _object_update(self, inputs):
+        """Several objects: the packed network path with one normalisation group per object, as TrainingBatch."""
+        network, history = self.network, inputs["history"]
+        per_node = network.scale_mode == "per_node"
+        packed = History(history.last_gradient[0], history.last_update[0],
+                         history.log_scale[0] if per_node else history.log_scale,
+                         None if history.older is None else history.older[0])
+        features, raw_gradient = packed_node_features(
+            gradient=inputs["gradient"][0], history=packed, pinned=inputs["pinned"],
+            lengths=self.object_lengths, node_ids=self.object_ids, per_node_scale=per_node,
+            use_current_gradient=network.use_current_gradient, use_history_gradient=network.use_history_gradient,
+            use_history_update=network.use_history_update, use_gradient_magnitude=network.use_gradient_magnitude,
+            use_pin_feature=network.use_pin_feature, gradient_normalization=network.gradient_normalization,
+            history_update_normalization=network.feature_update_normalization, clip=network.equivariance == "none")
+        positions, frames = inputs.get("positions"), inputs.get("frames")
+        update, log_scale = network.forward_packed(
+            features, self.graph, packed.log_scale, self.object_lengths, self.object_ids,
+            None if positions is None else positions[0], None if frames is None else frames[0])
+        return update[None], History(raw_gradient[None], update[None], log_scale[None] if per_node else log_scale,
+                                     history.shifted())
 
     def iterate(self, state: State, control: Control, *, body_stiffness=None,
                 cloth_stiffness=None, gradient=None, compute_energy=True, compute_gradient=True) -> CellResult:
@@ -198,8 +240,10 @@ class SolverLearned:
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
         # The captured step graph carries one (gradient, update) pair; a longer history window uses the Python loop.
+        # A model with tets or with several objects also uses the Python loop.
         if (self.config.cuda_graph and not self.network.training
-                and getattr(self.network, "history_window", 1) == 1):
+                and getattr(self.network, "history_window", 1) == 1
+                and self.model.tets is None and self.object_ids is None):
             graph = self.iteration_graph
             prepare = (graph is not None and graph.prepare_in_graph and state.history is not None
                        and state.collision_snapshot is not None

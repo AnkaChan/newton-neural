@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import torch
 
 from .collision_kernels import CollisionWorkspace, query_contact_pairs, query_contact_pairs_batch
@@ -35,9 +37,40 @@ class Detector:
         return CollisionInfo(vertex, face, first, second)
 
 
+class SurfaceDetector(Detector):
+    """Query only the vertices of the contact surface: the interior vertices of tets have no contact.
+
+    The detector holds the model of the surface vertices. Face and edge rows keep their order, so only
+    vertex IDs are mapped back to the full mesh.
+    """
+
+    def __init__(self, model, *, broad_phase="bvh"):
+        ids = model.faces.unique()
+        local = torch.full((len(model.rest),), -1, dtype=torch.long, device=ids.device)
+        local[ids] = torch.arange(len(ids), device=ids.device)
+        keys, faces = model.vertex_triangle_filter, len(model.faces)
+        # Sorted IDs keep the keys ordered; interior vertices have no keys.
+        super().__init__(replace(model, rest=model.rest[ids], faces=local[model.faces], edges=local[model.edges],
+                                 vertex_triangle_filter=local[keys // faces] * faces + keys % faces),
+                         broad_phase=broad_phase)
+        self.surface_ids = ids
+
+    def full(self, vertex):
+        """Vertex IDs of the full mesh from surface IDs; a negative ID marks an empty row."""
+        return torch.where(vertex < 0, vertex, self.surface_ids[vertex.clamp_min(0)])
+
+    @torch.no_grad()
+    def detect(self, positions, radius, **kwargs):
+        contacts = super().detect(positions[self.surface_ids], radius, **kwargs)
+        return replace(contacts, vertex_ids=self.full(contacts.vertex_ids))
+
+
 @torch.no_grad()
 def detect_batch(detectors, positions, radius, *, rest_exclusion_radius=0.0):
     model = detectors[0].model
+    surface = isinstance(detectors[0], SurfaceDetector)
+    if surface:
+        positions = positions[:, detectors[0].surface_ids].contiguous()
     if model.config.undirected_edge_contacts:
         raise NotImplementedError("undirected_edge_contacts is an inference option; the batched path keeps directed pairs")
     common = dict(radius=radius, rest_radius=rest_exclusion_radius,
@@ -47,4 +80,6 @@ def detect_batch(detectors, positions, radius, *, rest_exclusion_radius=0.0):
                                    kind="vt", capacity=model.config.vertex_contact_buffer_size, **common)
     ee = query_contact_pairs_batch(positions, model.rest, model.edges, model.edge_edge_filter,
                                    kind="ee", capacity=model.config.edge_contact_buffer_size, **common)
+    if surface:
+        vt = [(detectors[0].full(vertex), face) for vertex, face in vt]
     return [CollisionInfo(*v, *e) for v, e in zip(vt, ee)]

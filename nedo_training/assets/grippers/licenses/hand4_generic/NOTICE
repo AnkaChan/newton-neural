@@ -1,0 +1,9 @@
+hand4_generic: generic four-finger robot hand (palm, thumb and three fingers).
+
+This asset is original procedural geometry made for this repository.
+build_assets.py builds it from nine boxes and five capsules (build_hand4_generic, HAND4_GENERIC).
+All dimensions, joint positions, joint limits and joint values were chosen for this repository.
+The asset uses no mesh, vertex data, URDF, MJCF or joint table of any product or of any other asset.
+It is not a model of a product.
+
+License: the same license as this repository.

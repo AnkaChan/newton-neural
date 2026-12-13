@@ -1,0 +1,2 @@
+# The gripper assets are small and part of the training data; the repository ignores *.npz elsewhere.
+!*.npz
