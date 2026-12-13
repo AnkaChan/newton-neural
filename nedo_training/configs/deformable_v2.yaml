@@ -122,7 +122,8 @@ train:
   bending_number_min: 0.00001
   poisson_range: [0.2, 0.6]
   # Every episode has damping. Damping times [s], log-uniform: the membrane, then bending.
-  damping_time_range: [0.0000001, 0.01]
+  # tri_kd / tri_ke = time / 2 (5e-8 to 0.01) and edge_kd / edge_ke = time (0.001 to 10).
+  damping_time_range: [0.0000001, 0.02]
   bending_damping_time_range: [0.001, 10.0]
   # Bound of S * time / timestep and of bending number * time / timestep.
   damped_number_max: 10000.0
