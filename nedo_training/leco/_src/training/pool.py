@@ -55,13 +55,16 @@ def augment(sequence, config, generator, gravity_axis):
 
 
 def stiffness_from_numbers(config, physics, generator, sequence, density):
-    """Membrane and bending stiffness from dimensionless numbers; see TrainConfig.stiffness_number_range."""
+    """Membrane and bending stiffness from dimensionless numbers; see TrainConfig.stiffness_number_range.
+
+    Returns the material values and the two numbers (membrane, bending); (empty, None) without cloth.
+    """
     def log_uniform(low, high):
         return math.exp(math.log(low) + float(torch.rand((), generator=generator)) * math.log(high / low))
 
     faces = sequence.faces
     if not len(faces):                                                    # a scene of solids only: no cloth to set
-        return {}
+        return {}, None
     edges = torch.cat((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
     rest_length = (sequence.rest[edges[:, 0]] - sequence.rest[edges[:, 1]]).norm(dim=-1)
     start_length = (sequence.initial_positions[edges[:, 0]] - sequence.initial_positions[edges[:, 1]]).norm(dim=-1)
@@ -78,7 +81,8 @@ def stiffness_from_numbers(config, physics, generator, sequence, density):
     bounds = config.poisson_range
     ratio = bounds[0] + (bounds[1] - bounds[0]) * float(torch.rand((), generator=generator))
     tri_ke = membrane * unit
-    return {"tri_ke": tri_ke, "tri_ka": tri_ke * 2 * ratio / (1 - ratio), "edge_ke": bending * unit * length}
+    return ({"tri_ke": tri_ke, "tri_ka": tri_ke * 2 * ratio / (1 - ratio), "edge_ke": bending * unit * length},
+            (membrane, bending))
 
 
 def cpu_fields(instance):
@@ -252,8 +256,10 @@ class EpisodePool:
                 values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
             else:
                 values[name] = low + fraction * (high - low)
+        numbers = None
         if config.stiffness_number_range is not None:
-            values.update(stiffness_from_numbers(config, self.config.physics, self.generator, sequence, values["density"]))
+            stiffness, numbers = stiffness_from_numbers(config, self.config.physics, self.generator, sequence, values["density"])
+            values.update(stiffness)
         if config.cloth_friction_range is not None:
             low, high = config.cloth_friction_range
             friction = low + (high - low) * float(torch.rand((), generator=self.generator))
@@ -261,9 +267,13 @@ class EpisodePool:
         if config.damping_time_range is not None and (
                 config.damping_probability >= 1
                 or float(torch.rand((), generator=self.generator)) < config.damping_probability):
-            low, high = config.damping_time_range
-            membrane, bending = (math.exp(math.log(low) + float(torch.rand((), generator=self.generator)) * math.log(high / low))
-                                 for _ in range(2))
+            times = []
+            for row, (low, high) in enumerate((config.damping_time_range,
+                                               config.bending_damping_time_range or config.damping_time_range)):
+                if config.damped_number_max is not None and numbers is not None:
+                    high = max(low, min(high, config.damped_number_max * sequence.dt / numbers[row]))
+                times.append(math.exp(math.log(low) + float(torch.rand((), generator=self.generator)) * math.log(high / low)))
+            membrane, bending = times
             values["tri_kd"], values["edge_kd"] = .5 * membrane * values["tri_ke"], bending * values["edge_ke"]
         contact = float(torch.rand((), generator=self.generator)) < config.cloth_contact_probability
         iterations = self.config.solver.iterations

@@ -78,8 +78,12 @@ def main():
         ("Solid stiffness number", f"{data.unit_test_tet_stiffness_range[0]:g} to {data.unit_test_tet_stiffness_range[1]:g}, log-uniform",
          "S = E h^2 / (density L^2); density 100 to 1500 kg/m^3, mass at most 1.5 kg; strain under own weight at most 0.3"),
         ("Solid element size", "mean edge at least 8 mm", "the solid grows until its elements are larger than the 2 mm contact radius"),
-        ("Damping time",f"{train.damping_time_range[0] * 1000:g} to {train.damping_time_range[1] * 1000:g} ms, log-uniform",
-         f"{train.damping_probability:.0%} of the episodes; the others have none"),
+        ("Damping, as kd / ke", "; ".join(f"{name} {bounds[0] * scale:g} to {bounds[1] * scale:g}" for name, bounds, scale in (
+            ("tri_kd / tri_ke", train.damping_time_range, 0.5),
+            ("edge_kd / edge_ke", train.bending_damping_time_range or train.damping_time_range, 1.0),
+            ("solids k_damp / k_mu", data.unit_test_tet_damping_time_range, 0.5))) + ", log-uniform",
+         f"{train.damping_probability:.0%} of the episodes. The damped number, stiffness number x time / h, is at most "
+         f"{train.damped_number_max:g} for cloth and {data.unit_test_tet_damped_number_max:g} for solids"),
         ("Friction", f"collider {train.material_ranges['friction_coefficient'][0]:g} to {train.material_ranges['friction_coefficient'][1]:g}; "
                      f"cloth-cloth {train.cloth_friction_range[0]:g} to {train.cloth_friction_range[1]:g}", "two separate draws per episode"),
         ("Time step", ", ".join(f"1/{30 * n} s" for n in train.timestep_subdivisions), "one per episode"),

@@ -445,7 +445,10 @@ class UnitTestDataset:
         number = P.log_uniform(rng, low, high) if low < high else high
         ratio = rng.uniform(0.2, 0.49)
         modulus = number * unit
-        damping = 0.5 * P.log_uniform(rng, 3e-4, 1e-2) * modulus / (2 * (1 + ratio)) if rng.uniform() < 0.5 else 0.0
+        shortest, longest = self.config.unit_test_tet_damping_time_range
+        if self.config.unit_test_tet_damped_number_max is not None:
+            longest = max(shortest, min(longest, self.config.unit_test_tet_damped_number_max * scene.dt / number))
+        damping = 0.5 * P.log_uniform(rng, shortest, longest) * modulus / (2 * (1 + ratio))   # every solid has damping
         return {"density": density, "young_modulus": modulus, "poisson_ratio": ratio, "damping": damping}, number
 
     def _add_solid(self, scene, vertices, tets, name, positions, velocity):

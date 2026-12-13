@@ -36,6 +36,10 @@ class DataConfig:
     # Stiffness number of a solid, S = Young's modulus * timestep^2 / (density * L^2), log-uniform; density in kg/m^3.
     unit_test_tet_stiffness_range: list[float] = field(default_factory=lambda: [0.1, 1000.0])
     unit_test_tet_density_range: list[float] = field(default_factory=lambda: [100.0, 1500.0])
+    # Damping time of a solid in seconds, log-uniform: damping = time * shear modulus / 2 (every solid has damping).
+    unit_test_tet_damping_time_range: list[float] = field(default_factory=lambda: [0.0003, 0.01])
+    # Optional bound of the damped stiffness number S * time / timestep; it lowers the top of the damping time.
+    unit_test_tet_damped_number_max: float | None = None
     # Folder with grippers.py and the gripper assets (*.npz). Without it the clamps are plates and rods.
     gripper_root: str | None = None
 
@@ -214,6 +218,11 @@ class TrainConfig:
     # Optional damping times in seconds (log-uniform; one sample for the membrane and one for bending per episode):
     # tri_kd = time * tri_ke / 2 and edge_kd = time * edge_ke. Each stiffness of one step then grows by 1 + time / timestep.
     damping_time_range: list[float] | None = None
+    # Range of the bending damping time. None: the membrane and bending times share damping_time_range.
+    bending_damping_time_range: list[float] | None = None
+    # Optional bound of the damped stiffness numbers, S * time / timestep and bending number * time / timestep:
+    # it lowers the top of the damping time of one episode. Used only with stiffness_number_range.
+    damped_number_max: float | None = None
     # Share of the episodes that get the damping of damping_time_range; the others have no damping.
     damping_probability: float = 1.0
     # Optional sampling of the stiffness by its dimensionless number, log-uniform in this range per episode:
@@ -333,6 +342,13 @@ class TrainConfig:
                 raise ValueError("damping_time_range must contain finite ordered positive bounds")
             if optional & set(self.material_ranges):
                 raise ValueError("damping_time_range and a range for tri_kd or edge_kd are mutually exclusive")
+        if self.bending_damping_time_range is not None:
+            bounds = self.bending_damping_time_range
+            if (self.damping_time_range is None or len(bounds) != 2 or not all(math.isfinite(x) for x in bounds)
+                    or not 0 < bounds[0] < bounds[1]):
+                raise ValueError("bending_damping_time_range needs damping_time_range and finite ordered positive bounds")
+        if self.damped_number_max is not None and not (math.isfinite(self.damped_number_max) and self.damped_number_max > 0):
+            raise ValueError("damped_number_max must be finite and positive")
         nodes = self.learning_rate_schedule
         if not nodes:
             raise ValueError("learning rate schedule must not be empty")

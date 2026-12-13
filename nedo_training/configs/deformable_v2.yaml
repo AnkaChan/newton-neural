@@ -31,7 +31,10 @@ data:
   # Tet meshes for the solids (26 Gaia meshes) and the gripper assets.
   unit_test_solids: true
   tet_root: ../../datasets/gaia-tet-meshes
-  unit_test_tet_stiffness_range: [0.1, 1000.0]
+  unit_test_tet_stiffness_range: [0.01, 10000.0]
+  # Damping time of a solid [s], and the bound of S * time / timestep.
+  unit_test_tet_damping_time_range: [0.000001, 0.2]
+  unit_test_tet_damped_number_max: 100000.0
   unit_test_tet_density_range: [100.0, 1500.0]
   gripper_root: ../assets/grippers
 network:
@@ -115,12 +118,15 @@ train:
     edge_ke: [0.000001, 0.005]
     friction_coefficient: [0.02, 2.0]
   # Stiffness number S (membrane) log-uniform; bending number log-uniform below S.
-  stiffness_number_range: [0.1, 1000.0]
+  stiffness_number_range: [0.001, 1000.0]
   bending_number_min: 0.00001
   poisson_range: [0.2, 0.6]
-  # Half of the episodes have damping.
-  damping_time_range: [0.0003, 0.01]
-  damping_probability: 0.5
+  # Every episode has damping. Damping times [s], log-uniform: the membrane, then bending.
+  damping_time_range: [0.0000001, 0.01]
+  bending_damping_time_range: [0.001, 10.0]
+  # Bound of S * time / timestep and of bending number * time / timestep.
+  damped_number_max: 10000.0
+  damping_probability: 1.0
   # Cloth-cloth friction, drawn apart from cloth-collider friction.
   cloth_friction_range: [0.02, 1.5]
   free_fall_probability: 0.0
