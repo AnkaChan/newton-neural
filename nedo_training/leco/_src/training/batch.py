@@ -70,6 +70,26 @@ class TrainingBatch:
         self.features = torch.compile(packed_node_features, dynamic=True)
         self.forward = torch.compile(network.forward_packed, dynamic=True)
 
+    def project(self, group, proposal, candidate, sizes, finite_proposal):
+        """Truncate the proposals with DAT. Returns the proposals and True if a contact snapshot changed.
+
+        DAT does not apply to pinned vertices: they take their prescribed targets.
+        """
+        if not any(e.solver.dat is not None for e in group):
+            return proposal, False
+        projected, refreshed = [], False
+        for row, (e, x, old) in enumerate(zip(group, proposal.split(sizes), candidate.split(sizes))):
+            needs_refresh = None
+            if e.solver.dat is not None:
+                x = torch.where(finite_proposal[row], x, old)
+                projection = e.solver.dat.project(e.state.collision_snapshot, x, old)
+                x, needs_refresh = projection.positions, projection.needs_refresh
+                if e.solver.has_pins:
+                    x = x.index_copy(0, e.solver.pin_indices, e.control.pin_targets)
+            refreshed |= refresh_budget([e], x[None], needs_refresh)
+            projected.append(x)
+        return torch.cat(projected), refreshed
+
     def iterate(self, episodes, selected, *, body_stiffness, cloth_stiffness):
         if not selected:
             return []
@@ -164,21 +184,9 @@ class TrainingBatch:
             proposal[pins] = targets
         finite_proposal = torch.segment_reduce(torch.isfinite(proposal).all(-1).float(), "min",
                                                lengths=lengths, unsafe=True).bool()
-        if any(e.solver.dat is not None for e in group):
-            projected, refreshed = [], False
-            for row, (e, x, old) in enumerate(zip(group, proposal.split(sizes), candidate.split(sizes))):
-                needs_refresh = None
-                if e.solver.dat is not None:
-                    x = torch.where(finite_proposal[row], x, old)
-                    projection = e.solver.dat.project(e.state.collision_snapshot, x, old)
-                    x, needs_refresh = projection.positions, projection.needs_refresh
-                    if e.solver.has_pins and not torch.equal(x[e.solver.pin_indices], e.control.pin_targets):
-                        raise ValueError("prescribed pin motion exceeds the DAT constraints")
-                refreshed |= refresh_budget([e], x[None], needs_refresh)
-                projected.append(x)
-            proposal = torch.cat(projected)
-            if refreshed:
-                energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
+        proposal, refreshed = self.project(group, proposal, candidate, sizes, finite_proposal)
+        if refreshed:
+            energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
         after, terms = energy.evaluate(proposal, inertial, current, node_ids)
         if forces is not None:
             terms["external"] = torch.segment_reduce(-(forces * proposal).sum(-1), "sum", lengths=lengths, unsafe=True)
@@ -240,8 +248,8 @@ def prepare_batch(episodes):
         if solver.dat is not None:
             projection = project_batch(solver.dat, [e.state.collision_snapshot for e in group], inertial, positions)
             candidate, needs_refresh = projection.positions, projection.needs_refresh
-            if solver.has_pins and not torch.equal(candidate[:, solver.pin_indices], inertial[:, solver.pin_indices]):
-                raise ValueError("prescribed pin motion exceeds the DAT constraints")
+            if solver.has_pins:                                            # DAT does not apply to pinned vertices
+                candidate = candidate.index_copy(1, solver.pin_indices, inertial[:, solver.pin_indices])
         refresh_budget(group, candidate, needs_refresh)
         if solver.config.collision_detection == "pre_post_init":
             detect(candidate)

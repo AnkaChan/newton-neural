@@ -33,5 +33,14 @@ python render_v2.py <name>    # videos of the episodes whose states were kept (-
 python aggregate_v2.py && python build_site.py && python serve.py
 ```
 
+DAT (Divide and Truncate) is off by default. Two flags of `rollout_v2.py` turn it on:
+
+| Flag | Pairs that DAT truncates | Scenes |
+|---|---|---|
+| `--self-contact-dat` | Inside the deformable surface (cloth and solids). Pinned vertices are not truncated. | All |
+| `--rigid-deformable-dat` | Between the deformable surface and the rigid parts (grippers, colliders, ground). A rigid part waits when DAT cuts its move; the step metric `body_lag` is how far it is behind [m]. | Unit tests only, not the human body |
+
+`rigid_dat.py` holds the rigid-deformable DAT. `index.json` records both flags.
+
 Runs are not bit-reproducible: a rerun can move the count of finished scenes by
 one or two.

@@ -25,6 +25,7 @@ from leco._src.solver.energy import TERM_NAMES, sum_gradients
 from leco._src.training.batch import TrainingBatch
 from leco._src.training.pool import EpisodePool
 from leco._src.training.schedule import contact_scale
+import rigid_dat
 
 
 def main():
@@ -41,8 +42,12 @@ def main():
     parser.add_argument("--training-step", type=int, default=500000)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--weights", default=str(SHIPPED_WEIGHT), help="the weight file to evaluate (default: the shipped weight)")
-    parser.add_argument("--dat", action="store_true", help="turn on DAT (no penetration between deformable surfaces). Not for garments with pinned "
-                             "vertices: the run stops when a pin moves farther than DAT allows")
+    parser.add_argument("--self-contact-dat", action="store_true",
+                        help="DAT for the pairs inside the deformable surface (cloth and solids), all scenes. "
+                             "Pinned vertices are not truncated")
+    parser.add_argument("--rigid-deformable-dat", action="store_true",
+                        help="DAT for the pairs between the deformable surface and the rigid parts (grippers, "
+                             "colliders, ground). Unit-test scenes only: not for the human body")
     parser.add_argument("--network-config", default=None,
                         help="training config of that weight; only its network section is used. Default: --config")
     args = parser.parse_args()
@@ -57,8 +62,9 @@ def main():
     if args.network_config:                                                # the network of the weight, the data of --config
         from leco._src.config import load_config
         config = replace(config, network=load_config(args.network_config).network)
-    if args.dat:
-        config = replace(config, solver=replace(config.solver, dat=True))
+    if args.self_contact_dat:                                              # the DAT settings of the inference examples
+        config = replace(config, solver=replace(config.solver, dat=True, dat_mode="incremental",
+                                                collision_detection="dynamic"))
     device = resolve_device()
     torch.manual_seed(args.seed)
     generator = torch.Generator().manual_seed(args.seed)
@@ -88,6 +94,8 @@ def main():
     def register(slot, episode):
         sequence, model = episode.sequence, episode.solver.model
         physics = model.config
+        if args.rigid_deformable_dat:
+            rigid_dat.attach(episode, self_contact=args.self_contact_dat)
         meta = {k: v for k, v in sequence.metadata.items() if k not in ("body_betas",)}
         length = float(model.rest_edge_length.mean())
         if len(sequence.faces):                                            # the cloth triangles only, as in the pool
@@ -101,6 +109,7 @@ def main():
             "meta": {
                 "id": count["episodes"], "source": sequence.source, "name": sequence.name, "horizon": int(sequence.num_steps),
                 "dt": float(sequence.dt), "iterations": int(episode.solver.config.iterations), "vertices": len(model.rest),
+                "pinned": int(sequence.pin_mask.sum()),
                 "material": asdict(model.material),
                 "cloth_friction": physics.cloth_friction_coefficient,
                 "mean_edge": length, "S": number, "cloth_vertices": int(meta.get("cloth_vertices", len(model.rest))),
@@ -141,7 +150,8 @@ def main():
     pool = EpisodePool(config, network, device, generator, step=step0)
     for slot, episode in enumerate(pool.episodes):
         register(slot, episode)
-    batch = TrainingBatch(network)
+    batch = (rigid_dat.RigidDATBatch if args.rigid_deformable_dat else TrainingBatch)(network)
+    rigid_dat.prepare(pool.episodes)
     names = {name: TERM_NAMES.index(name) for name in ("body_contact", "body_friction", "cloth_contact", "cloth_friction")}
 
     iteration = 0
@@ -166,7 +176,10 @@ def main():
                 # In edge lengths: the move that the residual force would give a free vertex in one step.
                 relative = residual * solver.timestep ** 2 / (model.vertex_mass * model.rest_edge_length.mean())
                 force = gradients.norm(dim=-1)
-                contact = solver.body_query.query(x, episode.control.body_next, episode.control.body_current)
+                # With the rigid-deformable DAT the rigid parts are where DAT let them go.
+                joint = getattr(episode, "rigid_dat", None) is not None
+                body = episode.body if joint else episode.control.body_next
+                contact = solver.body_query.query(x, body, episode.frame_body if joint else episode.control.body_current)
                 ratio = model.edge_ratios(x)
                 live[index]["meta"]["steps"].append({
                     "residual_rms": float(residual.square().mean().sqrt()),
@@ -179,9 +192,11 @@ def main():
                     "body_force_sum": float(force[names["body_contact"]].sum()),
                     "body_friction_sum": float(force[names["body_friction"]].sum()),
                     "weight": float(model.vertex_mass.sum() * config.physics.gravity),
+                    # How far the rigid parts are behind their prescribed pose [m].
+                    "body_lag": float((body - episode.control.body_next).norm(dim=-1).max()),
                 })
                 live[index]["cloth"].append(cpu(x))
-                live[index]["body"].append(cpu(episode.control.body_next))
+                live[index]["body"].append(cpu(body))
             with pool.batch_preparation():
                 reason["value"] = "rejected_nonfinite"
                 for index in selected:
@@ -189,11 +204,13 @@ def main():
                         pool.reset(index, step0)
                 reason["value"] = "bad_edges"
                 pool.accept_many(completed, step0)
+            rigid_dat.prepare(pool.episodes)
             if iteration % 1000 == 0:
                 print(json.dumps({"iteration": iteration, "started": count["episodes"], "stored": len(saved),
                                   "seconds": round(time.monotonic() - started, 1)}), flush=True)
 
-    index = {"config": args.config, "weights": args.weights, "network_config": args.network_config, "dat": args.dat, "unit_share": config.data.unit_test_probability, "iterations": iteration,
+    index = {"config": args.config, "weights": args.weights, "network_config": args.network_config,
+             "self_contact_dat": args.self_contact_dat, "rigid_deformable_dat": args.rigid_deformable_dat, "unit_share": config.data.unit_test_probability, "iterations": iteration,
              "training_step": step0, "seed": args.seed, "contact_scale": scale, "contact_radius": radius,
              "episodes": {str(i): saved[i] for i in sorted(saved)}}
     (out / "index.json").write_text(json.dumps(index, indent=1))
