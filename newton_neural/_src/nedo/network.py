@@ -4,8 +4,9 @@
 """``NeDONetwork``: the trained network of both NeDO optimizers, with its node graph.
 
 One module serves NeDO rigid (6 + 12 ``history_window`` inputs, width 192, 6 outputs, two step scales: translation
-and rotation) and NeDO deformable (9 inputs, width 96, 3 outputs, one step scale). Its parameter names are the keys
-of the training files, so the weights of a training load unchanged.
+and rotation) and NeDO deformable (3 + 6 ``history_window`` inputs and one more for a network that reads the
+gradient size, width 96, 3 outputs, one step scale). Its parameter names are the keys of the training files, so
+the weights of a training load unchanged.
 All group operations are index based (scatter and gather), so the nodes of a normalisation group need not be
 contiguous.
 """
@@ -85,7 +86,8 @@ class NeDONetwork(nn.Module):
     """Encoder, ``depth`` neighbour-mean blocks, output norm, a direction head and a step-scale head.
 
     Args:
-        input_size: Numbers per node (9 deformable; rigid: 6 + 12 ``history_window``, so 18 for window 1).
+        input_size: Numbers per node (deformable: 3 + 6 ``history_window``, and one more with the gradient size;
+            rigid: 6 + 12 ``history_window``).
         width: Hidden width.
         vector_size: Outputs of the direction head per node (3 or 6).
         scale_size: Outputs of the scale head per group: 1 (one step scale, NeDO deformable) or 2 (one for the

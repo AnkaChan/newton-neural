@@ -325,6 +325,7 @@ def evaluate_particle_features(
     gradient: wp.array2d[float],
     last_gradient: wp.array2d[float],
     last_update: wp.array2d[float],
+    older: wp.array2d[float],  # [P, 6 (history_window - 1)]: the pairs before the last pair, newest first
     frames: wp.array[wp.mat33],
     group: wp.array[int],
     peak: wp.array2d[float],
@@ -332,11 +333,12 @@ def evaluate_particle_features(
     free_count: wp.array[float],
     log_scale: wp.array2d[float],  # [G, 1]
     # output
-    features: wp.array2d[float],  # [P, 9]
+    features: wp.array2d[float],  # [P, 3 + 6 history_window], or one more for the gradient size
 ):
-    """Node inputs of NeDO deformable, each a 3-vector in the local frame of the particle: the gradient and the
-    last gradient over the gradient RMS of the group, and the last update over the step scale of the group. Every
-    value is soft-clipped."""
+    """Node inputs of NeDO deformable. The vectors are in the local frame of the particle: the gradient, then the
+    (gradient, update) pairs of the last ``history_window`` iterations, newest first. A gradient is over the
+    gradient RMS of the group, an update over the step scale of the group. A network with one more input also
+    reads the base-10 logarithm of the gradient RMS of the group. Every value is soft-clipped."""
     p = wp.tid()
     g = group[p]
     rms = group_rms(peak[g, 0], scaled_squares[g, 0], free_count[g])
@@ -351,6 +353,16 @@ def evaluate_particle_features(
         features[p, c] = soft_clip(first[c])
         features[p, 3 + c] = soft_clip(second[c])
         features[p, 6 + c] = soft_clip(third[c] / scale)
+    width = older.shape[1]
+    for start in range(0, width, 6):
+        old = read3(older, p, start)
+        old_gradient = to_local(frame, wp.vec3(old[0] / rms, old[1] / rms, old[2] / rms))
+        old_update = to_local(frame, read3(older, p, start + 3))
+        for c in range(3):
+            features[p, 9 + start + c] = soft_clip(old_gradient[c])
+            features[p, 12 + start + c] = soft_clip(old_update[c] / scale)
+    if features.shape[1] > 9 + width:
+        features[p, 9 + width] = soft_clip(wp.log10(rms))
 
 
 @wp.kernel

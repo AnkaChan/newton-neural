@@ -3,9 +3,11 @@
 
 """``NeDODeformable``: the learned optimizer of particles, cloth and tets.
 
-One node per particle, one edge per mesh edge. The 9 inputs of a particle are the current gradient, the last gradient
-and the last update, each a 3-vector in the particle's local frame. The frame is the particle's rest frame carried by
-the best rotation of its rest 1-ring onto the current one; it is fitted again at every iteration.
+One node per particle, one edge per mesh edge. The inputs of a particle are the current gradient and the (gradient,
+update) pairs of the last ``history_window`` iterations, each a 3-vector in the particle's local frame. A network
+with one more input also reads the size of the gradient: the base-10 logarithm of the gradient RMS of the particle's
+normalisation group. The frame is the particle's rest frame carried by the best rotation of its rest 1-ring onto the
+current one; it is fitted again at every iteration.
 """
 
 from __future__ import annotations
@@ -29,17 +31,22 @@ if TYPE_CHECKING:
     from ..solvers.solver_nedo import SolverNeDO
 
 _SETTINGS = {
-    "input_size": (9,),
     "width": (96,),
     "vector_size": (3,),
     "scale_size": (1,),
     "depth": (1,),
-    "history_window": (1,),
     "initial_rotational_scale": (None,),
     "scale_carry_ratio": (None,),
     "scale_response": ("original",),
 }
-"""Network settings of a deformable checkpoint with the values this optimizer supports."""
+"""Network settings of a deformable checkpoint with the values this optimizer supports. ``history_window`` and
+``input_size`` are checked on their own."""
+
+
+def vector_inputs(history_window: int) -> int:
+    """Number of vector inputs of a particle: the gradient and ``history_window`` (gradient, update) pairs."""
+    return 3 + 6 * history_window
+
 
 REFERENCE_TILT = 0.1  # share of the side axis in the reference direction of the rest tangent
 
@@ -124,6 +131,20 @@ class NeDODeformable(LearnedOptimizer):
 
     def _check_settings(self, settings: dict[str, Any]) -> None:
         _check_closed_settings(self.checkpoint, settings, _SETTINGS)
+        window = settings["history_window"]
+        if type(window) is not int or window < 1:
+            raise ValueError(f"{self.checkpoint}: history_window = {window!r}; it must be a positive integer")
+        size = vector_inputs(window)
+        if settings["input_size"] not in (size, size + 1):
+            raise ValueError(
+                f"{self.checkpoint}: input_size = {settings['input_size']!r}; a deformable network with a history "
+                f"window of {window} has {size} inputs, or {size + 1} with the gradient size"
+            )
+
+    @property
+    def reads_gradient_size(self) -> bool:
+        """True for a network that reads the logarithm of the gradient RMS as one more input."""
+        return self.network.input_size == vector_inputs(self.network.history_window) + 1
 
     def bind(self, solver: SolverNeDO) -> None:
         """Attach to ``solver``: the mesh graph, the group of each particle, the rest frames and a fresh
@@ -213,6 +234,7 @@ class NeDODeformable(LearnedOptimizer):
                 self._gradient,
                 self._wp_last_gradient,
                 self._wp_last_update,
+                self._wp_older,
                 self._wp_frames,
                 self._group,
                 self._peak,
