@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Step objective of the rigid LeCO: inertia, gravity, joint springs, limits, drives, contact, friction."""
+"""The rigid step energy combines loaded inertia, joints, contact and friction."""
 
 import math
 from dataclasses import dataclass
@@ -278,15 +278,9 @@ def _body_terms(model: RigidModel, x, q, context: StepContext) -> dict[str, torc
             + (theta * (model.inertia @ theta[:, :, None]).squeeze(-1)).sum(-1)
         )
     )
-    gravity = -free * model.mass * (model.gravity[model.world] * x).sum(-1)
-    terms = {"inertia": per_world(inertia, model.world), "gravity": per_world(gravity, model.world)}
-
-    if model.body_wrench is not None:
-        # A constant force and torque over the step. The turn is measured from the start pose, in the body frame.
-        turn = quat_log(quat_relative(context.start_q, q))
-        torque = quat_rotate_inv(context.start_q, model.body_wrench[:, 3:])
-        external = -free * ((model.body_wrench[:, :3] * (x - context.start_x)).sum(-1) + (torque * turn).sum(-1))
-        terms["external"] = per_world(external, model.world)
+    # Gravity and the applied wrench already enter the target. At the full
+    # prediction this residual is exactly zero, independent of world position.
+    terms = {"inertia": per_world(inertia, model.world)}
 
     linear, angular = joint_coordinates(model, x, q)
     k_lin, k_ang = model.k_lin[model.joint_world], model.k_ang[model.joint_world]
@@ -332,22 +326,25 @@ def _body_terms(model: RigidModel, x, q, context: StepContext) -> dict[str, torc
         stiffness = model.dof_limit_ke
         if stiffness is None:
             stiffness = torch.where(model.dof_angular, model.k_ang[dof_world], model.k_lin[dof_world])
-        beyond = value - torch.maximum(torch.minimum(value, model.dof_hi), model.dof_lo)
+        # Newton gives the active limit priority. Integrate the drive only as
+        # far as the boundary, so its potential stays continuous across a stop.
+        # At equality the drive is still active. Tensor clamp can split the derivative at a tie.
+        inside = torch.where(value < model.dof_lo, model.dof_lo, torch.where(value > model.dof_hi, model.dof_hi, value))
+        target = model.dof_target.clamp(model.dof_lo, model.dof_hi)
+        beyond = value - inside
         terms["limit"] = per_world(0.5 * stiffness * beyond.square(), dof_world)
-        if damped and context.start_dof is not None:
-            # Newton VBD's limit damper: on the rate of the distance beyond the limit.
-            start_beyond = context.start_dof - torch.maximum(
-                torch.minimum(context.start_dof, model.dof_hi), model.dof_lo
-            )
-            damping = model.dof_limit_kd
-            if damping is None:
-                damping = torch.where(model.dof_angular, model.kd_ang[dof_world], model.kd_lin[dof_world])
-            terms["limit_damping"] = per_world(
-                0.5 * damping / model.timestep[dof_world] * (beyond - start_beyond).square(), dof_world
-            )
-        drive = 0.5 * model.dof_ke * (value - model.dof_target).square()
+        drive = 0.5 * model.dof_ke * (inside - target).square()
         if context.start_dof is not None:
-            drive = drive + 0.5 * model.dof_kd / model.timestep[dof_world] * (value - context.start_dof).square()
+            inv_h = model.timestep[dof_world].reciprocal()
+            drive_travel = inside - context.start_dof
+            drive = drive + 0.5 * model.dof_kd * inv_h * drive_travel.square()
+            damping = model.dof_limit_kd
+            if damping is None and damped:
+                damping = torch.where(model.dof_angular, model.kd_ang[dof_world], model.kd_lin[dof_world])
+            if damping is not None:
+                # The limit damper uses the whole step velocity outside the bound.
+                work = beyond * (value + inside - 2 * context.start_dof)
+                terms["limit_damping"] = per_world(0.5 * damping * inv_h * work, dof_world)
         terms["drive"] = per_world(drive, dof_world)
         if model.dof_armature is not None and context.start_dof is not None and context.start_dof_rate is not None:
             # Armature: the joint coordinate has its own inertia. Implicit Euler: it wants to keep its start velocity.
