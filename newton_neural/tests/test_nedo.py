@@ -274,7 +274,7 @@ def test_optimizer_options(test: TestNeDOCheckpoints, device: torch.device) -> N
         ("articulation", "clear", "nedo_rigid.pt"),
     )
     deformable = NeDODeformable()
-    test.assertEqual((deformable.scale_by, deformable.history_at_step_start), ("object", "clear"))
+    test.assertEqual((deformable.scale_by, deformable.history_at_step_start), ("object", "carry"))
     with test.assertRaisesRegex(ValueError, "scale_by"):
         NeDORigid(scale_by="planet")
     with test.assertRaisesRegex(ValueError, "scale_by"):

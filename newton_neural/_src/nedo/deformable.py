@@ -127,6 +127,7 @@ class NeDODeformable(LearnedOptimizer):
     """
 
     scale_by_values = ("object", "world")
+    history_at_step_start_default = "carry"
     packaged_checkpoint = "nedo_deformable.pt"
 
     def _check_settings(self, settings: dict[str, Any]) -> None:
