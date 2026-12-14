@@ -15,6 +15,11 @@ of the two trained ones.
 
 ``NeDORigid`` is an experiment: it may change drastically at any time, and its performance is not guaranteed.
 
+For generalized accelerations use SolverNeDOReduced with NeDOReduced. Build one NeuralReducedOptimizer per
+moving tree in MuJoCo order. NeDOFranka, NeDOFreeBody and NeDOHinge implement the pilot embodiments. Their
+direction heads require trained weights. The MJWarp solver keeps all native constraint rows coupled.
+The maximal and deformable optimizers retain the VBD step in SolverNeDO.
+
 .. experimental::
 
 .. py:module:: newton_neural.nedo
@@ -27,7 +32,13 @@ of the two trained ones.
    :nosignatures:
 
    NeDODeformable
+   NeDOFranka
+   NeDOFreeBody
+   NeDOHinge
    NeDONetwork
+   NeDOReduced
    NeDORigid
    NeuralDynamicsOptimizer
+   NeuralReducedOptimizer
    SolverNeDO
+   SolverNeDOReduced

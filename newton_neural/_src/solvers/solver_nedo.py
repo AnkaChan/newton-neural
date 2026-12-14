@@ -32,6 +32,7 @@ from ..nedo import kernels as K
 from ..nedo import vbd_access
 from ..nedo.deformable import NeDODeformable
 from ..nedo.optimizer import NeDOStateData, NeuralDynamicsOptimizer
+from ..nedo.reduced import NeuralReducedOptimizer
 from ..nedo.rigid import NeDORigid
 
 INITIALIZATION = ("inertia-adaptive", "inertia-full", "inertia-velocity-only")
@@ -280,6 +281,8 @@ class SolverNeDO(SolverVBD):
     ) -> NeuralDynamicsOptimizer | None:
         """Bind ``optimizer``, or a new ``default`` with the weights of the package, to this solver. A side that
         the model does not have gets no optimizer and loads no weights."""
+        if isinstance(optimizer, NeuralReducedOptimizer):
+            raise TypeError("Use SolverNeDOReduced for reduced-coordinate optimizers")
         if not needed:
             return None
         if optimizer is None:

@@ -53,11 +53,16 @@ class NeDOStateData:
     body_torques: torch.Tensor | None = None
     """Minus the gradient with respect to the rotation [N m], world frame, about the centre of mass, shape [B, 3]."""
     contacts: Any = None
-    """The ``newton.Contacts`` of the step, or ``None``. The two optimizers of the library do not read them."""
+    """The ``newton.Contacts`` of the step, or ``None``."""
+
+    joint_q: torch.Tensor | None = None
+    """Positions of one reduced tree in native qpos order, shape [world, nq]."""
+    joint_gradient: torch.Tensor | None = None
+    """Positive native acceleration gradient of one tree, shape [world, nv], in N or N m."""
 
 
 class NeuralDynamicsOptimizer(torch.nn.Module, Registered):
-    """Base class of every optimizer of :class:`~newton_neural.nedo.SolverNeDO`.
+    """Common lifecycle for maximal, deformable and reduced NeDO optimizers.
 
     An optimizer is built without a solver. The solver calls :meth:`bind` once, then per step :meth:`initialize`
     and per iteration :meth:`iterate` and :meth:`commit`. Only :meth:`iterate` is abstract. An optimizer reads

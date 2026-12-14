@@ -18,6 +18,8 @@
 solvers across thousands of parallel worlds. The primary goal is accelerating reinforcement learning in Newton and
 [Isaac Lab](https://github.com/isaac-sim/IsaacLab).
 
+See the [NeDO optimizer guide](scripts/alphanist/README.md) for maximal, reduced and deformable updates.
+
 ## Why neural dynamics?
 
 Reinforcement learning and sampling-based control require billions of simulation steps, and contact-rich rigid-body
