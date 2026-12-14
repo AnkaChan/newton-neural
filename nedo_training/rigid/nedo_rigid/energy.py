@@ -124,13 +124,36 @@ def dof_coordinates(model: RigidModel, linear, angular):
     return (value * model.dof_axis).sum(-1)
 
 
+def dof_rates(model, x, q, v, w, angular):
+    """Time derivative of the joint coordinates for a new state. Spin is in each body's frame."""
+    xe, qe = _extended(x, q)
+    velocity = torch.cat((v, v.new_zeros((1, 3))))
+    spin = torch.cat((quat_rotate(q, w), w.new_zeros((1, 3))))
+    parent, child = model.joint_parent, model.joint_child
+    frame = quat_mul(qe[parent], model.joint_qp)
+    arm = quat_rotate(qe[child], model.joint_xc)
+    point = xe[child] + arm
+    # Compare both velocities at the child anchor. This includes rotation of the parent frame.
+    vc = velocity[child] + torch.linalg.cross(spin[child], arm)
+    vp = velocity[parent] + torch.linalg.cross(spin[parent], point - xe[parent])
+    linear_rate = quat_rotate_inv(frame, vc - vp)
+    # The derivative of log(R_parent^T R_child) uses the inverse left Jacobian of SO(3).
+    relative = quat_rotate_inv(frame, spin[child] - spin[parent])
+    cross = torch.linalg.cross(angular, relative)
+    theta2 = angular.square().sum(-1, keepdim=True)
+    half = 0.5 * theta2.clamp_min(1.0e-3).sqrt()
+    coefficient = torch.where(theta2 < 1.0e-3, 1 / 12 + theta2 / 720, (1 - half / half.tan()) / (4 * half.square()))
+    angular_rate = relative - 0.5 * cross + coefficient * torch.linalg.cross(angular, cross)
+    return dof_coordinates(model, linear_rate, angular_rate)
+
+
 def continuous_coordinates(model: RigidModel, value, start):
     """The rotation coordinates as the branch closest to `start`, so that a joint can turn past 180 degrees.
 
     `dof_coordinates` reads an angle from the relative rotation, so it lies in (-pi, pi]. `start` is the continuous
     coordinate at the start of the step; a joint turns much less than half a turn in one step."""
     turn = 2.0 * math.pi
-    near = start + torch.remainder(value - start + math.pi, turn) - math.pi
+    near = value + turn * torch.round((start - value) / turn)
     return torch.where(model.dof_angular, near, value)
 
 
