@@ -242,7 +242,8 @@ def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.devi
         },
     )
     test.assertEqual(sum(p.numel() for p in rigid.network.parameters()), 455048)
-    test.assertEqual((deformable.network.input_size, deformable.network.width), (9, 96))
+    test.assertEqual((deformable.network.input_size, deformable.network.width), (22, 96))
+    test.assertEqual((deformable.network.history_window, deformable.reads_gradient_size), (3, True))
     test.assertFalse(any(p.requires_grad for p in rigid.network.parameters()))
     test.assertIn("nedo_rigid.pt", repr(rigid))
     test.assertIn("training_step=1000025", repr(rigid))
@@ -273,7 +274,7 @@ def test_optimizer_options(test: TestNeDOCheckpoints, device: torch.device) -> N
         ("articulation", "clear", "nedo_rigid.pt"),
     )
     deformable = NeDODeformable()
-    test.assertEqual((deformable.scale_by, deformable.history_at_step_start), ("object", "clear"))
+    test.assertEqual((deformable.scale_by, deformable.history_at_step_start), ("object", "carry"))
     with test.assertRaisesRegex(ValueError, "scale_by"):
         NeDORigid(scale_by="planet")
     with test.assertRaisesRegex(ValueError, "scale_by"):
@@ -293,6 +294,8 @@ def test_unsupported_setting_raises(test: TestNeDOCheckpoints, device: torch.dev
             ("scale_carry_ratio", 10.0, "scale_carry_ratio"),
             ("scale_response", "log_reciprocal", "scale_response"),
             ("width", 97, "width"),
+            ("input_size", 9, "input_size"),  # the size of a window of 1; the file has a window of 3
+            ("history_window", 0, "history_window"),
             ("neighbours", 2, "differ from the arguments"),
         ):
             settings = {**manifest["settings"], key: value}
@@ -328,6 +331,9 @@ def test_conversion_of_training_files(test: TestNeDOCheckpoints, device: torch.d
         "node_update_input": "combined",
         "equivariance": "local",
         "initial_scale": 1.0e-4,
+        "initial_scale_unit": "meter",
+        "history_window": 3,
+        "use_gradient_magnitude": True,
     }
     # the configuration of a rigid training before the keys scale_carry_ratio and scale_response
     rigid_config = {
@@ -415,6 +421,16 @@ def test_conversion_of_training_files(test: TestNeDOCheckpoints, device: torch.d
         )
         with test.assertRaisesRegex(ValueError, "equivariance"):
             convert_training_checkpoint(folder / "t.pt", folder / "c.pt", "deformable", name="a_run", training_step=1)
+        for change, pattern in (
+            ({"initial_scale_unit": "edge"}, "initial_scale_unit"),
+            ({"history_window": 0}, "history_window"),
+            ({"use_gradient_magnitude": 1}, "use_gradient_magnitude"),
+        ):
+            torch.save({"config": {"network": {**deformable_config, **change}}, "network": state}, folder / "t.pt")
+            with test.assertRaisesRegex(ValueError, pattern):
+                convert_training_checkpoint(
+                    folder / "t.pt", folder / "c.pt", "deformable", name="a_run", training_step=1
+                )
         with test.assertRaisesRegex(ValueError, "kind"):
             convert_training_checkpoint(folder / "t.pt", folder / "c.pt", "fluid", name="a_run", training_step=1)
 
@@ -503,7 +519,7 @@ def test_deformable_network_parity(test: TestNeDONetwork, device: torch.device) 
         gradient = wp.zeros((count, 3), dtype=float, device=warp_device)
         peak = wp.zeros((groups, 1), dtype=float, device=warp_device)
         squares = wp.zeros((groups, 1), dtype=float, device=warp_device)
-        features = wp.zeros((count, 9), dtype=float, device=warp_device)
+        features = wp.zeros((count, net.input_size), dtype=float, device=warp_device)
         update = wp.zeros((count, 3), dtype=float, device=warp_device)
         _launch(OK.evaluate_particle_gradient, count, [_view(-it["gradient"], wp.vec3), free, nodes], [gradient, peak])
         _launch(OK.accumulate_scaled_squares, count, [gradient, nodes, peak], [squares])
@@ -514,6 +530,7 @@ def test_deformable_network_parity(test: TestNeDONetwork, device: torch.device) 
                 gradient,
                 _view(it["last_gradient"].masked_fill(pinned[:, None], 0)),
                 _view(it["last_update"].masked_fill(pinned[:, None], 0)),
+                _view(it["older"].masked_fill(pinned[:, None], 0)),
                 frames,
                 nodes,
                 peak,

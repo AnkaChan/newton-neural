@@ -37,7 +37,6 @@ _DEFORMABLE_REQUIRED = {
     "use_current_gradient": True,
     "use_history_gradient": True,
     "use_history_update": True,
-    "use_gradient_magnitude": False,
     "use_pin_feature": False,
     "independent_axes": False,
     "gradient_normalization": "global",
@@ -47,7 +46,17 @@ _DEFORMABLE_REQUIRED = {
     "equivariance": "local",
     "neighbor_vectors": "none",
 }
-_DEFORMABLE_IGNORED = {"initial_scale", "attention_heads", "feature_material_ranges", "gravity_axis"}
+# initial_scale_unit: a file that was written before the key has "meter"
+_DEFORMABLE_OPTIONAL = {"initial_scale_unit": "meter"}
+# read on their own: the window and the gradient size set the input size
+_DEFORMABLE_IGNORED = {
+    "initial_scale",
+    "attention_heads",
+    "feature_material_ranges",
+    "gravity_axis",
+    "history_window",
+    "use_gradient_magnitude",
+}
 _RIGID_REQUIRED = {
     "width": 192,
     "depth": 1,
@@ -127,10 +136,24 @@ def convert_training_checkpoint(
     saved = torch.load(source, map_location="cpu", weights_only=True)
     if kind == "deformable":
         config = dict(saved["config"]["network"])
-        _check_config(config, _DEFORMABLE_REQUIRED, _DEFORMABLE_IGNORED, source)
+        _check_config(config, _DEFORMABLE_REQUIRED | _DEFORMABLE_OPTIONAL, _DEFORMABLE_IGNORED, source)
         if float(saved.get("contact_scale", 1.0)) != 1.0:
             raise ValueError(f"{source}: contact_scale = {saved['contact_scale']}; NeDO needs 1.0")
-        network = NeDONetwork(9, 96, 3, 1, depth=1, initial_scale=float(config["initial_scale"]))
+        window = config.get("history_window", 1)
+        if type(window) is not int or window < 1:
+            raise ValueError(f"{source}: network config history_window = {window!r}; it must be a positive integer")
+        gradient_size = config.get("use_gradient_magnitude", False)
+        if type(gradient_size) is not bool:
+            raise ValueError(f"{source}: network config use_gradient_magnitude = {gradient_size!r}; it must be a bool")
+        network = NeDONetwork(
+            3 + 6 * window + int(gradient_size),
+            96,
+            3,
+            1,
+            depth=1,
+            initial_scale=float(config["initial_scale"]),
+            history_window=window,
+        )
         model = "NeDODeformable"
         metadata = {"initialization": "inertia-velocity-only"}
     elif kind == "rigid":
