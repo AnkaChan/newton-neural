@@ -78,12 +78,12 @@ def _wrap(angle):
     return torch.remainder(angle + math.pi, 2.0 * math.pi) - math.pi
 
 
-def rod_measure(model: RigidModel, linear, relative):
-    """Newton VBD's measure of each rod joint [R, 6], before the rest shape is taken off:
-    shear x, shear y, stretch (the anchor offset in the parent joint frame, whose z axis is the rod tangent),
-    bend x, bend y (the curvature binormal 2 t0 x t1 / (1 + t0 . t1) of the two tangents), and twist (the angle
-    between the material x axes after the parent axis is carried to the child tangent without twist)."""
-    rel = relative[model.rod_joint]
+def rod_bend_twist(rel):
+    """Measure bend and twist in the parent material frame for each relative rod rotation.
+
+    Bend uses the curvature binormal of the two tangents. Twist measures the angle
+    between the material x axes after aligning their tangents without twist.
+    """
     basis = torch.eye(3, dtype=rel.dtype, device=rel.device)
     axis_z, axis_x = basis[2].expand(len(rel), 3), basis[0].expand(len(rel), 3)
     t1, m1 = quat_rotate(rel, axis_z), quat_rotate(rel, axis_x)
@@ -94,7 +94,7 @@ def rod_measure(model: RigidModel, linear, relative):
     carried = axis_x - t1[:, 0:1] / denom * (axis_z + t1)
     carried = carried / (carried.square().sum(-1, keepdim=True) + 1.0e-24).sqrt()
     twist = torch.atan2((t1 * torch.linalg.cross(carried, m1)).sum(-1), (carried * m1).sum(-1))
-    return torch.cat((linear[model.rod_joint], binormal[:, :2], twist[:, None]), -1)
+    return torch.cat((binormal[:, :2], twist[:, None]), -1)
 
 
 DAHL_DEADBAND = 1.0e-6
@@ -114,9 +114,9 @@ def dahl_advance(change, last_change, stress, limit, tau):
 
 def rod_strain(model: RigidModel, x, q):
     """Strain of each rod joint [R, 6]: the measure minus the rest shape; the twist is the principal angle."""
-    measure = rod_measure(model, *joint_relative(model, x, q))
-    angular = measure[:, 3:] - model.rod_rest
-    return torch.cat((measure[:, :3], angular[:, :2], _wrap(angular[:, 2:])), -1)
+    linear, relative = joint_relative(model, x, q)
+    angular = rod_bend_twist(relative[model.rod_joint]) - model.rod_rest
+    return torch.cat((linear[model.rod_joint], angular[:, :2], _wrap(angular[:, 2:])), -1)
 
 
 def dof_coordinates(model: RigidModel, linear, angular):

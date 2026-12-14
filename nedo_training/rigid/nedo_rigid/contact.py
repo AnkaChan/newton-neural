@@ -50,12 +50,6 @@ class NewtonCollider:
                 newton_model.shape_material_mu.numpy(), dtype=model.mass.dtype, device=device
             )
             self.friction_cap = friction_cap
-        # Newton's rule: two bodies that share a joint do not collide (the world counts as body index `bodies`).
-        low, high = (
-            torch.minimum(model.joint_parent, model.joint_child),
-            torch.maximum(model.joint_parent, model.joint_child),
-        )
-        self.joined = torch.unique(low * (model.bodies + 1) + high)
         self.graph = None
 
     def use_graph(self):
@@ -82,7 +76,7 @@ class NewtonCollider:
             wp.capture_launch(self.graph)
         return self.unpack(self.contacts, x.dtype)
 
-    def unpack(self, contacts, dtype, *, filter_joined=True):
+    def unpack(self, contacts, dtype):
         """Read frozen contact geometry and the authored material of each contacting pair."""
         model, bodies = self.model, self.model.bodies
         count = int(contacts.rigid_contact_count.numpy()[0])
@@ -116,11 +110,9 @@ class NewtonCollider:
         keep = body0 != body1
         if self.world_collides is not None:
             keep &= self.world_collides[world]
-        if filter_joined:
-            keep &= ~torch.isin(torch.minimum(body0, body1) * (bodies + 1) + torch.maximum(body0, body1), self.joined)
+        # Newton already applied the authored pair filters. Static shapes share the world
+        # sentinel, so excluding a world joint here would also remove its floor contacts.
         rows = keep.nonzero().flatten()
-        if not filter_joined:
-            self.contact_rows = rows
         ke = None if self.shape_ke is None else 0.5 * (self.shape_ke[shape0] + self.shape_ke[shape1])
         kd = None if self.shape_kd is None else 0.5 * (self.shape_kd[shape0] + self.shape_kd[shape1])
 
