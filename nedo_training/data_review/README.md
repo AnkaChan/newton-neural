@@ -6,6 +6,11 @@ pages, data files, figures and videos under `site/`) are not in the repository.
 
 Run the scripts from this folder with `PYTHONPATH=..:.`.
 
+In this folder, "the shipped weight" is `particle_local_iso_500k`
+(`configs/local_iso_500k.yaml`, step 500,000). It was the shipped weight when the
+review was made. The weight that ships now is `grad_h3_logmag`; see
+`../WEIGHTS.md`.
+
 ## Environment variables
 
 | Variable | Use |

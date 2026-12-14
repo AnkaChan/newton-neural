@@ -17,6 +17,8 @@ own Python package named `leco` (the code's original name).
 - `configs/` — training configs. Each is one recipe (network switches, material
   ranges, schedule). `local_iso_500k.yaml` is the equivariant design; the
   `*_edge_*` and `*_h3_damped_wide_*` configs are the later variants.
+  `grad_h3_logmag.yaml` and `grad_h3_logmag_1m.yaml` give the shipped weight; see
+  `WEIGHTS.md`.
 - `pyproject.toml` — packaging for `leco` (project name `learned-cloth-optimizer`).
 
 ## Run

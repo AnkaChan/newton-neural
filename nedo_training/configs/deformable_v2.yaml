@@ -1,5 +1,5 @@
 # Deformable data set v2: garment on body + deformable unit tests, wide stiffness, damping and friction ranges.
-# Network and solver as local_iso_500k.yaml (the shipped weight).
+# Network and solver as local_iso_500k.yaml (the weight that was shipped before grad_h3_logmag).
 # Neighbours: plain mean of the hidden features, as the baseline.
 # One step scale for the two tangents and the normal (the scale head has one output).
 # The full schedule of config.yaml: 500000 training steps.
