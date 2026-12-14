@@ -83,8 +83,8 @@ class SolverNeDO(SolverVBD):
             of the package.
         particle_enable_self_contact: Detect and resolve contact between the triangles and edges of the particles.
         particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"newton"`` for the
-            default Newton triangle mesh BVH or ``"nedo"`` for the NeDO spatial hash grid. This setting is fixed
-            at construction. It has no effect on rigid or body-particle contacts.
+            default Newton triangle mesh BVH or ``"nedo"`` for the NeDO Triton grid on CUDA. This setting is
+            fixed at construction. It has no effect on rigid or body-particle contacts.
         particle_self_contact_margin: Distance at which a self-contact pair starts to interact [m]; the band ``r``
             of that contact. ``None`` uses the default of ``SolverVBD``.
         particle_self_contact_gap: Extra distance for detection only [m]; detection queries margin + gap. ``None``
@@ -166,6 +166,15 @@ class SolverNeDO(SolverVBD):
             raise ValueError(
                 f"particle_self_contact_detector must be 'newton' or 'nedo', got {particle_self_contact_detector!r}"
             )
+        use_grid = (
+            particle_enable_self_contact and particle_self_contact_detector == "nedo" and model.particle_count > 0
+        )
+        if use_grid:
+            if not model.device.is_cuda:
+                raise ValueError('particle_self_contact_detector="nedo" requires CUDA. Use "newton" on CPU.')
+            # SolverVBD builds a triangle BVH during setup, even when the grid will handle queries.
+            if not model.tri_count:
+                raise ValueError('particle_self_contact_detector="nedo" requires a particle triangle mesh.')
         if int(model.tendon_count) > 0:
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
@@ -230,12 +239,14 @@ class SolverNeDO(SolverVBD):
 
         self._particle_self_contact_detector = particle_self_contact_detector
         self._grid_detector = None
-        if has_particles and particle_enable_self_contact and particle_self_contact_detector == "nedo":
+        if use_grid:
             self._grid_detector = GridDetector(
                 model,
                 self.trimesh_collision_info,
                 vbd_access.self_contact_filters(self),
                 particle_edge_parallel_epsilon,
+                # External exclusion maps may remove only one direction of an edge pair.
+                directed_edges=bool(particle_external_edge_contact_filtering_map),
             )
 
         self._first_iteration = True

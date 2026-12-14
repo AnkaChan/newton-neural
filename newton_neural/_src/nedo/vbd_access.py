@@ -18,7 +18,6 @@ import newton
 import warp as wp
 
 try:
-    from newton._src.geometry.broad_phase_common import binary_search
     from newton._src.geometry.kernels import triangle_closest_point
     from newton._src.geometry.soft_contacts_mesh import _make_soft_contact_filter_data as make_soft_contact_filter_data
     from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled as soft_contact_force_enabled
@@ -192,7 +191,6 @@ __all__ = [
     "SoftContactFilterData",
     "TriMeshCollisionInfo",
     "average_contact_material",
-    "binary_search",
     "compute_projected_isotropic_friction",
     "contact_surface_point",
     "contact_surface_separation",

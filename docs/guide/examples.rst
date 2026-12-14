@@ -98,7 +98,9 @@ Particle self-contact in SolverNeDO
 Self-contact is off by default. When you enable it, the solver uses Newton's triangle mesh detector
 (``"newton"``). To use the spatial hash grid from
 `standalone NeDO <https://github.com/zhojyu/nedo/tree/7fdfb8c074c44d8257089f992e37cb431ed58933/nedo/collision>`_,
-select ``"nedo"`` when you construct the solver. To change detectors, construct a new solver.
+select ``"nedo"`` when you construct the solver. The grid requires a particle triangle mesh, CUDA and Triton.
+The locked Linux environment includes Triton with PyTorch. Use ``"newton"`` on CPU. To change
+detectors, construct a new solver.
 
 .. code-block:: python
 
@@ -117,11 +119,21 @@ sets the force range. The selection applies to self-contact inside ``solver.step
 solver-owned collision pipeline. Rigid contacts, body-particle contacts and direct calls to the Newton
 pipeline keep their usual detectors.
 
-The grid runs in Warp on CPU and CUDA. It uses Newton's closest points, filters and fixed buffers.
-Newton still builds its mesh acceleration structures at setup. The grid rebuilds at each scheduled
-query. A large primitive increases the cell size for the whole grid and can slow detection.
-If a row overflows, the detectors can keep different pairs because they visit them in different orders.
+The grid uses NeDO's Triton kernels to build the grid, pack the primitives and test distances.
+Warp scans and sorts the grid. Newton still builds its mesh acceleration structures and filters at
+setup. The grid rebuilds at each scheduled query. A large primitive increases the cell size for the
+whole grid and can slow detection.
+
+The kernels write directly to Newton's fixed contact rows. Each edge pair normally produces two
+entries from one distance test. With an external edge filter, the grid checks each direction separately
+so the filter can exclude just one direction. The detectors can disagree near a distance threshold
+because they compute distances differently. Row order can vary between runs. If a row overflows,
+the solver can keep different pairs.
 Increase ``particle_vertex_contact_buffer_size`` or ``particle_edge_contact_buffer_size`` for dense contact.
+
+If the solver rejects the first network output at the default TF32 precision, try ``precision="fp32"``
+with either detector. This changes the network products. Both detectors read single-precision
+particle positions.
 
 Run the same scene with each detector using the following commands.
 

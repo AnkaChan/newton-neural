@@ -31,6 +31,7 @@ from newton_neural._src.nedo.optimizer import NeDOStateData
 from newton_neural._src.nedo.rigid import body_objects
 from newton_neural.models import Precision
 from newton_neural.nedo import NeDODeformable, NeDONetwork, NeDORigid, NeuralDynamicsOptimizer, SolverNeDO
+from newton_neural.tests.fixtures import layered_cloth_model
 from newton_neural.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
 REFERENCE = Path(__file__).parent / "reference"
@@ -809,6 +810,22 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
         SolverNeDO(model, contact_penalty="linear")
     with test.assertRaisesRegex(ValueError, "particle_self_contact_detector"):
         SolverNeDO(model, particle_self_contact_detector="unknown")
+    if device.type == "cpu":
+        with test.assertRaisesRegex(ValueError, "requires CUDA"):
+            SolverNeDO(
+                layered_cloth_model(device, 0.003),
+                particle_enable_self_contact=True,
+                particle_self_contact_detector="nedo",
+            )
+    else:
+        builder = newton.ModelBuilder()
+        builder.add_particle(wp.vec3(0.0), wp.vec3(0.0), 1.0)
+        with test.assertRaisesRegex(ValueError, "particle triangle mesh"):
+            SolverNeDO(
+                builder.finalize(device=str(device)),
+                particle_enable_self_contact=True,
+                particle_self_contact_detector="nedo",
+            )
     with test.assertRaisesRegex(TypeError, "NeuralDynamicsOptimizer"):
         SolverNeDO(model, rigid_optimizer="nedo_rigid")
     with test.assertRaisesRegex(ValueError, "precision|Precision"):
@@ -1418,51 +1435,9 @@ def test_external_rigid_solver_moves_the_bodies(test: TestSolverNeDO, device: to
     test.assertLess(float(s0.particle_q.numpy()[:, 2].max()), float(model.particle_q.numpy()[:, 2].max()))
 
 
-def _layered_cloth_model(device: torch.device, separation: float, copies: int = 1) -> newton.Model:
-    """Build two offset sheets with a fixed lower layer."""
-    builder = newton.ModelBuilder()
-    n, cell = 6, 0.02
-    vertices, indices = [], []
-    for layer, height in enumerate((0.0, separation)):
-        offset = len(vertices)
-        shift = 0.007 * layer  # so that the vertices of the two sheets do not line up
-        vertices += [(cell * i + shift, cell * j + shift, height) for j in range(n + 1) for i in range(n + 1)]
-        for j in range(n):
-            for i in range(n):
-                a = offset + j * (n + 1) + i
-                indices += [a, a + 1, a + n + 2, a, a + n + 2, a + n + 1]
-    builder.add_cloth_mesh(
-        pos=wp.vec3(0.0, 0.0, 0.5),
-        rot=wp.quat_identity(),
-        scale=1.0,
-        vel=wp.vec3(0.0),
-        vertices=[wp.vec3(*v) for v in vertices],
-        indices=indices,
-        density=0.2,
-        tri_ke=10.0,
-        tri_ka=20.0,
-        tri_kd=0.0,
-        edge_ke=1.0e-3,
-        edge_kd=0.0,
-        particle_radius=0.004,
-    )
-    lower = (n + 1) * (n + 1)
-    flags = np.array(builder.particle_flags)
-    flags[:lower] &= ~int(newton.ParticleFlags.ACTIVE)  # the lower sheet does not move
-    builder.particle_flags = flags.tolist()
-    if copies > 1:
-        scene = newton.ModelBuilder()
-        scene.replicate(builder, copy_count=copies)  # Coincident worlds must never see one another.
-        builder = scene
-    builder.color()
-    model = builder.finalize(device=str(device))
-    model.soft_contact_ke, model.soft_contact_kd, model.soft_contact_mu = 1.0e3, 0.0, 0.5
-    return model
-
-
 def test_cloth_self_contact(test: TestSolverNeDO, device: torch.device, detector: str = "newton") -> None:
     """Two layers of one cloth that fall onto each other stay apart: self-contact carries the upper layer."""
-    model = _layered_cloth_model(device, 0.02)
+    model = layered_cloth_model(device, 0.02)
     lower = model.particle_count // 2
     margin = 0.005
     solver = SolverNeDO(
@@ -1483,15 +1458,16 @@ def test_cloth_self_contact(test: TestSolverNeDO, device: torch.device, detector
     test.assertLess(float(np.abs(state.particle_qd.numpy()[lower:, 2]).max()), 0.05)
 
 
-def _contact_pairs(buffer: wp.array) -> list[tuple[int, int]]:
+def _contact_pairs(buffer: wp.array, counts: wp.array) -> list[tuple[int, int]]:
     """Read the populated slots in the interleaved Newton rows, independent of traversal order."""
-    return sorted((a, b) for a, b in buffer.numpy().reshape(-1, 2) if a >= 0)
+    rows = buffer.numpy().reshape(counts.shape[0], -1, 2)
+    return sorted((a, b) for row, count in zip(rows, counts.numpy(), strict=True) for a, b in row[:count])
 
 
 def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> None:
     """Compare contacts and their response through step, with and without a solver-owned pipeline."""
     for owned, copies in ((False, 1), (True, 2)):
-        model = _layered_cloth_model(device, 0.003, copies)
+        model = layered_cloth_model(device, 0.003, copies)
         results = []
         for detector in ("newton", "nedo"):
             solver = SolverNeDO(
@@ -1506,16 +1482,16 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
                 collision_pipeline=newton.CollisionPipeline(model) if owned else None,
             )
             if detector == "nedo":
-                grid = solver._grid_detector
-                with patch.object(grid, "detect", wraps=grid.detect) as detect:
+                query = solver._grid_detector.kernels.query_contacts
+                with patch.object(query, "run", wraps=query.run) as launch:
                     state = _run(solver, model, 1, 1.0 / 300.0)
-                    test.assertEqual(detect.call_count, 2)  # Before and after initialization.
+                    test.assertEqual(launch.call_count, 4)  # VT and EE before and after initialization.
             else:
                 test.assertIsNone(solver._grid_detector)
                 state = _run(solver, model, 1, 1.0 / 300.0)
             info = solver.trimesh_collision_info
-            vt = _contact_pairs(info.vertex_colliding_triangles)
-            ee = _contact_pairs(info.edge_colliding_edges)
+            vt = _contact_pairs(info.vertex_colliding_triangles, info.vertex_colliding_triangles_count)
+            ee = _contact_pairs(info.edge_colliding_edges, info.edge_colliding_edges_count)
             # Standalone NeDO (7fdfb8c), grid backend, two rings and 10 mm reach on this mesh.
             # Its 839 undirected edge pairs each produce two rows in Newton.
             test.assertEqual((len(vt), len(ee)), (288 * copies, 2 * 839 * copies))
@@ -1532,7 +1508,7 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
 
 def test_grid_capture(test: TestSolverNeDO, device: torch.device) -> None:
     """A captured step must find new contacts and clear old rows when the layers separate."""
-    model = _layered_cloth_model(device, 0.02)
+    model = layered_cloth_model(device, 0.02)
     solver = SolverNeDO(
         model,
         iterations=1,
@@ -1559,9 +1535,9 @@ def test_grid_capture(test: TestSolverNeDO, device: torch.device) -> None:
         test.assertTrue(np.isfinite(s1.particle_q.numpy()).all())
 
 
-def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device) -> None:
+def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device, filters: bool = True) -> None:
     """Check the raw counts and distances even when the per-primitive rows overflow."""
-    model = _layered_cloth_model(device, 0.003)
+    model = layered_cloth_model(device, 0.003)
     results = []
     for detector in ("newton", "nedo"):
         solver = SolverNeDO(
@@ -1575,8 +1551,9 @@ def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device) -
             particle_rest_shape_contact_exclusion_radius=0.004,
             particle_vertex_contact_buffer_size=1,
             particle_edge_contact_buffer_size=1,
-            particle_external_vertex_contact_filtering_map={0: set(range(model.tri_count))},
-            particle_external_edge_contact_filtering_map={0: set(range(model.edge_count))},
+            particle_topological_contact_filter_threshold=2 if filters else 1,
+            particle_external_vertex_contact_filtering_map={0: set(range(model.tri_count))} if filters else None,
+            particle_external_edge_contact_filtering_map={0: set(range(model.edge_count))} if filters else None,
         )
         _run(solver, model, 1, 1.0 / 300.0)
         info = solver.trimesh_collision_info
@@ -1589,7 +1566,8 @@ def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device) -
             )
         )
         for counts, distances in zip(results[-1][:2], results[-1][2:], strict=True):
-            test.assertEqual(counts[0], 0)
+            if filters:
+                test.assertEqual(counts[0], 0)
             test.assertGreater(counts.max(), 1)
             test.assertGreaterEqual(distances.min(), 0.004)
     for expected, actual in zip(*results, strict=True):
@@ -1804,8 +1782,6 @@ for _name, _function in (
     ("test_attachment_holds_a_particle", test_attachment_holds_a_particle),
     ("test_external_rigid_solver_moves_the_bodies", test_external_rigid_solver_moves_the_bodies),
     ("test_cloth_self_contact", test_cloth_self_contact),
-    ("test_self_contact_detectors", test_self_contact_detectors),
-    ("test_grid_filters_and_capacity", test_grid_filters_and_capacity),
     ("test_frame_equivariance_of_the_deformable_update", test_frame_equivariance_of_the_deformable_update),
     ("test_contact_laws", test_contact_laws),
     ("test_model_change_binds_the_optimizers_again", test_model_change_binds_the_optimizers_again),
@@ -1824,7 +1800,26 @@ add_function_test(
 add_function_test(
     TestSolverNeDO, "test_capture_on_the_cpu_raises", test_capture_on_the_cpu_raises, devices=[torch.device("cpu")]
 )
-add_function_test(TestSolverNeDO, "test_cloth_self_contact_grid", test_cloth_self_contact, detector="nedo")
+add_function_test(
+    TestSolverNeDO,
+    "test_cloth_self_contact_grid",
+    test_cloth_self_contact,
+    devices=get_cuda_test_devices(),
+    detector="nedo",
+)
+add_function_test(
+    TestSolverNeDO, "test_self_contact_detectors", test_self_contact_detectors, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestSolverNeDO, "test_grid_filters_and_capacity", test_grid_filters_and_capacity, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestSolverNeDO,
+    "test_grid_unfiltered_capacity",
+    test_grid_filters_and_capacity,
+    devices=get_cuda_test_devices(),
+    filters=False,
+)
 add_function_test(TestSolverNeDO, "test_grid_capture", test_grid_capture, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(
