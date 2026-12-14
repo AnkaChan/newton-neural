@@ -190,8 +190,11 @@ class NeDONetwork(nn.Module):
         pooled = pooled.index_add_(0, group, hidden) * inv_group_size
         controller = self.scale_head(pooled).float()
         if self.scale_response == "log_reciprocal":
-            magnitude = torch.log1p(torch.log1p(controller.abs()))
-            change = torch.where(controller >= 0, magnitude, -magnitude)
+            # The value of ``abs``, with the derivative of the positive branch at zero: ``abs`` has the derivative
+            # zero there, and the scale head of a new training starts at exactly zero.
+            positive = controller >= 0
+            magnitude = torch.log1p(torch.log1p(torch.where(positive, controller, -controller)))
+            change = torch.where(positive, magnitude, -magnitude)
         else:
             change = 2.0 * torch.tanh(controller / 2.0) - 1.0
         return direction, log_scale + change.to(log_scale.dtype)
