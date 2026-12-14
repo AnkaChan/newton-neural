@@ -5,10 +5,12 @@
 
 The step is the step of ``SolverVBD``: detection, ``_initialize_rigid_bodies``, ``_initialize_particles``,
 ``iterations`` times the two solve methods, the contact force export, ``_finalize_rigid_bodies``,
-``_finalize_particles``. Setup, detection, truncation, the forward step and the velocity update are inherited
-unchanged. One thing differs: the solve of an iteration. ``SolverVBD`` solves one block per node, Gauss-Seidel by
-colour. ``SolverNeDO`` evaluates the forces of all bodies and particles once (``_evaluate_forces``), lets the two
-optimizers compute their updates from those forces, and applies both.
+``_finalize_particles``. The schedule, truncation, forward step and velocity update come from
+``SolverVBD``. The caller can select the NeDO grid for particle self-contact at construction.
+
+``SolverVBD`` solves one block per node, Gauss-Seidel by colour. ``SolverNeDO`` evaluates the forces of all
+bodies and particles once (``_evaluate_forces``), lets the two optimizers compute their updates from those
+forces, and applies both.
 
 Nothing is added to ``Model`` or ``State``. The optimizer histories live on the optimizers.
 """
@@ -30,6 +32,7 @@ from ..core.graph import GraphedWork
 from ..core.precision import Precision
 from ..nedo import kernels as K
 from ..nedo import vbd_access
+from ..nedo.collision import GridDetector
 from ..nedo.deformable import NeDODeformable
 from ..nedo.optimizer import NeDOStateData, NeuralDynamicsOptimizer
 from ..nedo.rigid import NeDORigid
@@ -79,6 +82,9 @@ class SolverNeDO(SolverVBD):
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
         particle_enable_self_contact: Detect and resolve contact between the triangles and edges of the particles.
+        particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"newton"`` for the
+            default Newton triangle mesh BVH or ``"nedo"`` for the NeDO spatial hash grid. This setting is fixed
+            at construction. It has no effect on rigid or body-particle contacts.
         particle_self_contact_margin: Distance at which a self-contact pair starts to interact [m]; the band ``r``
             of that contact. ``None`` uses the default of ``SolverVBD``.
         particle_self_contact_gap: Extra distance for detection only [m]; detection queries margin + gap. ``None``
@@ -130,6 +136,7 @@ class SolverNeDO(SolverVBD):
         contact_penalty: str = "cubic",
         particle_optimizer: NeuralDynamicsOptimizer | None = None,
         particle_enable_self_contact: bool = False,
+        particle_self_contact_detector: str = "newton",
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
         particle_vertex_contact_buffer_size: int = 32,
@@ -155,6 +162,10 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
         if contact_penalty not in CONTACT_PENALTY:
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
+        if particle_self_contact_detector not in ("newton", "nedo"):
+            raise ValueError(
+                f"particle_self_contact_detector must be 'newton' or 'nedo', got {particle_self_contact_detector!r}"
+            )
         if int(model.tendon_count) > 0:
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
@@ -217,6 +228,16 @@ class SolverNeDO(SolverVBD):
             vbd_access.ATTACHMENT_ATTRIBUTES if int(model.attachment_particle_body_count) > 0 else (),
         )
 
+        self._particle_self_contact_detector = particle_self_contact_detector
+        self._grid_detector = None
+        if has_particles and particle_enable_self_contact and particle_self_contact_detector == "nedo":
+            self._grid_detector = GridDetector(
+                model,
+                self.trimesh_collision_info,
+                vbd_access.self_contact_filters(self),
+                particle_edge_parallel_epsilon,
+            )
+
         self._first_iteration = True
         self._data = NeDOStateData()
 
@@ -272,6 +293,7 @@ class SolverNeDO(SolverVBD):
             f"{type(self).__name__}(rigid_optimizer={self.rigid_optimizer!r}, "
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
+            f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
             f"precision={self.precision.value!r}, compiled={self.compiled})"
         )
 
@@ -377,6 +399,30 @@ class SolverNeDO(SolverVBD):
         self._work = GraphedWork(self._advance, self.device, use_cuda_graph=False)
 
     # ------------------------------------------------------------------------------------------------- phases
+    @property
+    def particle_self_contact_detector(self) -> str:
+        """The detector selected at construction for particle self-contact."""
+        return self._particle_self_contact_detector
+
+    def _collision_detection_penetration_free(
+        self, current_state: newton.State, *, reset_reference: bool = True
+    ) -> None:
+        """Run the selected detector at each self-contact checkpoint of SolverVBD."""
+        if self._grid_detector is None:
+            super()._collision_detection_penetration_free(current_state, reset_reference=reset_reference)
+            return
+        if reset_reference:
+            self.pos_prev_collision_detection.assign(current_state.particle_q)
+            self.particle_displacements.zero_()
+        pipeline = self.collision_pipeline
+        if pipeline is None:
+            radius = self._self_contact_query_radius
+            exclusion = self.particle_rest_shape_contact_exclusion_radius
+        else:
+            radius = pipeline.soft_self_contact_margin + pipeline.soft_self_contact_gap
+            exclusion = pipeline.soft_self_contact_rest_shape_exclusion_radius
+        self._grid_detector.detect(current_state.particle_q, radius, exclusion)
+
     def _initialize_rigid_bodies(
         self,
         state_in: newton.State,

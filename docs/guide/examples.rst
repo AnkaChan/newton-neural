@@ -89,8 +89,46 @@ example records one frame into a CUDA graph and replays it.
    * - :github:`nedo_grasp <newton_neural/examples/example_nedo_grasp.py>`
      - A driven gripper closes on a soft tet cube and lifts it.
 
-These examples take Newton's standard example flags only. They have no ``--train-steps``, ``--cache-dir`` or
-``--world-count``.
+The NeDO examples take Newton's standard example flags. They have no ``--train-steps``, ``--cache-dir`` or
+``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``.
+
+Particle self-contact in SolverNeDO
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Self-contact is off by default. When you enable it, the solver uses Newton's triangle mesh detector
+(``"newton"``). To use the spatial hash grid from
+`standalone NeDO <https://github.com/zhojyu/nedo/tree/7fdfb8c074c44d8257089f992e37cb431ed58933/nedo/collision>`_,
+select ``"nedo"`` when you construct the solver. To change detectors, construct a new solver.
+
+.. code-block:: python
+
+   from newton_neural.nedo import SolverNeDO
+
+   solver = SolverNeDO(
+       model,
+       particle_enable_self_contact=True,
+       particle_self_contact_detector="nedo",
+       particle_self_contact_margin=0.005,
+       particle_self_contact_gap=0.005,
+   )
+
+Both detectors find vertex-triangle and edge-edge pairs within the margin plus the gap. Only the margin
+sets the force range. The selection applies to self-contact inside ``solver.step`` with or without a
+solver-owned collision pipeline. Rigid contacts, body-particle contacts and direct calls to the Newton
+pipeline keep their usual detectors.
+
+The grid runs in Warp on CPU and CUDA. It uses Newton's closest points, filters and fixed buffers.
+Newton still builds its mesh acceleration structures at setup. The grid rebuilds at each scheduled
+query. A large primitive increases the cell size for the whole grid and can slow detection.
+If a row overflows, the detectors can keep different pairs because they visit them in different orders.
+Increase ``particle_vertex_contact_buffer_size`` or ``particle_edge_contact_buffer_size`` for dense contact.
+
+Run the same scene with each detector using the following commands.
+
+.. code-block:: console
+
+   $ uv run -m newton_neural.examples nedo_cloth_on_boxes --viewer null --num-frames 180 --test
+   $ uv run -m newton_neural.examples nedo_cloth_on_boxes --self-contact-detector nedo --viewer null --num-frames 180 --test
 
 CLI options
 -----------

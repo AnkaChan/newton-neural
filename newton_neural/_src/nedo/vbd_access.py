@@ -18,6 +18,7 @@ import newton
 import warp as wp
 
 try:
+    from newton._src.geometry.broad_phase_common import binary_search
     from newton._src.geometry.kernels import triangle_closest_point
     from newton._src.geometry.soft_contacts_mesh import _make_soft_contact_filter_data as make_soft_contact_filter_data
     from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled as soft_contact_force_enabled
@@ -71,6 +72,7 @@ class ModelWithoutDistanceJoints:
 
 
 SOLVER_METHODS = (
+    "_collision_detection_penetration_free",
     "_initialize_rigid_bodies",
     "_initialize_particles",
     "_solve_rigid_body_iteration",
@@ -105,6 +107,8 @@ PARTICLE_ATTRIBUTES = (
 
 SELF_CONTACT_ATTRIBUTES = (
     "trimesh_collision_info",
+    "_self_contact_query_radius",
+    "particle_rest_shape_contact_exclusion_radius",
     "particle_self_contact_margin",
     "particle_self_contact_evaluation_kernel_launch_size",
     "_self_contact_edge_edge_parallel_epsilon",
@@ -147,6 +151,21 @@ def _missing(what: str, names: list[str]) -> RuntimeError:
     )
 
 
+def self_contact_filters(solver: newton.solvers.SolverVBD) -> tuple:
+    """Get Newton's sorted topology and external exclusions for the two grid queries."""
+    pipeline = solver.collision_pipeline
+    owner, name = (
+        (solver, "trimesh_collision_detector") if pipeline is None else (pipeline, "_soft_self_contact_detector")
+    )
+    detector = getattr(owner, name, None)
+    if detector is None:
+        raise _missing("detector", [name])
+    return (
+        (detector.vertex_triangle_filtering_list, detector.vertex_triangle_filtering_list_offsets),
+        (detector.edge_filtering_list, detector.edge_filtering_list_offsets),
+    )
+
+
 def require_solver_methods() -> None:
     """Raise ``RuntimeError`` with the Newton version when ``SolverVBD`` lacks a method of :data:`SOLVER_METHODS`."""
     missing = [name for name in SOLVER_METHODS if not callable(getattr(newton.solvers.SolverVBD, name, None))]
@@ -173,6 +192,7 @@ __all__ = [
     "SoftContactFilterData",
     "TriMeshCollisionInfo",
     "average_contact_material",
+    "binary_search",
     "compute_projected_isotropic_friction",
     "contact_surface_point",
     "contact_surface_separation",
@@ -189,6 +209,7 @@ __all__ = [
     "make_soft_contact_filter_data",
     "require_solver_attributes",
     "require_solver_methods",
+    "self_contact_filters",
     "soft_contact_force_enabled",
     "triangle_closest_point",
 ]
