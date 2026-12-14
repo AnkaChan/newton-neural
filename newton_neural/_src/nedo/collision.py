@@ -16,6 +16,8 @@ import warp as wp
 
 from .vbd_access import TriMeshCollisionInfo, binary_search, triangle_closest_point
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _grid_centers_extent(
