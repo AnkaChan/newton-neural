@@ -136,8 +136,8 @@ class BackwardTest(unittest.TestCase):
 class DeployedProposalTest(unittest.TestCase):
     """The training proposal against the kernels that ``NeDORigidTraining`` inherits, on one ``SolverNeDO``."""
 
-    def check(self, scale_scope: str):
-        learned = random_weights(dict(A7, scale_scope=scale_scope)).cuda()
+    def check(self, scale_scope: str, width=192):
+        learned = random_weights(dict(A7, scale_scope=scale_scope, width=width)).cuda()
         newton_model = chain_model()
         solver = SolverNeDO(newton_model, rigid_optimizer=learned, precision="fp32", compile=False)
         self.assertIs(solver.rigid_optimizer, learned)
@@ -205,6 +205,9 @@ class DeployedProposalTest(unittest.TestCase):
     def test_scale_by_world(self):
         self.check("world")
 
+    def test_wide_rigid_proposal(self):
+        self.check("world", width=256)
+
     def test_scale_by_articulation(self):
         self.check("articulation")
 
@@ -214,6 +217,16 @@ class CheckpointTest(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.path = Path(self.folder.name)
+
+    def test_wide_checkpoint_round_trip(self):
+        config = dict(A7, width=256)
+        learned = random_weights(config)
+        path = self.path / "wide.pt"
+        learned.export(path, name="wide", training_step=1)
+        restored = NeDORigidTraining(checkpoint=path)
+        self.assertEqual(restored.training_config, config)
+        self.assertEqual(restored.network.width, 256)
+        torch.testing.assert_close(restored.network.state_dict(), learned.network.state_dict(), rtol=0, atol=0)
 
     def test_export_is_the_conversion_of_the_training_file(self):
         learned = random_weights(A7)

@@ -86,6 +86,7 @@ def training_config(manifest: dict[str, Any]) -> dict[str, Any]:
     settings, metadata = manifest["settings"], manifest.get("metadata", {})
     config = dict(
         conversion._RIGID_REQUIRED,
+        width=settings["width"],
         history_window=settings["history_window"],
         initial_linear_scale=settings["initial_scale"],
         initial_rotational_scale=settings["initial_rotational_scale"],

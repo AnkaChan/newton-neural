@@ -36,8 +36,9 @@ from nedo_rigid.optimizer import NeDORigidTraining
 from nedo_rigid.scenes import HELD_OUT_JOINTS, TRAIN_JOINTS, Pool
 from nedo_rigid.training_graph import UpdateGraph, capture_training_energy
 
+from newton_neural._src.nedo.network import RIGID_WIDTHS
+
 NETWORK = {
-    "width": 192,
     "depth": 1,
     "use_pin_feature": False,
     "vector_size": 6,
@@ -233,6 +234,7 @@ def main():
     )
     parser.add_argument("--save-every", type=int, default=2000)
     parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--width", type=int, choices=RIGID_WIDTHS, default=192)
     parser.add_argument("--scale-scope", choices=("world", "articulation"), default="world")
     parser.add_argument("--step-history", choices=("carry", "clear", "keep-scale", "reset-scale"), default="carry")
     parser.add_argument("--scale-response", choices=("original", "log-reciprocal"), default="original")
@@ -250,6 +252,7 @@ def main():
     torch.manual_seed(seed)
     config = dict(
         NETWORK,
+        width=args.width,
         history_window=args.history_window,
         scale_carry_ratio=args.scale_carry_ratio,
         initial_linear_scale=args.initial_linear_scale,

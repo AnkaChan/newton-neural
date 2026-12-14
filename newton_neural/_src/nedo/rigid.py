@@ -25,14 +25,14 @@ from torch import Tensor
 
 from . import optimizer_kernels as OK
 from .learned import LearnedOptimizer
-from .network import group_sum
+from .network import RIGID_WIDTHS, group_sum
 from .optimizer import NeDOStateData
 
 if TYPE_CHECKING:
     from ..solvers.solver_nedo import SolverNeDO
 
 _SETTINGS = {
-    "width": (192,),
+    "width": RIGID_WIDTHS,
     "vector_size": (6,),
     "scale_size": (2,),
     "depth": (1,),
