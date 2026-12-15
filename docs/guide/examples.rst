@@ -92,6 +92,56 @@ example records one frame into a CUDA graph and replays it.
 The NeDO examples take Newton's standard example flags. They have no ``--train-steps``, ``--cache-dir`` or
 ``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``.
 
+T-shirt teleoperation with NeDO
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``nedo_cloth_teleop`` uses the packaged deformable optimizer, CUDA graphs and the Triton
+``spatial_hashing`` detector. The front and back panels share vertices along the sides,
+underarms and shoulders. The neck, cuffs and bottom stay open. The example uses its own
+OpenGL 3.3 viewer. Use a CUDA GPU and install the examples extra for rendering.
+
+.. code-block:: console
+
+    uv run --extra examples -m newton_neural.examples nedo_cloth_teleop
+    uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --playback
+
+Click the shirt with the left or right mouse button to close one hand. The amber and
+turquoise rings mark the held patches. Release the button to keep holding. Click again
+with the same button to open that hand. Drag with that button to move across the table.
+Shift-drag vertically to lift or lower. The wheel changes the height of the last selected
+hand. Hold Ctrl during a drag to move both hands together. Use the arrow keys to orbit.
+
+Try grasping both shoulders. Lift with Ctrl and Shift, then drag away from you while
+lowering the shirt. Press Space to release both hands. Grasp the bottom corners and
+carry the hem over the chest. Press R to restore the crumple, P to restart playback,
+Space to stop playback and release, or Esc to quit.
+
+For a repeatable start, ``nedo_shirt_start.npy`` stores 1,234 XYZ positions in metres
+in mesh order. The shirt was dropped hem first with a wavy cross section and simulated
+for 1.2 seconds. Reset restores those positions, zeroes velocity and clears solver history.
+Playback uses shoulder and hem landmarks and drives the same velocity targets as the mouse.
+The cloth responds to the solver at each step. GPU reductions can change individual wrinkles.
+
+Each grip acts on particles within 31 mm of the pick, so it can catch multiple layers.
+The hands impose a velocity target capped at 1 m/s. They do not model rigid fingers or slip.
+The fabric settings approximate cotton jersey. ``--drag 4`` damps free particle velocity at
+4 per second in addition to membrane, bending and contact damping. Use ``--drag 0`` to
+remove this extra damping. One subdivision pass smooths the display mesh only.
+
+Playback lasts nine simulated seconds at 240 Hz, with six steps per frame. Use
+``--headless`` for paced 1280 by 720 EGL rendering. Add ``--benchmark`` for unpaced
+throughput. Both modes time synchronized frames after warm-up and check the lift, spread,
+fold, stretch and table clearance. Set ``EGL_DEVICE_ID`` if EGL numbers GPUs differently.
+Use a separate run to save H.264 video, PNG images and a NumPy trajectory in metres. The null
+viewer runs simulation checks without OpenGL.
+
+.. code-block:: console
+
+    uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --headless
+    uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --headless --benchmark
+    uv run --extra examples --with imageio-ffmpeg -m newton_neural.examples nedo_cloth_teleop --headless --video shirt.mp4 --evidence data/shirt
+    uv run -m newton_neural.examples nedo_cloth_teleop --viewer null --test
+
 Particle self-contact in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

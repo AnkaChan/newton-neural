@@ -29,6 +29,7 @@ OPTIONS = {
     "nedo_box_stack": {"num-frames": 180},
     "nedo_chain_on_ground": {"num-frames": 180},
     "nedo_cloth_hang": {"num-frames": 120},
+    "nedo_cloth_teleop": {},
     "nedo_cloth_sphere": {"num-frames": 180},
     "nedo_tet_drop": {"num-frames": 300},
     "nedo_cloth_on_boxes": {"num-frames": 180},
