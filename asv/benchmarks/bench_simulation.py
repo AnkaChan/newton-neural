@@ -104,7 +104,7 @@ class ContactInputSetSensing:
 class SolverNeDOSelfContact:
     """Compare one query and a ten-iteration step on the same two cloth layers in contact."""
 
-    params = (("newton", "spatial_hashing"),)
+    params = (("bvh", "spatial_hashing"),)
     param_names = ("detector",)
     number = 80
     repeat = 7

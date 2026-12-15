@@ -95,11 +95,11 @@ The NeDO examples take Newton's standard example flags. They have no ``--train-s
 Particle self-contact in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Self-contact is off by default. When you enable it, the solver uses Newton's triangle mesh detector
-(``"newton"``). To use the spatial hash grid from
+Self-contact is off by default. When you enable it, the solver uses Newton's triangle mesh BVH
+(``"bvh"``). To use the spatial hash grid from
 `standalone NeDO <https://github.com/zhojyu/nedo/tree/7fdfb8c074c44d8257089f992e37cb431ed58933/nedo/collision>`_,
 select ``"spatial_hashing"`` when you construct the solver. The grid requires a particle triangle mesh, CUDA and Triton.
-The locked Linux environment includes Triton with PyTorch. Use ``"newton"`` on CPU. To change
+The locked Linux environment includes Triton with PyTorch. Use ``"bvh"`` on CPU. To change
 detectors, construct a new solver.
 
 .. code-block:: python

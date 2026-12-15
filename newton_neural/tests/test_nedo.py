@@ -808,8 +808,9 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
         SolverNeDO(model, initialization="somewhere")
     with test.assertRaisesRegex(ValueError, "contact_penalty"):
         SolverNeDO(model, contact_penalty="linear")
-    with test.assertRaisesRegex(ValueError, "particle_self_contact_detector.*newton.*spatial_hashing"):
-        SolverNeDO(model, particle_self_contact_detector="nedo")
+    for invalid in ("newton", "nedo"):
+        with test.assertRaisesRegex(ValueError, "particle_self_contact_detector.*bvh.*spatial_hashing"):
+            SolverNeDO(model, particle_self_contact_detector=invalid)
     if device.type == "cpu":
         with test.assertRaisesRegex(ValueError, "requires CUDA"):
             SolverNeDO(
@@ -836,7 +837,7 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
     model.tendon_count = 0
     solver = SolverNeDO(model, particle_optimizer=NeDODeformable())  # the model has no particle
     test.assertIsNone(solver.particle_optimizer)
-    test.assertEqual(solver.particle_self_contact_detector, "newton")
+    test.assertEqual(solver.particle_self_contact_detector, "bvh")
     with test.assertRaises(AttributeError):
         solver.particle_self_contact_detector = "spatial_hashing"
     test.assertIn("NeDORigid(checkpoint='nedo_rigid.pt'", repr(solver))
@@ -1435,7 +1436,7 @@ def test_external_rigid_solver_moves_the_bodies(test: TestSolverNeDO, device: to
     test.assertLess(float(s0.particle_q.numpy()[:, 2].max()), float(model.particle_q.numpy()[:, 2].max()))
 
 
-def test_cloth_self_contact(test: TestSolverNeDO, device: torch.device, detector: str = "newton") -> None:
+def test_cloth_self_contact(test: TestSolverNeDO, device: torch.device, detector: str = "bvh") -> None:
     """Two layers of one cloth that fall onto each other stay apart: self-contact carries the upper layer."""
     model = layered_cloth_model(device, 0.02)
     lower = model.particle_count // 2
@@ -1469,7 +1470,7 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
     for owned, copies in ((False, 1), (True, 2)):
         model = layered_cloth_model(device, 0.003, copies)
         results = []
-        for detector in ("newton", "spatial_hashing"):
+        for detector in ("bvh", "spatial_hashing"):
             solver = SolverNeDO(
                 model,
                 iterations=1,
@@ -1540,7 +1541,7 @@ def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device, f
     """Check the raw counts and distances even when the per-primitive rows overflow."""
     model = layered_cloth_model(device, 0.003)
     results = []
-    for detector in ("newton", "spatial_hashing"):
+    for detector in ("bvh", "spatial_hashing"):
         solver = SolverNeDO(
             model,
             iterations=1,

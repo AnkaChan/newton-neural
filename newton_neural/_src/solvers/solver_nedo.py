@@ -82,7 +82,7 @@ class SolverNeDO(SolverVBD):
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
         particle_enable_self_contact: Detect and resolve contact between the triangles and edges of the particles.
-        particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"newton"`` for the
+        particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"bvh"`` for the
             default Newton triangle mesh BVH or ``"spatial_hashing"`` for the Triton grid from standalone NeDO
             on CUDA. This setting is fixed at construction. It has no effect on rigid or body-particle contacts.
         particle_self_contact_margin: Distance at which a self-contact pair starts to interact [m]; the band ``r``
@@ -136,7 +136,7 @@ class SolverNeDO(SolverVBD):
         contact_penalty: str = "cubic",
         particle_optimizer: NeuralDynamicsOptimizer | None = None,
         particle_enable_self_contact: bool = False,
-        particle_self_contact_detector: str = "newton",
+        particle_self_contact_detector: str = "bvh",
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
         particle_vertex_contact_buffer_size: int = 32,
@@ -162,9 +162,9 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
         if contact_penalty not in CONTACT_PENALTY:
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
-        if particle_self_contact_detector not in ("newton", "spatial_hashing"):
+        if particle_self_contact_detector not in ("bvh", "spatial_hashing"):
             raise ValueError(
-                "particle_self_contact_detector must be 'newton' or 'spatial_hashing', "
+                "particle_self_contact_detector must be 'bvh' or 'spatial_hashing', "
                 f"got {particle_self_contact_detector!r}"
             )
         use_grid = (
@@ -174,7 +174,7 @@ class SolverNeDO(SolverVBD):
         )
         if use_grid:
             if not model.device.is_cuda:
-                raise ValueError('particle_self_contact_detector="spatial_hashing" requires CUDA. Use "newton" on CPU.')
+                raise ValueError('particle_self_contact_detector="spatial_hashing" requires CUDA. Use "bvh" on CPU.')
             # SolverVBD builds a triangle BVH during setup, even when the grid will handle queries.
             if not model.tri_count:
                 raise ValueError('particle_self_contact_detector="spatial_hashing" requires a particle triangle mesh.')
