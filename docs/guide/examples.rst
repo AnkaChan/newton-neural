@@ -132,8 +132,12 @@ Playback lasts nine simulated seconds at 240 Hz, with six steps per frame. Use
 ``--headless`` for paced 1280 by 720 EGL rendering. Add ``--benchmark`` for unpaced
 throughput. Both modes time synchronized frames after warm-up and check the lift, spread,
 fold, stretch and table clearance. Set ``EGL_DEVICE_ID`` if EGL numbers GPUs differently.
-Use a separate run to save H.264 video, PNG images and a NumPy trajectory in metres. The null
-viewer runs simulation checks without OpenGL.
+The upper right counter shows the measured frame rate over the last ten completed
+frame intervals, including pacing. It appears once all ten intervals are available. Video and still export
+redraw the recorded positions and counter values after timing ends. This keeps encoding
+out of the measurements. The video plays at a fixed 40 FPS. Use ``--evidence`` to save
+PNG images, a NumPy trajectory in metres and the intervals and counter values in
+``frame-times.csv``. The null viewer runs simulation checks without OpenGL.
 
 .. code-block:: console
 

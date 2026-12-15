@@ -16,6 +16,7 @@ Runs:
 import argparse
 import os
 import time
+from collections import deque
 from pathlib import Path
 
 import newton
@@ -263,6 +264,38 @@ def check_motion(trajectory, shirt):
         raise ValueError("Check table contact, lift, spread, fold or stretch")
 
 
+def export_replay(view, args, positions, hands, rates):
+    """Redraw the measured frames for export so that file I/O never affects the live counter."""
+    import pyglet  # noqa: PLC0415 - Only the viewer needs pyglet.
+
+    width, height = view.window.get_framebuffer_size()
+    writer = None
+    if args.video:
+        import imageio_ffmpeg  # noqa: PLC0415 - Only needed for recording.
+
+        writer = imageio_ffmpeg.write_frames(
+            str(args.video), (width, height), fps=FPS, pix_fmt_in="rgba", quality=8, codec="libx264"
+        )
+        writer.send(None)
+    try:
+        for frame, rate in enumerate(rates):
+            save_still = args.evidence and frame in STILLS
+            if writer or save_still:
+                view.window.dispatch_events()
+                if view.window.has_exit:
+                    break
+                view.draw(positions[frame], hands[frame], frame, rate)
+                pixels = pyglet.image.get_buffer_manager().get_color_buffer().get_image_data()
+                if writer:
+                    writer.send(pixels.get_bytes("RGBA", -4 * width))
+                if save_still:
+                    pixels.save(str(args.evidence / f"frame-{frame:03}.png"))
+                view.present()
+    finally:
+        if writer:
+            writer.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda:0", help="CUDA device for NeDO.")
@@ -322,19 +355,14 @@ def main():
     )
     if args.evidence:
         args.evidence.mkdir(exist_ok=True, parents=True)
-    writer = None
-    if args.video:
-        import imageio_ffmpeg  # noqa: PLC0415 - Only needed for recording.
-
-        writer = imageio_ffmpeg.write_frames(
-            str(args.video), (WIDTH, HEIGHT), fps=FPS, pix_fmt_in="rgba", quality=8, codec="libx264"
-        )
-        writer.send(None)
     try:
         # Warm the driver, text and shadow passes before measuring.
-        view.draw(shirt, 0)
+        view.draw(shirt.q, shirt.ids, 0, None)
         view.present()
         sim, render, positions, intervals = [], [], [], []
+        hands, rates = [], []
+        # Count completed presentation intervals. Exclude warm-up and the first partial interval.
+        timestamps = deque(maxlen=11)
         previous = deadline = time.perf_counter()
         while not view.window.has_exit:
             start = time.perf_counter()
@@ -346,22 +374,22 @@ def main():
                 shirt.playback(frame)
             shirt.advance()
             stepped = time.perf_counter()
-            view.draw(shirt, frame)
-            save_still = args.evidence and frame in STILLS
-            if writer or save_still:
-                pixels = pyglet.image.get_buffer_manager().get_color_buffer().get_image_data()
-                if writer:
-                    writer.send(pixels.get_bytes("RGBA", -4 * WIDTH))
-                if save_still:
-                    pixels.save(str(args.evidence / f"frame-{frame:03}.png"))
+            rate = None
+            if len(timestamps) == timestamps.maxlen:
+                rate = (len(timestamps) - 1) / (timestamps[-1] - timestamps[0])
+            view.draw(shirt.q, shirt.ids, frame, rate)
             view.present()
             end = time.perf_counter()
+            timestamps.append(end)
             if once:
                 intervals.append(end - previous)
                 previous = end
                 sim.append(stepped - start)
                 render.append(end - stepped)
                 positions.append(shirt.q)
+                if args.video or args.evidence:
+                    hands.append(shirt.ids.copy())
+                    rates.append(rate)
             if frame is not None:
                 if frame == FRAMES - 1:
                     if once:
@@ -369,7 +397,7 @@ def main():
                     view.frame = None
                 else:
                     view.frame += 1
-            if not (args.benchmark or args.video or args.evidence):
+            if not args.benchmark:
                 deadline += 1 / FPS
                 time.sleep(max(deadline - end, 0))
                 deadline = max(deadline, end)
@@ -377,14 +405,18 @@ def main():
             trajectory = np.array(positions)
             if args.evidence:
                 np.save(args.evidence / "trajectory.npy", trajectory)
-            if args.video or args.evidence:
-                print("Capture includes file I/O. Use --benchmark for timing.")
-            else:
-                report(sim, render, intervals)
+                np.savetxt(
+                    args.evidence / "frame-times.csv",
+                    np.column_stack((intervals, np.asarray(rates, dtype=float))),
+                    delimiter=",",
+                    header="interval_seconds,displayed_fps",
+                    comments="",
+                )
+            report(sim, render, intervals)
             check_motion(trajectory, shirt)
+            if args.video or args.evidence:
+                export_replay(view, args, trajectory, hands, rates)
     finally:
-        if writer:
-            writer.close()
         view.window.close()
 
 

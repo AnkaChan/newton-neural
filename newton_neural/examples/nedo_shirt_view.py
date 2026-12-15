@@ -179,6 +179,9 @@ class View:
             pyglet.shapes.Arc(0, 0, radius=11, thickness=3, color=color) for color in ((255, 173, 68), (88, 242, 219))
         ]
         self.status = pyglet.text.Label("", x=32, y=HEIGHT - 44, font_size=15, color=(42, 48, 48, 255), weight="bold")
+        self.rate = pyglet.text.Label(
+            "", x=WIDTH - 32, y=HEIGHT - 46, anchor_x="right", font_size=20, weight="bold", color=(24, 64, 69, 255)
+        )
         self.hint = pyglet.text.Label("", x=32, y=26, font_size=11, color=(55, 56, 52, 255))
 
     def aim(self, yaw, pitch):
@@ -190,8 +193,8 @@ class View:
             [[2.16], [2.16 * WIDTH / HEIGHT], [1.0]]
         )
 
-    def draw(self, shirt, frame):
-        q = self.surface.refine(shirt.q)
+    def draw(self, positions, hands, frame, measured_fps):
+        q = self.surface.refine(positions)
         a, b, c = q[self.surface.faces.T]
         normals = np.cross(b - a, c - a)
         ids = self.surface.ids
@@ -218,9 +221,9 @@ class View:
             gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
         gl.glDisable(gl.GL_DEPTH_TEST)
         for h, ring in enumerate(self.rings):
-            held = shirt.ids == h
+            held = hands == h
             if held.any():
-                xy = self.project(shirt.q[held].mean(axis=0))[:2]
+                xy = self.project(positions[held].mean(axis=0))[:2]
                 ring.position = tuple(xy)
                 ring.draw()
         if frame is None:
@@ -245,6 +248,8 @@ class View:
             hint = f"Playback     {frame / self.fps:04.1f} s"
         self.status.text = f"NeDO    /    {phase}"
         self.hint.text = hint
+        self.rate.text = f"{measured_fps:.1f} FPS" if measured_fps is not None else "-- FPS"
+        self.rate.draw()
         self.status.draw()
         self.hint.draw()
 
