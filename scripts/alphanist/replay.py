@@ -47,7 +47,7 @@ for package in sorted((LAB / "source").iterdir()):
 
 import gymnasium as gym
 from benchmark import measure
-from embodied import DirectSolver, EmbodiedOptimizer
+from embodied import DEFAULT_LATENT_SIZE, DirectSolver, EmbodiedOptimizer
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.utils import configclass, to_dict
 from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
@@ -71,7 +71,7 @@ class ReducedSolver(MJWarpSolver):
             kwargs["separate_worlds"] = True
         with torch.random.fork_rng(devices=[model.device.ordinal]):
             optimizer = (
-                EmbodiedOptimizer(args.embodied, args.nedo_checkpoint)
+                EmbodiedOptimizer(args.embodied, args.nedo_checkpoint, latent_size=args.latent_size)
                 if args.embodied
                 else build_optimizer(
                     args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights
@@ -92,6 +92,7 @@ parser.add_argument("--solver", choices=["mjwarp", "nedo"], default="nedo")
 parser.add_argument("--comparison", choices=["pipelines"], default="pipelines")
 parser.add_argument("--nedo-checkpoint", type=Path)
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
+parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
 parser.add_argument("--embodied", choices=("plain", "inertia"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
 parser.add_argument(
@@ -118,7 +119,11 @@ add_launcher_args(parser)
 args, overrides = setup_preset_cli(parser)
 if workers > 1 and not (args.embodied and args.train_updates):
     parser.error("Use torchrun only for embodied training")
+if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
+    parser.error("--latent-size requires --embodied and a positive width")
 if args.embodied:
+    if args.latent_size is None:
+        args.latent_size = DEFAULT_LATENT_SIZE
     if (
         args.scale_scope != "embodiment"
         or args.root_weights == "shared"

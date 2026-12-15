@@ -14,7 +14,7 @@ from torch.nn import functional as F
 from newton_neural.nedo import NeDOReduced, NeuralReducedOptimizer
 
 OWNERS = ("table", "board", "franka", "fixture", "held")
-LAYOUT = (64, 96, 256, 96, 16)
+DEFAULT_LATENT_SIZE = 96
 
 
 def inertia_features(mass, com, principal, quaternion):
@@ -56,13 +56,13 @@ class OwnerLinear(nn.Module):
 
 
 class OwnerNorm(nn.Module):
-    def __init__(self):
+    def __init__(self, width):
         super().__init__()
-        self.gain = nn.Parameter(torch.ones(len(OWNERS), 1, 96))
+        self.gain = nn.Parameter(torch.ones(len(OWNERS), 1, width))
         self.bias = nn.Parameter(torch.zeros_like(self.gain))
 
     def forward(self, x):
-        return F.layer_norm(x, (96,)) * self.gain + self.bias
+        return F.layer_norm(x, (self.gain.shape[-1],)) * self.gain + self.bias
 
 
 class DenseOwners(nn.Module):
@@ -70,15 +70,16 @@ class DenseOwners(nn.Module):
 
     root_weights = "separate"
 
-    def __init__(self, mode):
+    def __init__(self, mode, width):
         super().__init__()
-        self.metadata = {"version": 2, "owners": OWNERS, "layout": LAYOUT, "embodied": mode, "step_rule": "direct"}
-        self.encoder = OwnerLinear(64, 96)
-        self.norm = OwnerNorm()
-        self.up = OwnerLinear(96, 256)
-        self.down = OwnerLinear(256, 96)
-        self.output_norm = OwnerNorm()
-        self.decoder = OwnerLinear(96, 16, zero=True)
+        layout = (64, width, 256, width, 16)
+        self.metadata = {"version": 2, "owners": OWNERS, "layout": layout, "embodied": mode, "step_rule": "direct"}
+        self.encoder = OwnerLinear(64, width)
+        self.norm = OwnerNorm(width)
+        self.up = OwnerLinear(width, 256)
+        self.down = OwnerLinear(256, width)
+        self.output_norm = OwnerNorm(width)
+        self.decoder = OwnerLinear(width, 16, zero=True)
 
     def forward(self, features):
         x = F.silu(self.encoder(features))
@@ -89,20 +90,22 @@ class DenseOwners(nn.Module):
 class FixedOwner(NeuralReducedOptimizer):
     """The batch executor handles forward and commit for these separate state slices."""
 
-    def __init__(self, name):
-        super().__init__(["hinge"] * 7 + ["slide"] * 2 if name == "franka" else ["free"], width=96)
+    def __init__(self, name, width):
+        super().__init__(["hinge"] * 7 + ["slide"] * 2 if name == "franka" else ["free"], width=width)
         self.name = name
 
 
 class EmbodiedOptimizer(NeDOReduced):
     """Gather all tangent features into five rows, then scatter proposals in native DOF order."""
 
-    def __init__(self, mode, checkpoint=None):
+    def __init__(self, mode, checkpoint=None, *, latent_size=DEFAULT_LATENT_SIZE):
+        if latent_size < 1:
+            raise ValueError("Expected a positive latent size")
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(394327)
-            super().__init__([FixedOwner(name) for name in OWNERS])
+            super().__init__([FixedOwner(name, latent_size) for name in OWNERS])
             del self.scales  # Both independent scales are channels of the batched decoder.
-            self.weights = DenseOwners(mode)
+            self.weights = DenseOwners(mode, latent_size)
         self.inertia = mode == "inertia"
         if checkpoint:
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)

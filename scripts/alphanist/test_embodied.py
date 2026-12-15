@@ -6,6 +6,8 @@
 import math
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed as dist
@@ -24,6 +26,25 @@ class TestEmbodied(unittest.TestCase):
             torch.tensor([[math.cos(half), 0.0, 0.0, math.sin(half)]]),
         )
         torch.testing.assert_close(actual.sinh(), torch.tensor([[2.0, 1.0, -1.0, 0.0, 2.0, 2.0, 4.0, -1.0, 0.0, 0.0]]))
+
+    def test_latent_size(self):
+        for width in (64, 96, 128):
+            with self.subTest(width=width), TemporaryDirectory() as root:
+                optimizer = EmbodiedOptimizer("plain", latent_size=width)
+                weights = optimizer.weights
+                self.assertEqual(weights.metadata["layout"], (64, width, 256, width, 16))
+                self.assertTrue(all(e.width == width for e in optimizer.embodiments))
+                self.assertEqual(weights.up.weight.shape, (5, 256, width))
+                self.assertEqual(weights.down.weight.shape, (5, width, 256))
+                self.assertEqual(weights(torch.randn(5, 7, 64)).shape, (5, 7, 16))
+                if width == 96:
+                    torch.testing.assert_close(weights.state_dict(), EmbodiedOptimizer("plain").weights.state_dict())
+                path = Path(root) / "checkpoint.pt"
+                torch.save({**weights.metadata, "network": weights.state_dict()}, path)
+                loaded = EmbodiedOptimizer("plain", path, latent_size=width)
+                torch.testing.assert_close(loaded.weights.state_dict(), weights.state_dict())
+                with self.assertRaisesRegex(ValueError, "layout"):
+                    EmbodiedOptimizer("plain", path, latent_size=width + 1)
 
     def test_owner_isolation(self):
         w = EmbodiedOptimizer("plain").weights
@@ -59,17 +80,18 @@ class TestEmbodied(unittest.TestCase):
         try:
             n = dist.get_world_size()
             torch.manual_seed(394327)
-            net = EmbodiedOptimizer("inertia").weights.cuda()
-            torch.nn.init.normal_(net.decoder.weight, std=0.1)
-            x = torch.randn(5, n * 256, 64, device="cuda")
-            net(x).square().mean().backward()
-            ref = torch.nn.utils.parameters_to_vector([p.grad for p in net.parameters()])
-            net.zero_grad(set_to_none=True)
-            net(x.chunk(n, dim=1)[dist.get_rank()]).square().mean().backward()
-            average_gradients(net)
-            result = torch.nn.utils.parameters_to_vector([p.grad for p in net.parameters()])
-            torch.testing.assert_close(ref, result, atol=1e-7, rtol=1e-5)
-            print("Global gradient max absolute error", (ref - result).abs().max().item())
+            for width in (64, 96, 128):
+                net = EmbodiedOptimizer("inertia", latent_size=width).weights.cuda()
+                torch.nn.init.normal_(net.decoder.weight, std=0.1)
+                x = torch.randn(5, n * 256, 64, device="cuda")
+                net(x).square().mean().backward()
+                ref = torch.nn.utils.parameters_to_vector([p.grad for p in net.parameters()])
+                net.zero_grad(set_to_none=True)
+                net(x.chunk(n, dim=1)[dist.get_rank()]).square().mean().backward()
+                average_gradients(net)
+                result = torch.nn.utils.parameters_to_vector([p.grad for p in net.parameters()])
+                torch.testing.assert_close(ref, result, atol=1e-7, rtol=1e-5)
+                print(width, "Global gradient max absolute error", (ref - result).abs().max().item())
         finally:
             dist.destroy_process_group()
 
