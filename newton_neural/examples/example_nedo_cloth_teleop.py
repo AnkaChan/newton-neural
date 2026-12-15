@@ -5,7 +5,7 @@
 
 Success criteria:
 - The grippers spread the crumpled shirt, turn both cuffs inward and fold the hem.
-- The folded shirt stays under 30 cm wide and 28 cm deep after release.
+- The folded shirt stays under 30 cm wide and 28 cm deep. Both shoulders finish within 2 cm of the hem along the table.
 - Resting vibration stays below 0.15 mm RMS per video frame. Final drift stays below 5 mm RMS in half a second.
 - The shirt stays above the table and the edge lengths stay below 1.5 times their rest lengths.
 
@@ -87,8 +87,8 @@ HALF_SPAN = 0.049
 FOLD = (
     (218, HALF_SPAN, 0.259, 0.127),
     (248, HALF_SPAN, 0.158, 0.158),
-    (280, HALF_SPAN, 0.05, 0.10),
-    (298, HALF_SPAN, -0.02, 0.065),
+    (280, HALF_SPAN, 0.026, 0.10),
+    (298, HALF_SPAN, -0.046, 0.047),
 )
 
 
@@ -199,6 +199,7 @@ class Shirt:
         self.joints = np.zeros((2, 9), np.float32)
         self.joints[:, 6] = 1
         self.closing = [False, False]
+        self.at_hem = [False, False]
         self.age = [0, 0]
         self.yaw = np.zeros(2)
         self.departure = np.zeros_like(self.joints)
@@ -221,6 +222,7 @@ class Shirt:
         self.joints[:, :3] = PARK
         self.joints[:, 7:] = OPEN
         self.closing[:] = [False, False]
+        self.at_hem[:] = [False, False]
         self.age[:] = [SIM_HZ, SIM_HZ]
         self.next.joint_q.assign(self.joints.ravel())
         newton.eval_fk(self.solver.model, self.next.joint_q, self.next.joint_qd, self.state)
@@ -246,12 +248,13 @@ class Shirt:
         self.state.particle_qd.zero_()
         self.q = self.start.copy()
 
-    def grip(self, h, point, half_yaw=0.0):
+    def grip(self, h, point, half_yaw=0.0, *, at_hem=False):
         """Command a wrist target and let contact determine which layers move."""
         self.departure[h] = self.joints[h]
         self.age[h] = 0
         self.yaw[h] = half_yaw
         self.closing[h] = point is not None
+        self.at_hem[h] = at_hem
         if point is not None:
             self.goals[h] = point
             self.pick[h] = point
@@ -278,11 +281,20 @@ class Shirt:
             pose[5:7] = [np.sin(angle), np.cos(angle)]
             if not closing:
                 if t <= 34:
-                    pose[7:] = gap + (RELEASE - gap) * ease(t / 4) + (OPEN - RELEASE) * ease((t - 16) / 14)
+                    # At the hem, open wider and slide clear of the top layer before lifting away.
+                    opening = 0.034 if self.at_hem[h] else RELEASE
+                    delay = 2 if self.at_hem[h] else 0
+                    pose[7:] = gap + (opening - gap) * ease(t / 4) + (OPEN - opening) * ease((t - 16) / 14)
                     pose[:3] = start + (PARK[h] - start) * ease((t - 16) / 18)
+                    if self.at_hem[h]:
+                        pose[1] -= 0.036 * ease(t / 13) * ease((33 - t) / 15)
                     # Clear the garment before traversing.
                     high = max(start[2], PARK[h, 2])
-                    pose[2] = start[2] + (high - start[2]) * ease(t / 16) + (PARK[h, 2] - high) * ease((t - 16) / 18)
+                    pose[2] = (
+                        start[2]
+                        + (high - start[2]) * ease((t - delay) / (16 - delay))
+                        + (PARK[h, 2] - high) * ease((t - 16) / 18)
+                    )
                 continue
             pick = self.pick[h]
             if t < APPROACH:
@@ -300,7 +312,7 @@ class Shirt:
         wp.capture_launch(self.graph)
         self.q = self.state.particle_q.numpy()
 
-    def release(self):
+    def release(self, *, at_hem=False):
         if self.pressing:
             self.pressing = False
             for h in range(2):
@@ -308,7 +320,7 @@ class Shirt:
             return
         for h in range(2):
             if self.closing[h]:
-                self.grip(h, None)
+                self.grip(h, None, at_hem=at_hem)
 
     def smooth(self, t):
         """Press the stack with open fingers, spread them and lift away."""
@@ -320,10 +332,10 @@ class Shirt:
         for h, pose in enumerate(self.joints):
             pose[5:7] = [np.sin(yaw), np.cos(yaw)]
             x = 0.024 + (2 * h - 1) * (HALF_SPAN + 0.010 * pull)
-            y = 0.068 - 0.054 * pull
+            y = 0.056 - 0.048 * pull
             pose[0] = PARK[h, 0] + (x - PARK[h, 0]) * move
             pose[1] = PARK[h, 1] + (y - PARK[h, 1]) * move
-            pose[2] = PARK[h, 2] + (0.040 - PARK[h, 2]) * press
+            pose[2] = PARK[h, 2] + (0.043 - PARK[h, 2]) * press
             pose[7:] = OPEN + (0.024 + 0.010 * pull - OPEN) * move
 
     def playback(self, k):
@@ -351,7 +363,7 @@ class Shirt:
                         inset = 0.005 if h == 0 else 0.009
                         self.grip(h, [x, self.q[i, 1] - inset, 0.005], np.pi / 4)
             if t == duration:
-                self.release()
+                self.release(at_hem=start == 696)
             if not 0 <= t < duration:
                 continue
             if t == 0:
@@ -421,6 +433,15 @@ def check_motion(trajectory, shirt):
         x = trajectory[:, cuff, 0]
         if sign * (x[spread].mean() - x[frame].mean()) < 0.10 or abs(x[-1].mean()) > 0.14:
             raise ValueError("A sleeve did not fold inward or the fold reopened")
+    # Measure each half separately so a skewed fold cannot pass by averaging the two sides.
+    shoulder = (shirt.rest[:, 1] > 0.19) & (np.abs(shirt.rest[:, 0]) <= 0.16)
+    hem = shirt.rest[:, 1] < -0.199
+    for side in (-1, 1):
+        half = side * shirt.rest[:, 0] > 0
+        gap = trajectory[-1, shoulder & half, 1].mean() - trajectory[-1, hem & half, 1].mean()
+        print(f"Shoulder to hem offset on side {side:+d} after release: {gap * 1000:.1f} mm")
+        if abs(gap) > 0.020:
+            raise ValueError("Shoulders and hem did not line up after release")
     # Also check every step so oscillations cannot hide between video samples.
     for settling, hold in enumerate((trajectory[SIM_HZ : 2 * SIM_HZ], trajectory[-SIM_HZ // 2 :])):
         if settling:

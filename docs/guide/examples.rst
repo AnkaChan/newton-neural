@@ -116,7 +116,8 @@ Hold Ctrl while dragging to move both. Use the arrow keys to orbit.
 Press P to replay the sequence. After two seconds, the grippers reach for the
 shoulders, lift the shirt and spread it on the table. They fold each side inward
 by grasping a sleeve and the adjacent hem corner. Then they turn the hands and
-fold the shoulders toward the hem. They press and smooth the stack with open fingers.
+fold the shoulders toward the hem. They open the fingers and slide them toward
+the hem as they lift away. A final pass smooths the stack with open fingers.
 Press Space to stop and release both grippers, R to reset or Esc to quit.
 
 The shirt has 4,854 particles and 9,536 triangles on a nominal 8 mm grid. To create
@@ -132,7 +133,7 @@ The archive ``panda_hand.zip`` contains the hand model, meshes, README and licen
 The example loads the visual meshes, joint axes, limits and primitive collision shapes
 from ``mjx_hand.xml``. It rounds the contact edges of the finger pads. Newton computes
 forward kinematics for both hands. The wrist and slider trajectories are prescribed.
-The fingers close from 23 to 0.5 mm from the centre. They open to 34 mm for smoothing.
+The fingers close from 23 to 0.5 mm from the centre. They open to 34 mm at the hem.
 NeDO computes normal forces and friction against the cloth. No attachment holds
 the fabric. The pad friction parameter is 2.6. The example omits arm and actuator dynamics, force
 feedback and gripper-to-gripper contact. The null viewer test checks for fabric between both sets of pads during
@@ -156,6 +157,8 @@ Playback lasts 24 simulated seconds. The viewer draws every 1/240 second step at
 1920 by 1080 with VSync off. It runs as fast as the hardware allows, so wall time can
 differ from simulation time. Use ``--headless`` for EGL or ``--benchmark`` to run a single
 measured replay in a window. Both check lift, spread, the three folds, stretch and table clearance.
+After release the example compares the mean positions of the shoulder and hem
+along the length of the shirt. The offset must stay within 20 mm on each side.
 From 1 to 2 seconds and during the final half second of playback, the checks limit
 root mean square displacement to 0.05 mm per simulation step and 0.15 mm per video frame.
 For the final video frames, the check removes each particle's linear drift to
