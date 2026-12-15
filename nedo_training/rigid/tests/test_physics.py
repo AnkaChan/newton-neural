@@ -15,9 +15,11 @@ import warp as wp
 from nedo_rigid import NeDORigidTraining
 from nedo_rigid.assets import AssetPool, Source
 from nedo_rigid.contact import NewtonCollider
-from nedo_rigid.energy import StepContext, energy_terms
+from nedo_rigid.energy import StepContext, dof_coordinates, energy_terms, joint_coordinates
+from nedo_rigid.lie import quat_exp, quat_mul
 from nedo_rigid.model import from_newton, newton_poses
 from nedo_rigid.scenes import JointSpec, WorldSpec, build_model, chain_poses
+from nedo_rigid.solver import RigidSim
 from nedo_rigid.turn import Turn
 
 
@@ -170,3 +172,63 @@ class ImportTest(unittest.TestCase):
         poses = chain_poses(spec, Turn.identity(), spec.root_position, [np.ones(2)])
         x, q = (torch.tensor(value, dtype=torch.float32) for value in poses)
         self.assertLess(energy_terms(model, x, q, StepContext(x, q, x, q))["joint"].item(), 1e-8)
+
+
+class JointStateTest(unittest.TestCase):
+    def test_partial_prepare_leaves_neighbors_untouched(self):
+        spec = WorldSpec([np.full(3, 0.1)], [JointSpec("revolute")])
+        _, model = build_model([spec, spec], ground=False, device="cpu")
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.prepare()
+        sim.dof_value[1] = torch.nan
+        sim.prepare(torch.tensor([True, False]))
+        self.assertTrue(torch.isnan(sim.dof_value[1]))
+        sim.dof_value[1] = 2 * torch.pi + 0.01
+        before = sim.dof_value[1].clone()
+        sim.prepare(torch.tensor([True, False]))
+        self.assertEqual(sim.dof_value[1], before)
+
+    def test_small_angle_survives_repeated_prepares(self):
+        spec = WorldSpec([np.full(3, 0.1)], [JointSpec("revolute")])
+        _, model = build_model([spec], ground=False, device="cpu")
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.q = quat_exp(torch.tensor([[0.0, 0.01, 0.0]]))
+        sim.prepare()
+        angle = sim.dof_value.clone()
+        sim.prepare()
+        torch.testing.assert_close(sim.dof_value, angle, rtol=0, atol=0)
+        self.assertEqual(sim.context.start_dof_rate.item(), 0.0)
+
+    def test_free_slider_has_no_initial_armature_impulse(self):
+        spec = WorldSpec([np.full(3, 0.1)], [JointSpec("prismatic", axis=np.array([1.0, 0.0, 0.0]))])
+        _, model = build_model([spec], ground=False, device="cpu")
+        model.gravity.zero_()
+        model.dof_armature = torch.tensor([0.1])
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.v[0, 0] = 1.0
+        sim.prepare()
+        self.assertEqual(sim.context.start_dof_rate.item(), 1)
+        self.assertLess(sim.terms()["armature"].item(), 1e-10)
+        sim.finish()
+        sim.prepare()
+        self.assertAlmostEqual(sim.context.start_dof_rate.item(), 1, places=5)
+
+    def test_coordinate_rates_match_moving_anchors(self):
+        spec = WorldSpec([np.full(3, 0.1)] * 2, [JointSpec("planar"), JointSpec("universal")])
+        _, model = build_model([spec], ground=False, device="cpu")
+        model = model.to(dtype=torch.float64)
+        rng = torch.Generator().manual_seed(7)
+        x, v, spin, angle = torch.randn(4, 2, 3, generator=rng, dtype=torch.float64)
+        q = quat_exp(angle)
+
+        def coordinates(dt):
+            pose = x + dt * v, quat_mul(q, quat_exp(dt * spin))
+            return dof_coordinates(model, *joint_coordinates(model, *pose))
+
+        h = 1.0e-6
+        expected = (coordinates(h) - coordinates(-h)) / (2 * h)
+        model.dof_armature = torch.ones_like(model.dof_ke)
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.x, sim.q, sim.v, sim.w = x, q, v, spin
+        sim.prepare()
+        torch.testing.assert_close(sim.context.start_dof_rate, expected, rtol=1e-7, atol=1e-8)

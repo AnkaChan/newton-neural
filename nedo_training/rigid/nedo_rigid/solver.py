@@ -21,6 +21,7 @@ from .energy import (
     continuous_coordinates,
     dahl_advance,
     dof_coordinates,
+    dof_rates,
     energy,
     energy_terms,
     joint_coordinates,
@@ -366,16 +367,19 @@ class RigidSim:
         target_x, target_q = torch.where(fixed, x, target_x), torch.where(fixed, q, target_q)
         out = {}
         if "dof_value" in state:
-            raw = dof_coordinates(model, *joint_coordinates(model, x, q))
+            linear, angular = joint_coordinates(model, x, q)
+            raw = dof_coordinates(model, linear, angular)
             last = state["dof_value"]
             fresh = torch.isnan(last)
-            last = torch.where(fresh, raw, last)
-            out["dof_value"] = torch.where(fresh, raw, continuous_coordinates(model, raw, last))
-            # Velocity of each joint coordinate over the last step (zero before the first step); the armature term
-            # uses it.
-            rate = (out["dof_value"] - last) / model.timestep[model.joint_world[model.dof_joint]]
-            dofs = selected[model.joint_world[model.dof_joint]]
-            out["start_dof"] = torch.where(dofs, out["dof_value"], state["start_dof"])
+            previous = torch.where(fresh, raw, last)
+            current = continuous_coordinates(model, raw, previous)
+            world = model.joint_world[model.dof_joint]
+            dofs = selected[world]
+            rate = (current - previous) / model.timestep[world]
+            if model.dof_armature is not None:
+                rate = torch.where(fresh, dof_rates(model, x, q, v, w, angular), rate)
+            out["dof_value"] = torch.where(dofs, current, last)
+            out["start_dof"] = torch.where(dofs, current, state["start_dof"])
             out["start_dof_rate"] = torch.where(dofs, rate, state["start_dof_rate"])
         history = History.from_tensors(state, "history_")
         scales = selected[self.scale_world, None]
