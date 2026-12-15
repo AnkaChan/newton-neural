@@ -44,7 +44,7 @@ class GridDetector:
         try:
             from . import hash_kernels  # noqa: PLC0415 - Only the CUDA grid needs Triton.
         except ImportError as error:
-            raise RuntimeError("The NeDO self-contact detector requires Triton. Install Triton for CUDA.") from error
+            raise RuntimeError("Spatial hashing requires Triton. Install Triton for CUDA.") from error
 
         self.kernels = hash_kernels
         self.epsilon = epsilon

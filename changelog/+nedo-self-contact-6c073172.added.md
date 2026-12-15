@@ -1,1 +1,1 @@
-Add `particle_self_contact_detector="nedo"` to `SolverNeDO` to select the NeDO Triton grid for particle self-contact on CUDA. Newton’s triangle mesh detector remains the default.
+Add `particle_self_contact_detector="spatial_hashing"` to `SolverNeDO` to select spatial hashing with NeDO’s Triton kernels on CUDA. Newton’s triangle mesh detector remains the default.

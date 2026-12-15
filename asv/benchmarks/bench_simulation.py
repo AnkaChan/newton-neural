@@ -104,7 +104,7 @@ class ContactInputSetSensing:
 class SolverNeDOSelfContact:
     """Compare one query and a ten-iteration step on the same two cloth layers in contact."""
 
-    params = (("newton", "nedo"),)
+    params = (("newton", "spatial_hashing"),)
     param_names = ("detector",)
     number = 80
     repeat = 7
@@ -115,7 +115,7 @@ class SolverNeDOSelfContact:
         if getattr(self, "solver", None) is not None and self.solver.particle_self_contact_detector == detector:
             return
         if DEVICE.type != "cuda":
-            raise NotImplementedError("The NeDO grid and graph benchmark require CUDA.")
+            raise NotImplementedError("Spatial hashing and the graph benchmark require CUDA.")
         model = fixtures.layered_cloth_model(DEVICE, 0.003, cells=24)
         self.solver = SolverNeDO(
             model,

@@ -808,14 +808,14 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
         SolverNeDO(model, initialization="somewhere")
     with test.assertRaisesRegex(ValueError, "contact_penalty"):
         SolverNeDO(model, contact_penalty="linear")
-    with test.assertRaisesRegex(ValueError, "particle_self_contact_detector"):
-        SolverNeDO(model, particle_self_contact_detector="unknown")
+    with test.assertRaisesRegex(ValueError, "particle_self_contact_detector.*newton.*spatial_hashing"):
+        SolverNeDO(model, particle_self_contact_detector="nedo")
     if device.type == "cpu":
         with test.assertRaisesRegex(ValueError, "requires CUDA"):
             SolverNeDO(
                 layered_cloth_model(device, 0.003),
                 particle_enable_self_contact=True,
-                particle_self_contact_detector="nedo",
+                particle_self_contact_detector="spatial_hashing",
             )
     else:
         builder = newton.ModelBuilder()
@@ -824,7 +824,7 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
             SolverNeDO(
                 builder.finalize(device=str(device)),
                 particle_enable_self_contact=True,
-                particle_self_contact_detector="nedo",
+                particle_self_contact_detector="spatial_hashing",
             )
     with test.assertRaisesRegex(TypeError, "NeuralDynamicsOptimizer"):
         SolverNeDO(model, rigid_optimizer="nedo_rigid")
@@ -838,7 +838,7 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertIsNone(solver.particle_optimizer)
     test.assertEqual(solver.particle_self_contact_detector, "newton")
     with test.assertRaises(AttributeError):
-        solver.particle_self_contact_detector = "nedo"
+        solver.particle_self_contact_detector = "spatial_hashing"
     test.assertIn("NeDORigid(checkpoint='nedo_rigid.pt'", repr(solver))
 
 
@@ -1469,7 +1469,7 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
     for owned, copies in ((False, 1), (True, 2)):
         model = layered_cloth_model(device, 0.003, copies)
         results = []
-        for detector in ("newton", "nedo"):
+        for detector in ("newton", "spatial_hashing"):
             solver = SolverNeDO(
                 model,
                 iterations=1,
@@ -1481,7 +1481,8 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
                 particle_self_contact_gap=0.005,
                 collision_pipeline=newton.CollisionPipeline(model) if owned else None,
             )
-            if detector == "nedo":
+            test.assertEqual(solver.particle_self_contact_detector, detector)
+            if detector == "spatial_hashing":
                 query = solver._grid_detector.kernels.query_contacts
                 with patch.object(query, "run", wraps=query.run) as launch:
                     state = _run(solver, model, 1, 1.0 / 300.0)
@@ -1514,7 +1515,7 @@ def test_grid_capture(test: TestSolverNeDO, device: torch.device) -> None:
         iterations=1,
         compile=False,
         particle_enable_self_contact=True,
-        particle_self_contact_detector="nedo",
+        particle_self_contact_detector="spatial_hashing",
         particle_self_contact_margin=0.005,
         particle_self_contact_gap=0.005,
         collision_pipeline=newton.CollisionPipeline(model),
@@ -1539,7 +1540,7 @@ def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device, f
     """Check the raw counts and distances even when the per-primitive rows overflow."""
     model = layered_cloth_model(device, 0.003)
     results = []
-    for detector in ("newton", "nedo"):
+    for detector in ("newton", "spatial_hashing"):
         solver = SolverNeDO(
             model,
             iterations=1,
@@ -1805,7 +1806,7 @@ add_function_test(
     "test_cloth_self_contact_grid",
     test_cloth_self_contact,
     devices=get_cuda_test_devices(),
-    detector="nedo",
+    detector="spatial_hashing",
 )
 add_function_test(
     TestSolverNeDO, "test_self_contact_detectors", test_self_contact_detectors, devices=get_cuda_test_devices()

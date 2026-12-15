@@ -6,7 +6,7 @@
 The step is the step of ``SolverVBD``: detection, ``_initialize_rigid_bodies``, ``_initialize_particles``,
 ``iterations`` times the two solve methods, the contact force export, ``_finalize_rigid_bodies``,
 ``_finalize_particles``. The schedule, truncation, forward step and velocity update come from
-``SolverVBD``. The caller can select the NeDO grid for particle self-contact at construction.
+``SolverVBD``. The caller can select spatial hashing for particle self-contact at construction.
 
 ``SolverVBD`` solves one block per node, Gauss-Seidel by colour. ``SolverNeDO`` evaluates the forces of all
 bodies and particles once (``_evaluate_forces``), lets the two optimizers compute their updates from those
@@ -83,8 +83,8 @@ class SolverNeDO(SolverVBD):
             of the package.
         particle_enable_self_contact: Detect and resolve contact between the triangles and edges of the particles.
         particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"newton"`` for the
-            default Newton triangle mesh BVH or ``"nedo"`` for the NeDO Triton grid on CUDA. This setting is
-            fixed at construction. It has no effect on rigid or body-particle contacts.
+            default Newton triangle mesh BVH or ``"spatial_hashing"`` for the Triton grid from standalone NeDO
+            on CUDA. This setting is fixed at construction. It has no effect on rigid or body-particle contacts.
         particle_self_contact_margin: Distance at which a self-contact pair starts to interact [m]; the band ``r``
             of that contact. ``None`` uses the default of ``SolverVBD``.
         particle_self_contact_gap: Extra distance for detection only [m]; detection queries margin + gap. ``None``
@@ -162,19 +162,22 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
         if contact_penalty not in CONTACT_PENALTY:
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
-        if particle_self_contact_detector not in ("newton", "nedo"):
+        if particle_self_contact_detector not in ("newton", "spatial_hashing"):
             raise ValueError(
-                f"particle_self_contact_detector must be 'newton' or 'nedo', got {particle_self_contact_detector!r}"
+                "particle_self_contact_detector must be 'newton' or 'spatial_hashing', "
+                f"got {particle_self_contact_detector!r}"
             )
         use_grid = (
-            particle_enable_self_contact and particle_self_contact_detector == "nedo" and model.particle_count > 0
+            particle_enable_self_contact
+            and particle_self_contact_detector == "spatial_hashing"
+            and model.particle_count > 0
         )
         if use_grid:
             if not model.device.is_cuda:
-                raise ValueError('particle_self_contact_detector="nedo" requires CUDA. Use "newton" on CPU.')
+                raise ValueError('particle_self_contact_detector="spatial_hashing" requires CUDA. Use "newton" on CPU.')
             # SolverVBD builds a triangle BVH during setup, even when the grid will handle queries.
             if not model.tri_count:
-                raise ValueError('particle_self_contact_detector="nedo" requires a particle triangle mesh.')
+                raise ValueError('particle_self_contact_detector="spatial_hashing" requires a particle triangle mesh.')
         if int(model.tendon_count) > 0:
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
