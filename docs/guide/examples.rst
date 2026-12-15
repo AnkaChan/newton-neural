@@ -105,26 +105,34 @@ OpenGL 3.3 viewer. Use a CUDA GPU and install the examples extra for rendering.
     uv run --extra examples -m newton_neural.examples nedo_cloth_teleop
     uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --playback
 
-Click the shirt with the left or right mouse button to close one hand. The amber and
-turquoise rings mark the held patches. Release the button to keep holding. Click again
-with the same button to open that hand. Drag with that button to move across the table.
-Shift-drag vertically to lift or lower. The wheel changes the height of the last selected
-hand. Hold Ctrl during a drag to move both hands together. Use the arrow keys to orbit.
+Left-click the shirt to send the amber gripper to that point. Right-click for the
+turquoise gripper. Each gripper approaches from above and closes automatically in
+1.1 simulated seconds. Release the mouse button to keep holding. Click again with
+the same button to open and retract. Drag to move across the table and Shift-drag
+to lift or lower. The wheel changes the height of the last selected gripper.
+Hold Ctrl while dragging to move both. Use the arrow keys to orbit.
 
-Try grasping both shoulders. Lift with Ctrl and Shift, then drag away from you while
-lowering the shirt. Press Space to release both hands. Grasp the bottom corners and
-carry the hem over the chest. Press R to restore the crumple, P to restart playback,
-Space to stop playback and release, or Esc to quit.
+Press P to replay the sequence. After two seconds, the grippers reach for the
+shoulders, lift the shirt and spread it on the table. They fold the hem up over the
+chest, then fold the left side and the right side inward. For each side fold, one
+gripper picks the cuff and the other picks the adjacent hem corner. Press Space to
+stop and release both grippers, R to reset or Esc to quit.
 
 The shirt has 4,854 particles and 9,536 triangles on a nominal 8 mm grid. To create
 the starting pose, we dropped the shirt hem first with a wavy cross section and let it
-settle. Reset restores the positions in ``nedo_shirt_start.npy`` in metres, zeroes velocity
-and clears solver history. Playback leaves the crumple in view for 2.25 simulated seconds.
-It then picks shoulder and hem landmarks and drives the same velocity targets as the mouse.
-GPU reductions can change individual wrinkles between runs.
+settle. Reset restores the positions in ``nedo_shirt_start.npy`` in metres, zeroes velocity,
+clears solver history and parks the grippers. The script picks material landmarks
+and uses the same controller as the mouse. GPU reductions can change the wrinkles,
+the layers caught by each pinch and the final shape of the folds.
 
-Each grip acts on particles within 21 mm of the pick, so it can catch multiple layers.
-The hands impose a velocity target limited to 1 m/s. They do not model rigid fingers or slip.
+Each Newton articulation has a kinematic wrist and two sliding fingers. The jaw gap
+ranges from 16 to 56 mm. Newton computes forward kinematics and NeDO resolves cloth
+contact against the palm and finger boxes. At closure a velocity servo assists the
+pinch by holding a small patch at the fingertips. It can catch several layers.
+The wrist follows the loaded patch as the servo moves it toward the target at up to
+1 m/s. This models a sticking grasp. The example omits arm dynamics, force feedback,
+gripper-to-gripper contact and a physical slip threshold.
+
 The fabric settings approximate cotton jersey. ``--drag 4`` damps free particle velocity at
 4 per second in addition to membrane, bending and contact damping. Use ``--drag 0`` to
 remove this extra damping. To suppress small vibrations, each free particle blends
@@ -135,12 +143,15 @@ deformable training. It uses FP16 network products and seven iterations per step
 A separate CUDA graph subdivides the render mesh to 38,144 triangles and computes
 normals for lighting. This leaves the simulation mesh unchanged.
 
-Playback lasts 11 simulated seconds. The viewer draws every 1/240 second step at
+Playback lasts 24 simulated seconds. The viewer draws every 1/240 second step at
 1920 by 1080 with VSync off. It runs as fast as the hardware allows, so wall time can
 differ from simulation time. Use ``--headless`` for EGL or ``--benchmark`` to run a single
-measured replay in a window. Both check lift, spread, fold, stretch and table clearance.
+measured replay in a window. Both check lift, spread, the three folds, stretch and table clearance.
 From 1 to 2 seconds and during the final half second of playback, the checks limit
 root mean square displacement to 0.05 mm per simulation step and 0.15 mm per video frame.
+For the final video frames, the check removes each particle's linear drift to
+distinguish slow settling from vibration. It limits total RMS drift to 5 mm over
+the final half second. The simulation step check includes all motion.
 Set ``EGL_DEVICE_ID`` if EGL numbers GPUs differently.
 
 The counters update every 12 steps using the last 48 completed frames after warm-up.
@@ -151,8 +162,10 @@ The null viewer runs simulation checks without OpenGL.
 
 Video and still export redraw the recorded positions and counter values after timing
 ends. The 60 FPS video shows every fourth state at simulation speed. Use ``--evidence``
-to save PNG images, a NumPy trajectory in metres and the measured intervals and
-displayed rates in ``frame-times.csv``. The first 48 frames have no rate sample.
+to save PNG images, particle positions in ``trajectory.npy``, gripper coordinates in ``joints.npy``
+and timing data in ``frame-times.csv``. Each gripper row holds the XYZ position in metres,
+an XYZW quaternion and the two slider positions in metres.
+The first 48 frames have no rate sample.
 
 .. code-block:: console
 
