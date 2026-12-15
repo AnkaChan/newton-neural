@@ -147,3 +147,24 @@ perturb about one quarter of training starts. The code restores the target and c
 Use `--root-weights separate` to train distinct free-body branches. A paired audit varies either weight sharing
 or scale scope. Omit `--audit-peer` for learned deployment. Add `--train-updates` and `--train-rollout learned`
 with a checkpoint for online updates during learned rollouts. Loading weights starts a fresh optimizer.
+
+## Frozen GPU inference
+
+Use the CUDA replay environment with Triton. The following example uses the replay command above and
+a 96-wide plain checkpoint. Set `plain_checkpoint` to the path of its weights.
+
+```bash
+"${replay[@]}" --solver nedo --embodied plain --latent-size 96 --history clear --seed 42 \
+    --nedo-checkpoint "$plain_checkpoint" --iterations 30 --duration-s 14 --benchmark-steps 100 \
+    --fast-inference --precision fp16 --output "$out/plain-fast.json"
+```
+
+The default precision is FP32. With `--precision fp16`, the network stores packed features, matrix
+weights and matrix products in FP16. The solver keeps FP32 physics, gradient normalization, step
+scales and history. Each iteration refreshes native forces and computes the coupled gradient. The
+solver computes the scalar objective and publishes the residual after the final update. All five
+owners keep their trained weights. The fast path reuses its buffers during CUDA graph replay.
+
+The fused reductions and activations can change rounding even in FP32. Compare task success and
+residuals for each checkpoint and iteration budget. Omit both flags to run the reference path.
+Training and paired audits use the reference path.

@@ -179,7 +179,8 @@ class SolverNeDOReduced(SolverMuJoCo):
             self._smooth.rne_postconstraint(m, d)
         self._forward.implicit(m, d)
 
-    def _objective(self):
+    def _refresh_constraints(self):
+        """Refresh Ma and the native constraint forces at the current acceleration."""
         m, d, ctx = self.mjw_model, self.mjw_data, self._context
         # Reuse the skip mask on MJWarp 4. The older runtime only exposes the combined initializer.
         if hasattr(self._native, "_mul_jac_vec"):
@@ -188,6 +189,10 @@ class SolverNeDOReduced(SolverMuJoCo):
             self._native._update_constraint(m, d, ctx)
         else:
             self._native.init_context(m, d, ctx, grad=False)
+
+    def _objective(self):
+        self._refresh_constraints()
+        m, d = self.mjw_model, self.mjw_data
         wp.launch(
             _objective_value_gradient,
             dim=(d.nworld, 128),

@@ -77,6 +77,8 @@ class ReducedSolver(MJWarpSolver):
                     args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights
                 )
             )
+            if args.fast_inference:
+                optimizer.inference_precision = args.precision
             native = bool(args.audit_peer or (args.train_updates and args.train_rollout == "native"))
             return self.solver_class(model, optimizer=optimizer, native_starts=native, **kwargs)
 
@@ -93,6 +95,7 @@ parser.add_argument("--comparison", choices=["pipelines"], default="pipelines")
 parser.add_argument("--nedo-checkpoint", type=Path)
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
 parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
+parser.add_argument("--fast-inference", action="store_true", help="Use the fused plain 96-wide deployment path")
 parser.add_argument("--embodied", choices=("plain", "inertia"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
 parser.add_argument(
@@ -135,6 +138,12 @@ if args.embodied:
         parser.error("Use independent embodied weights, clear history and native training starts")
     ReducedSolver.solver_class = DirectSolver
     args.seed += rank
+if args.fast_inference:
+    if args.embodied != "plain" or args.latent_size != 96 or args.train_updates:
+        parser.error("--fast-inference requires --embodied plain, width 96 and inference only")
+    from fast_inference import FusedSolver
+
+    ReducedSolver.solver_class = FusedSolver
 if args.perturb_target_rad and (
     not 0 < args.perturb_target_rad <= 0.001
     or not args.train_updates
@@ -170,8 +179,8 @@ if args.solver != "mjwarp":
     )
     if args.train_updates or args.audit_peer:
         cfg.sim.physics.use_cuda_graph = False
-    if args.precision != "fp32":
-        parser.error("The AlphaNIST comparisons use FP32")
+    if args.precision != "fp32" and not (args.fast_inference and args.precision == "fp16"):
+        parser.error("Use FP32 or select FP16 for the fused network")
 if args.num_envs < 1 or args.duration_s <= 0 or args.iterations < 0 or args.benchmark_steps < 0:
     parser.error("Environment count and duration must be positive; iterations and benchmark steps must be nonnegative")
 identity = {
@@ -248,6 +257,15 @@ with launch_simulation(cfg, args):
                     workers=workers,
                     global_worlds=args.num_envs * workers,
                     rollout_seeds=list(range(args.seed - rank, args.seed - rank + workers)),
+                )
+            if args.fast_inference:
+                identity.update(
+                    fast_inference=True,
+                    compilation_scope="Triton kernels and batched Torch matmuls",
+                    physics_precision="fp32",
+                    inference_source_sha256=hashlib.sha256(
+                        Path(__file__).with_name("fast_inference.py").read_bytes()
+                    ).hexdigest(),
                 )
             if args.audit_peer:
                 other = torch.load(args.audit_peer, map_location="cpu", weights_only=True)["scope"]
