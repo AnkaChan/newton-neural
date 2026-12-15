@@ -419,6 +419,13 @@ def load_source(folder: Path, meta: dict, *, preserve_shape_parameters=False) ->
     bank = np.load(folder / f"{meta['name']}.npz")
     if meta["kind"] == "scene":
         example, builder = capture_example(meta["example"], meta["example_args"])
+        if meta["example"] == "kamino_basic_heterogeneous":
+            # The USD slider connects to the world. Its separate solid rail passes through the cart.
+            cart = "/cartpole/RigidBodies/cart/Geometry/box"
+            rail = "/cartpole/StaticGeometry/rail"
+            labels = builder.shape_label
+            if cart in labels and rail in labels:
+                builder.add_shape_collision_filter_pair(labels.index(cart), labels.index(rail))
         if preserve_shape_parameters:
             # Examples can edit finalized model values after building their shapes.
             for field in ("shape_margin", "shape_gap"):
