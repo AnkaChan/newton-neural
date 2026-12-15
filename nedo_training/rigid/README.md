@@ -30,15 +30,22 @@ The trainer uses the deployed `NeDONetwork` for every learned update. The loss i
 
 ## Run
 
-Use the environment of the repository root. The trainer needs one CUDA GPU for each rank.
+The trainer needs one CUDA GPU per rank. Loading the recorded bank rebuilds Newton examples.
+Use Newton’s examples extra to install the matching importers and scene dependencies. For the
+synthetic tests alone, the root environment plus SciPy is sufficient.
 
 ```bash
 cd nedo_training/rigid
-NEIO_RANKS=1 NEIO_PYTHON=python uv run --with scipy bash run.sh a7-uniform-dt NEW_OUTPUT TRAINING_BANK [trainer options]
+NEIO_RANKS=1 NEIO_PYTHON=python uv run --with 'newton[examples]==1.8.0' \
+    bash run.sh a7-uniform-dt NEW_OUTPUT TRAINING_BANK
 ```
 
 `TRAINING_BANK` is the folder of recorded asset states (`*.npz` and `*.json`). It is not part of
 this repository. `NEIO_RANKS` is the number of GPUs; the batch of 122 worlds is split over them.
+
+The packaged network and the default recipe use width 192. Pass `--width 256` for the
+wider A8 architecture. A resume reads the width from the saved training configuration.
+The packaged weights remain at width 192.
 
 Each save writes two files for each rank-0 step `N`:
 

@@ -17,7 +17,7 @@ from pathlib import Path
 import torch
 
 from ..core import checkpoint as checkpoint_file
-from .network import NeDONetwork
+from .network import RIGID_WIDTHS, NeDONetwork
 
 _DEFORMABLE_REQUIRED = {
     "width": 96,
@@ -58,7 +58,6 @@ _DEFORMABLE_IGNORED = {
     "use_gradient_magnitude",
 }
 _RIGID_REQUIRED = {
-    "width": 192,
     "depth": 1,
     "use_pin_feature": False,
     "vector_size": 6,
@@ -164,6 +163,9 @@ def convert_training_checkpoint(
             if value not in names:
                 raise ValueError(f"{source}: network config {key} = {value!r}; NeDO supports {tuple(names)}")
             metadata[name_here] = names[value]
+        width = config.pop("width", None)
+        if type(width) is not int or width not in RIGID_WIDTHS:
+            raise ValueError(f"{source}: network config width = {width!r}. NeDO rigid supports {RIGID_WIDTHS}")
         missing = sorted(set(_RIGID_REQUIRED) - set(config))
         if missing:
             raise ValueError(f"{source}: the network config lacks {missing}; it is not a file of NeDO rigid")
@@ -178,7 +180,7 @@ def convert_training_checkpoint(
             )
         network = NeDONetwork(
             6 + 12 * window,
-            192,
+            width,
             6,
             2,
             depth=1,

@@ -3,7 +3,7 @@
 
 """``NeDONetwork``: the trained network of both NeDO optimizers, with its node graph.
 
-One module serves NeDO rigid (6 + 12 ``history_window`` inputs, width 192, 6 outputs, two step scales: translation
+This serves NeDO rigid (6 + 12 ``history_window`` inputs, width 192 or 256, 6 outputs, two step scales: translation
 and rotation) and NeDO deformable (3 + 6 ``history_window`` inputs and one more for a network that reads the
 gradient size, width 96, 3 outputs, one step scale). Its parameter names are the keys of the training files, so
 the weights of a training load unchanged.
@@ -20,6 +20,8 @@ import torch
 from torch import nn
 
 Tensor = torch.Tensor
+
+RIGID_WIDTHS = (192, 256)
 
 SOFT_CLIP = 10.0
 """Every network input ``x`` is limited smoothly to ``SOFT_CLIP tanh(x / SOFT_CLIP)``."""
