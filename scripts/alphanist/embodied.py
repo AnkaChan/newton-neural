@@ -15,6 +15,7 @@ from newton_neural.nedo import NeDOReduced, NeuralReducedOptimizer
 
 OWNERS = ("table", "board", "franka", "fixture", "held")
 DEFAULT_LATENT_SIZE = 96
+A8_BUDGETS = (1, 1, 2, 2, 4, 5, 5, 5, 10, 10, 20, 30)
 
 
 def inertia_features(mass, com, principal, quaternion):
@@ -70,11 +71,15 @@ class DenseOwners(nn.Module):
 
     root_weights = "separate"
 
-    def __init__(self, mode, width):
+    def __init__(self, mode, width, *, carry=False, log_rms=False):
         super().__init__()
-        layout = (64, width, 256, width, 16)
+        layout = (128 if carry else 64, width, 256, width, 16)
         self.metadata = {"version": 2, "owners": OWNERS, "layout": layout, "embodied": mode, "step_rule": "direct"}
         self.encoder = OwnerLinear(64, width)
+        if carry:
+            self.metadata.update(version=3, step_history="carry", scale_carry_ratio=1e8, log_rms=log_rms)
+            # Preserve the old initial function and RNG stream. Start the optional columns at zero.
+            self.encoder.weight = nn.Parameter(F.pad(self.encoder.weight.detach(), (0, 64)))
         self.norm = OwnerNorm(width)
         self.up = OwnerLinear(width, 256)
         self.down = OwnerLinear(256, width)
@@ -98,19 +103,26 @@ class FixedOwner(NeuralReducedOptimizer):
 class EmbodiedOptimizer(NeDOReduced):
     """Gather all tangent features into five rows, then scatter proposals in native DOF order."""
 
-    def __init__(self, mode, checkpoint=None, *, latent_size=DEFAULT_LATENT_SIZE):
+    def __init__(self, mode, checkpoint=None, *, latent_size=DEFAULT_LATENT_SIZE, history="clear", log_rms=False):
+        if history not in ("clear", "carry") or (log_rms and (mode != "plain" or history != "carry")):
+            raise ValueError("Log RMS requires plain carry")
         if latent_size < 1:
             raise ValueError("Expected a positive latent size")
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(394327)
-            super().__init__([FixedOwner(name, latent_size) for name in OWNERS])
+            super().__init__([FixedOwner(name, latent_size) for name in OWNERS], history_at_step_start=history)
             del self.scales  # Both independent scales are channels of the batched decoder.
-            self.weights = DenseOwners(mode, latent_size)
+            self.weights = DenseOwners(mode, latent_size, carry=history == "carry", log_rms=log_rms)
+        self.log_rms = log_rms
+        self.budgets = None
+        self.active = None
         self.inertia = mode == "inertia"
         if checkpoint:
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
             if any(saved.get(k) != v for k, v in self.weights.metadata.items()):
-                raise ValueError("Incompatible embodiment order, inertia setting, layout or step rule")
+                raise ValueError(
+                    "Incompatible embodiment order, inertia setting, layout, history, log RMS or step rule"
+                )
             self.weights.load_state_dict(saved["network"], strict=True)
 
     def bind(self, solver):
@@ -119,7 +131,7 @@ class EmbodiedOptimizer(NeDOReduced):
         self.groups = self.scale_groups.expand(len(self.log), -1)
         self.counts = self.scale_groups.bincount(minlength=10).to(self.log.dtype)
         self.history = self.log.new_zeros(len(self.log), 33, 3, 2)
-        self.features = self.log.new_zeros(5, len(self.log), 64)
+        self.features = self.log.new_zeros(5, len(self.log), self.weights.metadata["layout"][0])
         self.sections = []
         self.free = []
         mj = solver.mj_model
@@ -138,10 +150,34 @@ class EmbodiedOptimizer(NeDOReduced):
                 worlds = torch.arange(len(self.log), device=device) % value.shape[0]
                 self.fields.append((value, worlds[:, None], ids))
 
+    def sample_budgets(self, seed):
+        """Draw one A8 budget per training world and renew it only on a world reset."""
+        self.generator = torch.Generator(device=self.log.device).manual_seed(seed)
+        self.choices = torch.tensor(A8_BUDGETS, device=self.log.device)
+        self.budgets = torch.empty(len(self.log), device=self.log.device, dtype=torch.long)
+        self.budget_counts = torch.zeros(31, device=self.log.device, dtype=torch.long)
+        self.reset()
+
+    def reset(self, world_mask=None):
+        super().reset(world_mask)
+        if self.budgets is not None:
+            idx = torch.randint(len(self.choices), self.budgets.shape, generator=self.generator, device=self.log.device)
+            draws = self.choices[idx]
+            if world_mask is None or not len(world_mask):
+                self.budgets.copy_(draws)
+            else:
+                mask = world_mask if torch.is_tensor(world_mask) else wp.to_torch(world_mask)
+                self.budgets.copy_(torch.where(mask[: len(draws)].bool(), draws, self.budgets))
+
     def initialize(self, qpos):
-        # This experiment always clears optimizer state. Leave physical warm starts intact.
-        self.log.fill_(math.log(1e-4))
-        self.history.zero_()
+        if self.history_at_step_start == "carry":
+            # Parent transports both angular channels of each free owner and bounds incoming log scales.
+            super().initialize(qpos)
+        else:
+            self.log.fill_(math.log(1e-4))
+            self.history.zero_()
+        if self.budgets is not None:
+            self.budget_counts.scatter_add_(0, self.budgets, torch.ones_like(self.budgets))
         if self.inertia:
             physical = inertia_features(*(value[w, b] for value, w, b in self.fields))
             for j, (i, _) in enumerate(self.free):
@@ -154,6 +190,10 @@ class EmbodiedOptimizer(NeDOReduced):
         peaks = zeros.scatter_reduce(1, self.groups, gradient.abs(), "amax").clamp_min(tiny)
         scaled = gradient / peaks.gather(1, self.groups)
         rms = peaks * (zeros.scatter_add(1, self.groups, scaled.square()) / self.counts).sqrt()
+        if self.log_rms:
+            # One force and one torque RMS per owner. The limit at zero is -10.
+            magnitude = 10 * torch.tanh(rms.log10() / 10)
+            self.features[:, :, 64:66].copy_(magnitude.view(len(gradient), 5, 2).transpose(0, 1))
         rms = rms.gather(1, self.groups).clamp_min(tiny)
         pairs = torch.stack((self.history[..., 0] / rms.unsqueeze(-1), self.history[..., 1]), -1)
         values = torch.cat(((gradient / rms).unsqueeze(-1), pairs.flatten(2)), 2)
@@ -167,8 +207,15 @@ class EmbodiedOptimizer(NeDOReduced):
         return direction.tanh(), self.log + torch.where(raw >= 0, response, -response)
 
     def commit_direct(self, applied, logs):
-        self.log.copy_(logs)
         h = self.history
+        if self.active is not None:
+            # Keep each world's last valid iterate while other worlds finish their budgets.
+            self.log.copy_(torch.where(self.active[:, None], logs, self.log))
+            pair = torch.stack((self.previous, applied), dim=-1).unsqueeze(2)
+            shifted = torch.cat((pair, h[:, :, :2]), dim=2)
+            h.copy_(torch.where(self.active[:, None, None, None], shifted, h))
+            return
+        self.log.copy_(logs)
         h[:, :, 2].copy_(h[:, :, 1])
         h[:, :, 1].copy_(h[:, :, 0])
         h[:, :, 0, 0].copy_(self.previous)
@@ -183,9 +230,18 @@ class DirectSolver(PilotSolver):
         dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
         a = self._acceleration
         g, cost = self._objective()
-        for iteration in range(1, self.neural_iterations + 1):
+        limit = self.neural_iterations
+        if optimizer.budgets is not None:
+            # Eager training only. All workers must take the same number of collective steps.
+            maximum = optimizer.budgets.max()
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(maximum, op=torch.distributed.ReduceOp.MAX)
+            limit = min(int(maximum), trainer.target - len(trainer.metrics))
+        for iteration in range(1, limit + 1):
             before, previous = a.clone(), g.clone()
             training = trainer is not None and not trainer.complete
+            if optimizer.budgets is not None:
+                optimizer.active = optimizer.budgets >= iteration
             if training:
                 old = cost.clone()
                 # Trainer.propose has already advanced a and evaluated the new native gradient.
@@ -201,4 +257,7 @@ class DirectSolver(PilotSolver):
             optimizer.commit_direct((a - before) * dt2 / scale, logs)
             if observer:
                 observer(optimizer, iteration, g, cost)
-        self.mjw_data.solver_niter.fill_(self.neural_iterations)
+        if optimizer.budgets is None:
+            self.mjw_data.solver_niter.fill_(self.neural_iterations)
+        else:
+            wp.to_torch(self.mjw_data.solver_niter).view(-1).copy_(optimizer.budgets.clamp_max(limit))

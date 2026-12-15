@@ -21,7 +21,17 @@ def _coordinates(owner, local):
 
 
 @triton.jit
-def _pack(Ma, Smooth, Constraint, History, Features, B: tl.constexpr, BLOCK: tl.constexpr):
+def _pack(
+    Ma,
+    Smooth,
+    Constraint,
+    History,
+    Features,
+    B: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    LOG_RMS: tl.constexpr,
+):
     owner = tl.program_id(1)
     w = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
     col = tl.arange(0, 64)[None, :]
@@ -47,7 +57,15 @@ def _pack(Ma, Smooth, Constraint, History, Features, B: tl.constexpr, BLOCK: tl.
     past = tl.load(History + offset * 6 + channel - 1, valid & (channel > 0), 0.0)
     value = tl.where(channel == 0, g, past)
     value = tl.where((channel > 0) & (channel % 2 == 0), value, tl.div_rn(value, rms))
-    tl.store(Features + (owner * B + w) * 64 + col, 10.0 * libdevice.tanh(value / 10.0), w < B)
+    row = Features + (owner * B + w) * WIDTH
+    tl.store(row + col, 10.0 * libdevice.tanh(value / 10.0), w < B)
+    if WIDTH == 128:
+        if LOG_RMS:
+            magnitude = tl.where(col == 0, (lp * tl.sqrt(l2))[:, None], (ap * tl.sqrt(a2))[:, None])
+            extras = 10.0 * libdevice.tanh(libdevice.log10(magnitude) / 10.0)
+            tl.store(row + 64 + col, tl.where(col < 2, extras, 0.0), w < B)
+        else:
+            tl.store(row + 64 + col, 0.0, w < B)
 
 
 @triton.jit
@@ -134,7 +152,7 @@ class FrozenStep:
         data = solver.mjw_data
         self.forces = tuple(wp.to_torch(t) for t in (data.efc.Ma, data.qfrc_smooth, data.qfrc_constraint))
         self.batch = b = len(self.acc)
-        if net.inertia or net.weights.metadata["layout"] != (64, 96, 256, 96, 16):
+        if net.inertia or net.weights.metadata["layout"] not in ((64, 96, 256, 96, 16), (128, 96, 256, 96, 16)):
             raise ValueError("Expected the plain 96-wide checkpoint")
         for t in (self.acc, *self.forces):
             if t.shape != (b, 33) or not t.is_contiguous() or t.dtype != torch.float32 or not t.is_cuda:
@@ -153,7 +171,16 @@ class FrozenStep:
         self.grid = (triton.cdiv(b, 16), 5)
 
     def pack(self):
-        _pack[self.grid](*self.forces, self.net.history, self.features, self.batch, 16, enable_fp_fusion=False)
+        _pack[self.grid](
+            *self.forces,
+            self.net.history,
+            self.features,
+            self.batch,
+            16,
+            self.features.shape[-1],
+            self.net.log_rms,
+            enable_fp_fusion=False,
+        )
 
     def network(self):
         p = self.net.weights

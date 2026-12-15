@@ -168,3 +168,29 @@ owners keep their trained weights. The fast path reuses its buffers during CUDA 
 The fused reductions and activations can change rounding even in FP32. Compare task success and
 residuals for each checkpoint and iteration budget. Omit both flags to run the reference path.
 Training and paired audits use the reference path.
+
+## Carry experiment
+
+Train the plain 96-wide model with `--history carry --a8-budgets --iterations 30`. Add `--log-rms`
+to the second run. Keep the same history and magnitude flags for inference. Omit `--a8-budgets`
+and set a fixed evaluation budget. Checkpoint version 3 records the carry and magnitude settings.
+The earlier version 2 checkpoints use `--history clear`.
+
+Carry preserves three gradient and applied displacement pairs and both scales for each owner.
+At substep boundaries, rotate free-root angular vectors into the current local frame. Translation
+uses world axes. Hinge and slide histories stay on their joint axes. Restrict incoming scales to
+a factor of 1e8 around their initial value of 1e-4. A world reset clears only that world's state.
+MJWarp handles acceleration warm starts separately.
+
+Both carry arms use 128 → 96 → 256 → 96 → 16. The first 64 inputs retain the original layout.
+Input indices 64 and 65 optionally hold the current linear and angular gradient RMS for each
+owner, transformed by `10 * tanh(log10(rms) / 10)`. Zero maps to −10. Both runs start with zero
+weights on all extra inputs. The control leaves those inputs zero. The free owners have no
+inertia inputs. The native objective still includes the full mass matrix.
+
+The training budget is drawn per world at reset from `[1, 1, 2, 2, 4, 5, 5, 5, 10, 10, 20, 30]`.
+MJWarp advances the physical state. The neural optimizer carries its own state between consecutive
+training solves on that trajectory. The worlds advance physics together, so a world that finishes
+early waits with its acceleration, history and scales frozen. Only active worlds contribute to the
+global mean gradient. Metrics average the per-rank summaries. The number of active examples varies
+by iteration. One update means one synchronized weight update across all workers.

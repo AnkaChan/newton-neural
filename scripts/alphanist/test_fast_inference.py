@@ -20,17 +20,22 @@ if HAS_TRITON:
 class TestFrozenStep(unittest.TestCase):
     @torch.no_grad()
     def test_owner_updates(self):
+        for history, log_rms in (("clear", False), ("carry", False), ("carry", True)):
+            with self.subTest(history=history, log_rms=log_rms):
+                self.compare_owner_updates(history, log_rms)
+
+    def compare_owner_updates(self, history, log_rms):
         wp.init()
         batch = 257
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             torch.cuda.manual_seed(42)
-            net = EmbodiedOptimizer("plain").cuda()
+            net = EmbodiedOptimizer("plain", history=history, log_rms=log_rms).cuda()
             net.weights.decoder.weight.normal_(std=0.04)
             net.weights.decoder.bias.uniform_(-0.2, 0.2)
             net.sections = [slice(0, 6), slice(6, 12), slice(12, 21), slice(21, 27), slice(27, 33)]
             net.groups = net.scale_groups.expand(batch, -1)
             net.counts = net.scale_groups.bincount(minlength=10).float()
-            net.features = torch.zeros(5, batch, 64, device="cuda")
+            net.features = torch.zeros(5, batch, net.weights.metadata["layout"][0], device="cuda")
             acc = torch.randn(batch, 33, device="cuda")
             dt = torch.linspace(0.004, 0.006, batch, device="cuda")
             ma, smooth, constraint = torch.randn(3, batch, 33, device="cuda").unbind()

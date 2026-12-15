@@ -47,7 +47,7 @@ for package in sorted((LAB / "source").iterdir()):
 
 import gymnasium as gym
 from benchmark import measure
-from embodied import DEFAULT_LATENT_SIZE, DirectSolver, EmbodiedOptimizer
+from embodied import A8_BUDGETS, DEFAULT_LATENT_SIZE, DirectSolver, EmbodiedOptimizer
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.utils import configclass, to_dict
 from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
@@ -71,7 +71,13 @@ class ReducedSolver(MJWarpSolver):
             kwargs["separate_worlds"] = True
         with torch.random.fork_rng(devices=[model.device.ordinal]):
             optimizer = (
-                EmbodiedOptimizer(args.embodied, args.nedo_checkpoint, latent_size=args.latent_size)
+                EmbodiedOptimizer(
+                    args.embodied,
+                    args.nedo_checkpoint,
+                    latent_size=args.latent_size,
+                    history=args.history,
+                    log_rms=args.log_rms,
+                )
                 if args.embodied
                 else build_optimizer(
                     args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights
@@ -106,6 +112,8 @@ parser.add_argument("--train-updates", type=int, default=0)
 parser.add_argument("--train-rollout", choices=["native", "learned"], default="native")
 parser.add_argument("--iterations", type=int, default=60)
 parser.add_argument("--precision", choices=["fp32", "tf32", "fp16", "bf16"], default="fp32")
+parser.add_argument("--log-rms", action="store_true", help="Append the current linear and angular log RMS per owner")
+parser.add_argument("--a8-budgets", action="store_true", help="Draw one training budget per world at reset")
 parser.add_argument("--history", choices=["clear", "carry", "keep_scale"], default="clear")
 parser.add_argument("--duration-s", type=float, default=14)
 parser.add_argument("--task", default="IsaacContrib-Factory-Variant-Franka")
@@ -124,18 +132,24 @@ if workers > 1 and not (args.embodied and args.train_updates):
     parser.error("Use torchrun only for embodied training")
 if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
     parser.error("--latent-size requires --embodied and a positive width")
+if args.log_rms and (args.history != "carry" or args.embodied != "plain"):
+    parser.error("--log-rms needs --history carry --embodied plain")
+if args.a8_budgets and (
+    not args.embodied or args.history != "carry" or not args.train_updates or args.iterations != max(A8_BUDGETS)
+):
+    parser.error("--a8-budgets needs embodied carry training with --iterations 30")
 if args.embodied:
     if args.latent_size is None:
         args.latent_size = DEFAULT_LATENT_SIZE
     if (
         args.scale_scope != "embodiment"
         or args.root_weights == "shared"
-        or args.history != "clear"
+        or args.history not in ("clear", "carry")
         or args.audit_peer
         or args.solver != "nedo"
         or args.train_rollout != "native"
     ):
-        parser.error("Use independent embodied weights, clear history and native training starts")
+        parser.error("Use independent embodied weights, clear or carry history and native training starts")
     ReducedSolver.solver_class = DirectSolver
     args.seed += rank
 if args.fast_inference:
@@ -148,9 +162,9 @@ if args.perturb_target_rad and (
     not 0 < args.perturb_target_rad <= 0.001
     or not args.train_updates
     or args.train_rollout != "native"
-    or args.history != "clear"
+    or (args.history != "clear" and not args.embodied)
 ):
-    parser.error("Use up to 0.001 rad with native training starts and clear history")
+    parser.error("Use up to 0.001 rad with native training starts")
 if args.solver == "nedo":
     if args.output.suffix != ".json" or args.output.exists():
         parser.error("Choose a fresh .json output for reduced experiments")
@@ -301,6 +315,9 @@ with launch_simulation(cfg, args):
                         "nccl", rank=rank, world_size=workers, device_id=torch.device("cuda:0")
                     )
                     check_replicas(opt.optimizer.weights)
+                if args.a8_budgets:
+                    opt.optimizer.sample_budgets(args.seed + 100000)
+                    identity["training_budgets"] = A8_BUDGETS
                 trainer = Trainer(opt.optimizer.weights, args.train_updates)
                 opt.trainer = trainer
                 if args.perturb_target_rad:
@@ -333,6 +350,11 @@ with launch_simulation(cfg, args):
                                 trainer.metrics[-1],
                                 flush=True,
                             )
+                if args.a8_budgets:
+                    counts = opt.optimizer.budget_counts
+                    if workers > 1:
+                        torch.distributed.all_reduce(counts)
+                    identity["training_budget_counts"] = counts.tolist()
                 if workers > 1:
                     check_replicas(opt.optimizer.weights)
                     all_metrics = torch.tensor(trainer.metrics, dtype=torch.float64, device="cuda")

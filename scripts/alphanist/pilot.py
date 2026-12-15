@@ -81,7 +81,7 @@ class PilotSolver(SolverNeDOReduced):
 
 
 class TargetPerturbation:
-    """Perturb only the first arm position target during independent training solves."""
+    """Perturb only the first arm position target during a shadow training solve."""
 
     def __init__(self, opt, bound, seed):
         mj = opt.mj_model
@@ -91,8 +91,8 @@ class TargetPerturbation:
             for i, (j, _) in enumerate(mj.actuator_trnid)
             if j >= 0 and mj.jnt_dofadr[j] == joint and mj.actuator_biasprm[i, 1] < 0
         ]
-        if len(candidates) != 1 or mj.na or not opt.training_starts or opt.optimizer.history_at_step_start != "clear":
-            raise ValueError("Perturbation requires a unique stateless position drive and independent native starts")
+        if len(candidates) != 1 or mj.na or not opt.training_starts:
+            raise ValueError("Perturbation requires a unique stateless position drive and native starts")
         self.actuator = candidates[0]
         self.bound = bound
         self.generator = torch.Generator(device=opt._acceleration.device).manual_seed(seed)
@@ -149,24 +149,41 @@ class Trainer:
             direction, logs = opt.optimizer(features)
             displacement = direction * logs.exp().index_select(1, opt.optimizer.scale_groups)
         prior = wp.to_torch(opt._cost).clone()
-        opt._acceleration.add_(displacement.detach() / dt2)
+        active = getattr(opt.optimizer, "active", None)
+        delta = displacement.detach() / dt2
+        if active is not None:
+            delta = torch.where(active[:, None], delta, 0.0)
+        opt._acceleration.add_(delta)
         gradient, cost = opt._objective()
         # z = h^2 a. For h^2 F(z/h^2), dE/dz is exactly the native acceleration gradient.
         heads = (direction, logs)
+        count = len(features)
+        if active is not None:
+            gradient = torch.where(active[:, None], gradient, 0.0)
+            count = active.float().sum()
+            if torch.distributed.is_initialized():
+                # average_gradients takes the mean across ranks, including ranks with fewer active worlds.
+                torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.AVG)
         responses = torch.autograd.grad(displacement, heads, gradient, retain_graph=True)
-        torch.autograd.backward(heads, [nn.functional.normalize(x, dim=1) / len(features) for x in responses])
+        torch.autograd.backward(heads, [nn.functional.normalize(x, dim=1) / count for x in responses])
         if torch.distributed.is_initialized():
             average_gradients(opt.optimizer.weights)
         norm = nn.utils.clip_grad_norm_(opt.optimizer.weights.parameters(), float("inf"), error_if_nonfinite=True)
         for optimizer, schedule in zip(self.optimizers, self.schedules, strict=True):
             optimizer.step()
             schedule.step()
-        self.metrics.append(torch.stack(((cost - prior).mean(), gradient.norm(dim=1).mean(), norm)).tolist())
+        self.active = active
+        self.metrics.append(torch.stack((self.mean(cost - prior), self.mean(gradient.norm(dim=1)), norm)).tolist())
         return direction.detach(), logs.detach()
 
+    def mean(self, values):
+        if self.active is None:
+            return values.mean()
+        return torch.where(self.active, values, 0.0).sum() / self.active.sum().clamp_min(1)
+
     def accepted(self, a, before, cost, old_cost, g):
-        zero = (a == before).all(1).float().mean()
-        self.metrics[-1].extend(torch.stack(((cost - old_cost).mean(), g.norm(dim=1).mean(), zero)).tolist())
+        zero = self.mean((a == before).all(1).float())
+        self.metrics[-1].extend(torch.stack((self.mean(cost - old_cost), self.mean(g.norm(dim=1)), zero)).tolist())
 
     def save(self, path, opt):
         with path.open("xb") as file:
