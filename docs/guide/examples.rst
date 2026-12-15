@@ -123,7 +123,7 @@ the right shoulder lands farther from the hem. The hands park for the last
 3.25 seconds while the simulation continues.
 Press Space to stop and release both grippers, R to reset or Esc to quit.
 
-The shirt has 4,854 particles and 9,536 triangles on a nominal 8 mm grid. To create
+The default shirt has 4,854 particles and 9,536 triangles on a nominal 8 mm grid. To create
 the starting pose, we dropped the shirt hem first with a wavy cross section and let it
 settle. Reset restores the positions in ``nedo_shirt_start.npy`` in metres, zeroes velocity,
 clears solver history and parks the grippers. Replay uses targets tuned for this
@@ -153,8 +153,25 @@ a mesh edge. The solver starts each step from the velocity prediction used in Ne
 deformable training. It uses FP16 network products and seven iterations per step.
 The example enables ``particle_fp64_reductions`` to reduce variation between replays.
 It uses spatial hashing for self-contact and captures the physics step in a CUDA graph.
-A separate CUDA graph subdivides the render mesh to 38,144 triangles and computes
-normals for lighting. This leaves the simulation mesh unchanged.
+A separate CUDA graph subdivides the default render mesh to 38,144 triangles
+and computes normals for lighting. This leaves the simulation mesh unchanged.
+
+Use ``--mesh 10000`` for the experimental finer shirt. Both panels together have
+19,744 simulation triangles and 78,976 rendered triangles. We transferred the
+crumpled pose to the finer pattern and let it settle for another 480 steps.
+``nedo_shirt_10k.npz`` stores the rest positions, triangles and settled pose.
+This preset uses a 2.25 mm self-contact margin and a wider camera view.
+Use ``--iterations 5`` to try fewer solver iterations. The default is seven.
+
+.. code-block:: console
+
+    uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --mesh 10000 --playback
+    uv run --extra examples --with imageio-ffmpeg -m newton_neural.examples nedo_cloth_teleop --mesh 10000 --headless --video shirt.mp4
+
+The gripper paths were tuned for the default mesh. The finer shirt can stretch
+too far and the shoulders can miss the hem. A 10,000-vertex video or evidence
+export reports a failed motion check and keeps the recording for inspection.
+Tests and benchmarks enforce the same limits on both meshes.
 
 Playback lasts 27 simulated seconds. The viewer draws every 1/240 second step at
 1920 by 1080 with VSync off. It runs as fast as the hardware allows, so wall time can

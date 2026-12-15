@@ -3,6 +3,10 @@
 
 """Grasp and fold a T-shirt on a table with the packaged NeDO deformable optimizer.
 
+Use --mesh 10000 --playback for the finer shirt, or --mesh 10000 --headless
+--video shirt.mp4 to export it with imageio-ffmpeg. This experimental mesh can
+exceed the stretch and alignment limits of the default replay.
+
 Success criteria:
 - The grippers spread the crumpled shirt, turn both cuffs inward and fold the hem.
 - The folded shirt stays under 30 cm wide and 28 cm deep. Both shoulders stay within 2 cm of the hem along the table.
@@ -146,8 +150,15 @@ def damp(
 class Shirt:
     """Step the garment and both grippers with one captured CUDA graph."""
 
-    def __init__(self, drag=1.0, mu=2.6):
-        self.rest, self.faces = shirt()
+    def __init__(self, drag=1.0, mu=2.6, *, mesh=4854, iterations=7):
+        if mesh == 10000:
+            with np.load(Path(__file__).with_name("nedo_shirt_10k.npz")) as garment:
+                self.rest = garment["rest"]
+                self.faces = garment["faces"]
+                self.start = garment["start"]
+        else:
+            self.rest, self.faces = shirt()
+            self.start = np.load(Path(__file__).with_name("nedo_shirt_start.npy"))
         # Store the one-ring neighbors in contiguous rows for the velocity update.
         edges = np.vstack([self.faces[:, pair] for pair in ([0, 1], [1, 2], [2, 0])])
         src, dst = np.unique(np.vstack((edges, edges[:, ::-1])), axis=0).T
@@ -181,7 +192,7 @@ class Shirt:
             integrate_with_external_rigid_solver=True,
             precision="fp16",
             compile=False,
-            iterations=7,
+            iterations=iterations,
             initialization="inertia-velocity-only",
             friction_epsilon=0.009,
             particle_fp64_reductions=True,
@@ -190,7 +201,7 @@ class Shirt:
             particle_edge_contact_buffer_size=256,
             particle_topological_contact_filter_threshold=0,
             particle_self_contact_detector="spatial_hashing",
-            particle_self_contact_margin=0.0032,
+            particle_self_contact_margin=0.00225 if mesh == 10000 else 0.0032,
             particle_self_contact_gap=0.004,
             collision_pipeline=newton.CollisionPipeline(model, soft_contact_max=8192, soft_contact_gap=0.009),
         )
@@ -207,7 +218,6 @@ class Shirt:
         self.pick = np.zeros_like(self.goals)
         self.park()
         # Warm up on the actual crumple so that the table contacts are valid.
-        self.start = np.load(Path(__file__).with_name("nedo_shirt_start.npy"))
         self.state.particle_q.assign(self.start)
         self.simulate()
         with wp.ScopedCapture() as capture:
@@ -410,6 +420,10 @@ def report(sim, render, intervals):
     )
 
 
+class MotionError(ValueError):
+    """The replay missed a physical target for a grasp, fold or settling phase."""
+
+
 def check_motion(trajectory, shirt):
     """Check clearance, edge extension and spread in physical coordinates."""
     if not np.isfinite(trajectory).all():
@@ -434,7 +448,7 @@ def check_motion(trajectory, shirt):
         cuff = sign * shirt.rest[:, 0] > 0.236
         x = trajectory[:, cuff, 0]
         if sign * (x[spread].mean() - x[frame].mean()) < 0.10 or abs(x[-1].mean()) > 0.14:
-            raise ValueError("A sleeve did not fold inward or the fold reopened")
+            raise MotionError("A sleeve did not fold inward or the fold reopened")
     # Measure each half separately so a skewed fold cannot pass by averaging the two sides.
     shoulder = (shirt.rest[:, 1] > 0.19) & (np.abs(shirt.rest[:, 0]) <= 0.16)
     hem = shirt.rest[:, 1] < -0.199
@@ -445,7 +459,7 @@ def check_motion(trajectory, shirt):
     peak_stack = settled[:, :, 2].max()
     print(f"Peak mean shoulder height {peak_shoulder * 1000:.1f} mm, settled peak {peak_stack * 1000:.1f} mm")
     if peak_shoulder > 0.065 or peak_stack > 0.090:
-        raise ValueError("The top layer curled up after release")
+        raise MotionError("The top layer curled up after release")
     for side in (-1, 1):
         half = side * shirt.rest[:, 0] > 0
         gap = settled[:, shoulder & half, 1].mean(axis=1) - settled[:, hem & half, 1].mean(axis=1)
@@ -454,7 +468,7 @@ def check_motion(trajectory, shirt):
             f"{gap.min() * 1000:.1f} to {gap.max() * 1000:.1f} mm"
         )
         if np.abs(gap).max() > 0.020:
-            raise ValueError("Shoulders and hem did not line up after release")
+            raise MotionError("Shoulders and hem did not line up after release")
     # Also check every step so oscillations cannot hide between video samples.
     for settling, hold in enumerate((trajectory[SIM_HZ : 2 * SIM_HZ], trajectory[-SIM_HZ // 2 :])):
         if settling:
@@ -462,7 +476,7 @@ def check_motion(trajectory, shirt):
             drift_mm = 1000 * np.sqrt(np.mean(np.sum((hold[-1] - hold[0]) ** 2, axis=1)))
             print(f"Final half-second drift: {drift_mm:.3f} mm RMS")
             if drift_mm > 5.0:
-                raise ValueError("Fold still sliding at the end of playback")
+                raise MotionError("Fold still sliding at the end of playback")
         for hz, limit_mm in ((SIM_HZ, 0.05), (VIDEO_FPS, 0.15)):
             motion = np.diff(hold[:: SIM_HZ // hz], axis=0)
             rms_mm = 1000 * np.sqrt(np.mean(np.sum(motion**2, axis=2)))
@@ -472,7 +486,7 @@ def check_motion(trajectory, shirt):
                 rms_mm = 1000 * np.sqrt(np.mean(np.sum(residual**2, axis=2)))
                 print(f"After removing linear drift: {rms_mm:.3f} mm RMS")
             if rms_mm > limit_mm:
-                raise ValueError(f"Resting displacement exceeds {limit_mm} mm RMS at {hz} Hz")
+                raise MotionError(f"Resting displacement exceeds {limit_mm} mm RMS at {hz} Hz")
     if (
         z.min() < 0
         or z[lift].min() < 0.025
@@ -483,7 +497,7 @@ def check_motion(trajectory, shirt):
         or span[-1, 0] > 0.30
         or stretch.max() > 1.5
     ):
-        raise ValueError("Check table contact, lift, spread, fold or stretch")
+        raise MotionError("Check table contact, lift, spread, fold or stretch")
 
 
 def export_replay(view, args, positions, joint_history, rates):
@@ -507,9 +521,12 @@ def export_replay(view, args, positions, joint_history, rates):
         )
         writer.send(None)
     try:
+        stride = SIM_HZ // VIDEO_FPS
+        # The 10k recording samples the last step of each video interval.
+        sample = stride - 1 if args.mesh == 10000 else 0
         for frame, rate in enumerate(rates):
             save_still = args.evidence and frame in STILLS
-            save_video = writer is not None and frame % (SIM_HZ // VIDEO_FPS) == 0
+            save_video = writer is not None and frame % stride == sample
             if save_video or save_still:
                 view.window.dispatch_events()
                 if view.window.has_exit:
@@ -538,6 +555,10 @@ def main():
     parser.add_argument("--video", type=Path, help="Save an MP4 of one replay. Requires imageio-ffmpeg.")
     parser.add_argument("--evidence", type=Path, help="Save selected PNG images and all displayed particle positions.")
     parser.add_argument("--drag", type=float, default=1.0, help="Free velocity damping rate in inverse seconds.")
+    parser.add_argument("--mesh", type=int, choices=(4854, 10000), default=4854, help="Shirt vertex count.")
+    parser.add_argument(
+        "--iterations", type=int, choices=(5, 7), default=7, help="NeDO iterations per simulation step."
+    )
     args = parser.parse_args()
     if not 0 <= args.drag <= 20:
         parser.error("--drag must be between 0 and 20")
@@ -548,7 +569,7 @@ def main():
     if not wp.is_cuda_available() or not wp.get_device(args.device).is_cuda:
         raise RuntimeError("The spatial hashing detector requires a CUDA device.")
     wp.set_device(args.device)
-    shirt = Shirt(args.drag)
+    shirt = Shirt(args.drag, mesh=args.mesh, iterations=args.iterations)
     if args.viewer == "null":
         if args.benchmark or args.video or args.headless or args.evidence:
             parser.error("Use --viewer gl for rendered playback.")
@@ -580,7 +601,7 @@ def main():
             np.testing.assert_array_equal(shirt.state.particle_q.numpy(), shirt.start)
             np.testing.assert_array_equal(shirt.state.particle_qd.numpy(), 0.0)
             # With frictionless fingers the same trajectory must fail to lift the shirt.
-            slippery = Shirt(args.drag, mu=0.0)
+            slippery = Shirt(args.drag, mu=0.0, mesh=args.mesh, iterations=args.iterations)
             for k in range(200 * SIM_HZ // TICKS + 1):
                 slippery.playback(k)
                 slippery.advance()
@@ -598,7 +619,8 @@ def main():
         )
     from newton_neural.examples.nedo_shirt_view import HEIGHT, WIDTH, View  # noqa: PLC0415 - Set EGL options first.
 
-    view = View(shirt.rest, shirt.faces, SIM_HZ)
+    camera = {"zoom": 0.96, "vertical_offset": 0.38} if args.mesh == 10000 else {}
+    view = View(shirt.rest, shirt.faces, SIM_HZ, **camera)
     once = bool(args.test or args.headless or args.benchmark or args.video or args.evidence)
     if once:
         view.frame = 0
@@ -606,7 +628,7 @@ def main():
         view.controls(shirt, args.playback)
     print(
         f"{WIDTH}x{HEIGHT}, uncapped, {SIM_HZ} Hz simulation, {len(shirt.q)} particles, "
-        f"{len(shirt.faces)} triangles, FP16 network, CUDA graphs, "
+        f"{len(shirt.faces)} triangles, {args.iterations} iterations, FP16 network, CUDA graphs, "
         f"{shirt.solver.particle_self_contact_detector}, drag {args.drag:g}/s"
     )
     if args.evidence:
@@ -670,7 +692,13 @@ def main():
                     comments="",
                 )
             report(sim, render, intervals)
-            check_motion(trajectory, shirt)
+            try:
+                check_motion(trajectory, shirt)
+            except MotionError as exc:
+                # Keep diagnostic recordings of missed folds. Tests and benchmarks remain strict.
+                if args.mesh != 10000 or args.test or not (args.video or args.evidence):
+                    raise
+                print(f"Experimental 10k replay failed motion checks: {exc}")
             if args.video or args.evidence:
                 export_replay(view, args, trajectory, joint_history, rates)
     finally:

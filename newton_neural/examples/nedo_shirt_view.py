@@ -22,6 +22,7 @@ in vec3 position;
 in vec3 normal;
 in vec3 pattern;
 uniform mat3 camera;
+uniform float vertical_offset;
 uniform bool shadow;
 uniform vec4 left_tool, right_tool;
 uniform vec2 left_yaw, right_yaw;
@@ -39,7 +40,7 @@ void main(){
         n.xy=turn*n.xy;
     }
     light = vec3(p.x+.44*p.z,p.y+.32*p.z,-p.z)*vec3(1.55,1.55,1.);
-    gl_Position=vec4(shadow ? light : camera*p-vec3(0,.311,0),1.);
+    gl_Position=vec4(shadow ? light : camera*p-vec3(0,vertical_offset,0),1.);
 }
 """
 
@@ -252,7 +253,9 @@ def gripper_mesh(program):
 
 
 class View:
-    def __init__(self, rest, faces, fps):
+    def __init__(self, rest, faces, fps, *, zoom=1.0, vertical_offset=0.311):
+        self.zoom = zoom
+        self.vertical_offset = vertical_offset
         self.fps = fps
         self.window = pyglet.window.Window(
             WIDTH,
@@ -263,6 +266,7 @@ class View:
         )
         print("OpenGL", gl.gl_info.get_renderer())
         self.program = ShaderProgram(Shader(VERTEX, "vertex"), Shader(FRAGMENT, "fragment"))
+        self.program["vertical_offset"] = vertical_offset
         self.depth = pyglet.image.Texture.create(
             SHADOW, SHADOW, internalformat=gl.GL_DEPTH_COMPONENT24, fmt=gl.GL_DEPTH_COMPONENT, blank_data=False
         )
@@ -309,6 +313,7 @@ class View:
         self.camera = np.array([[x, y, 0], [-y * s, x * s, c], [-y * c, x * c, -s]]) * np.array(
             [[1.75], [1.75 * WIDTH / HEIGHT], [1.0]]
         )
+        self.camera[:2] *= self.zoom
 
     def draw(self, positions, joints, frame, measured_fps):
         q, normals = self.surface.refine(positions)
@@ -383,7 +388,7 @@ class View:
         gl.glFinish()
 
     def project(self, q):
-        return (q @ self.camera.T + [1.0, 0.689, 0.0]) * [WIDTH / 2, HEIGHT / 2, 1.0]
+        return (q @ self.camera.T + [1.0, 1.0 - self.vertical_offset, 0.0]) * [WIDTH / 2, HEIGHT / 2, 1.0]
 
     def controls(self, shirt, play):
         """Keep two independent jaw commands active so one mouse can manipulate both sides."""
