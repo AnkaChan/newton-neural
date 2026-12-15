@@ -10,12 +10,24 @@ import argparse
 import faulthandler
 import hashlib
 import json
+import os
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+# Give each simulator one GPU. Keep torchrun's distributed environment out of the frozen RSL policy.
+workers = int(os.environ.get("WORLD_SIZE", "1"))
+rank = int(os.environ.get("RANK", "0"))
+if workers > 1:
+    local = int(os.environ["LOCAL_RANK"])
+    devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = (
+        devices.split(",")[local] if devices and "," in devices else devices or str(local)
+    )
+    for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+        os.environ.pop(key)
 import mujoco  # noqa: TID253
 import mujoco_warp  # noqa: TID253
 import newton
@@ -35,12 +47,14 @@ for package in sorted((LAB / "source").iterdir()):
 
 import gymnasium as gym
 from benchmark import measure
+from embodied import DirectSolver, EmbodiedOptimizer
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.utils import configclass, to_dict
 from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
 from isaaclab_newton.physics.newton_solver import solver_kwargs
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
+from owner_training import check_replicas
 from pilot import PairedAudit, PilotSolver, TargetPerturbation, Trainer, build_optimizer
 from rsl_rl.runners import OnPolicyRunner
 
@@ -56,8 +70,12 @@ class ReducedSolver(MJWarpSolver):
         if model._has_body_variants:
             kwargs["separate_worlds"] = True
         with torch.random.fork_rng(devices=[model.device.ordinal]):
-            optimizer = build_optimizer(
-                args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights
+            optimizer = (
+                EmbodiedOptimizer(args.embodied, args.nedo_checkpoint)
+                if args.embodied
+                else build_optimizer(
+                    args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights
+                )
             )
             native = bool(args.audit_peer or (args.train_updates and args.train_rollout == "native"))
             return self.solver_class(model, optimizer=optimizer, native_starts=native, **kwargs)
@@ -74,6 +92,7 @@ parser.add_argument("--solver", choices=["mjwarp", "nedo"], default="nedo")
 parser.add_argument("--comparison", choices=["pipelines"], default="pipelines")
 parser.add_argument("--nedo-checkpoint", type=Path)
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
+parser.add_argument("--embodied", choices=("plain", "inertia"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
 parser.add_argument(
     "--audit-peer", type=Path, help="Compare scale scope or root weight sharing on identical native starts"
@@ -97,6 +116,20 @@ parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--output", type=Path, required=True)
 add_launcher_args(parser)
 args, overrides = setup_preset_cli(parser)
+if workers > 1 and not (args.embodied and args.train_updates):
+    parser.error("Use torchrun only for embodied training")
+if args.embodied:
+    if (
+        args.scale_scope != "embodiment"
+        or args.root_weights == "shared"
+        or args.history != "clear"
+        or args.audit_peer
+        or args.solver != "nedo"
+        or args.train_rollout != "native"
+    ):
+        parser.error("Use independent embodied weights, clear history and native training starts")
+    ReducedSolver.solver_class = DirectSolver
+    args.seed += rank
 if args.perturb_target_rad and (
     not 0 < args.perturb_target_rad <= 0.001
     or not args.train_updates
@@ -200,6 +233,17 @@ with launch_simulation(cfg, args):
                 else None,
                 numerical_solver_fallback=False,
             )
+            if args.embodied:
+                identity.update(
+                    **opt.optimizer.weights.metadata,
+                    neural_optimizer_implementation="EmbodiedOptimizer",
+                    embodied_source_sha256=hashlib.sha256(
+                        Path(__file__).with_name("embodied.py").read_bytes()
+                    ).hexdigest(),
+                    workers=workers,
+                    global_worlds=args.num_envs * workers,
+                    rollout_seeds=list(range(args.seed - rank, args.seed - rank + workers)),
+                )
             if args.audit_peer:
                 other = torch.load(args.audit_peer, map_location="cpu", weights_only=True)["scope"]
                 peer = build_optimizer(other, args.history, args.audit_peer)
@@ -229,6 +273,11 @@ with launch_simulation(cfg, args):
                 args.output.write_text(json.dumps(identity, indent=2, default=str, allow_nan=False))
                 sys.exit(0)
             if args.train_updates:
+                if workers > 1:
+                    torch.distributed.init_process_group(
+                        "nccl", rank=rank, world_size=workers, device_id=torch.device("cuda:0")
+                    )
+                    check_replicas(opt.optimizer.weights)
                 trainer = Trainer(opt.optimizer.weights, args.train_updates)
                 opt.trainer = trainer
                 if args.perturb_target_rad:
@@ -246,7 +295,34 @@ with launch_simulation(cfg, args):
                         steps += 1
                         if len(trainer.metrics) == previous:
                             raise RuntimeError("No online updates during a policy action")
-                        print("Training updates", len(trainer.metrics), flush=True)
+                        if args.embodied and steps == 1:
+                            props = opt.optimizer.features[[0, 1, 3, 4], :, 42:52]
+                            if not torch.isfinite(props).all() or bool(props.any()) != opt.optimizer.inertia:
+                                raise RuntimeError("Unexpected physical input channels")
+                            identity["inertia_input_ranges"] = torch.stack((props.amin(1), props.amax(1)), 1).tolist()
+                        if rank == 0:
+                            print(
+                                "Training updates",
+                                len(trainer.metrics),
+                                "workers",
+                                workers,
+                                "rank zero metrics",
+                                trainer.metrics[-1],
+                                flush=True,
+                            )
+                if workers > 1:
+                    check_replicas(opt.optimizer.weights)
+                    all_metrics = torch.tensor(trainer.metrics, dtype=torch.float64, device="cuda")
+                    torch.distributed.all_reduce(all_metrics, op=torch.distributed.ReduceOp.AVG)
+                    changed = torch.tensor(opt.perturbation.changed if opt.perturbation else 0, device="cuda")
+                    torch.distributed.all_reduce(changed)
+                    torch.distributed.destroy_process_group()
+                    if rank:
+                        sys.exit(0)
+                    trainer.metrics = all_metrics.tolist()
+                    if opt.perturbation:
+                        opt.perturbation.changed = int(changed)
+                    identity["replicas_verified"] = True
                 path = args.output.with_suffix(".pt")
                 trainer.save(path, opt)
                 identity.update(

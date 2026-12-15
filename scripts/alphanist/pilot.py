@@ -9,6 +9,7 @@ from dataclasses import replace
 
 import torch
 import warp as wp
+from owner_training import average_gradients, owner_optimizers
 from torch import nn
 
 from newton_neural.nedo import NeDOFranka, NeDOFreeBody, NeDOHinge, NeDOReduced, SolverNeDOReduced
@@ -124,14 +125,17 @@ class Trainer:
     def __init__(self, network, updates):
         self.target = updates
         self.metrics = []
-        matrices, other = [], []
-        for name, param in network.named_parameters():
-            output = "direction.2." in name or name.startswith("scales.2.")
-            (matrices if param.ndim == 2 and not output else other).append(param)
-        self.optimizers = [
-            torch.optim.Muon(matrices, lr=3.5e-5, adjust_lr_fn="match_rms_adamw"),
-            torch.optim.AdamW(other, lr=3.5e-5),
-        ]
+        if hasattr(network, "metadata"):
+            self.optimizers = owner_optimizers(network)
+        else:
+            matrices, other = [], []
+            for name, param in network.named_parameters():
+                output = "direction.2." in name or name.startswith("scales.2.")
+                (matrices if param.ndim == 2 and not output else other).append(param)
+            self.optimizers = [
+                torch.optim.Muon(matrices, lr=3.5e-5, adjust_lr_fn="match_rms_adamw"),
+                torch.optim.AdamW(other, lr=3.5e-5),
+            ]
         self.schedules = [torch.optim.lr_scheduler.CosineAnnealingLR(o, 1000000, eta_min=1e-7) for o in self.optimizers]
 
     @property
@@ -151,6 +155,8 @@ class Trainer:
         heads = (direction, logs)
         responses = torch.autograd.grad(displacement, heads, gradient, retain_graph=True)
         torch.autograd.backward(heads, [nn.functional.normalize(x, dim=1) / len(features) for x in responses])
+        if torch.distributed.is_initialized():
+            average_gradients(opt.optimizer.weights)
         norm = nn.utils.clip_grad_norm_(opt.optimizer.weights.parameters(), float("inf"), error_if_nonfinite=True)
         for optimizer, schedule in zip(self.optimizers, self.schedules, strict=True):
             optimizer.step()
@@ -167,6 +173,7 @@ class Trainer:
             torch.save(
                 {
                     "version": 1,
+                    **getattr(opt.optimizer.weights, "metadata", {}),
                     "root_weights": opt.optimizer.weights.root_weights,
                     "scope": opt.optimizer.scale_by,
                     "network": opt.optimizer.weights.state_dict(),

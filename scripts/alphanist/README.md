@@ -40,6 +40,47 @@ independent. The scale head shares parameters. The `embodiment` setting gives Al
 The `world` setting pools all nodes to produce one translation and one rotation scale per world.
 The door scene uses `NeDOReduced([NeDOFranka(), NeDOHinge()])` and three local scales.
 
+## Fixed embodiments and generic reduced models
+
+The 2026-12-15 design decision selects a dense encoder, residual MLP and decoder for a fixed embodiment.
+Mix the owner's entire `n`-DOF gradient in one latent vector. Decode `n` directions and one scale per
+active unit group. For Franka, `n = 9` includes both fingers. Concatenating the pilot's optional three
+history pairs gives 63 inputs. Keep each owner's history separate and solve one coupled MJWarp problem.
+
+The code below describes the existing pilot. Its `NeDOFranka` uses one round of neighbor averaging on a
+fixed joint graph. Preserve this approach as a candidate for generic reduced models across joint trees.
+The earlier 100k and 500k checkpoints used that graph and line search.
+
+### Fixed AlphaNIST experiment
+
+Use `--embodied plain` or `--embodied inertia` for direct learned steps. Each of the five owners has
+independent weights, two log scales and three local history pairs. Batch the five dense networks with
+the same matrix shapes, 64 → 96 → 256 → 96 → 16. The decoder uses the first 6 or 9 channels for direction
+and channels 9 and 10 for linear and angular scale changes. Ignore the remaining outputs. The learned
+path takes the full step during training and deployment. It never searches or rolls back. The numerical
+solver still supplies training starts with its original Newton and line search caps.
+
+Both arms keep all physical inertia in MJWarp. The control leaves free-root channels 42 through 51 at
+zero. The other arm reads the live mass, COM offset and inertia about the COM in body axes, ordered
+xx, yy, zz, xy, xz, yz. Apply asinh after dividing by 0.1 kg, 0.01 m and 1e-5 kg m² respectively.
+Franka uses the same 63 inputs in both arms. Reject checkpoints from the other arm.
+
+Run one training seed per arm. Give each rank 256 environments and a separate random stream starting
+at 43 plus its rank. Both arms use the same stream assignment and network seed 394327. Average gradients
+across ranks with NCCL before each Muon and AdamW step. Muon orthogonalizes each owner's matrices
+separately. For eight ranks one update covers 2,048 worlds. Save one checkpoint after verifying the
+replicas. Use the same mode for evaluation with seed 42, 256 worlds and 10, 30 and 60 iterations.
+
+From the pinned Isaac Lab environment, run the following command once per mode with a fresh output path.
+
+```bash
+mode=inertia
+uv run --no-project -- "$ALPHANIST_LAB/.venv/bin/python" -m torch.distributed.run --standalone --nproc_per_node=8 \
+  scripts/alphanist/replay.py --isaaclab "$ALPHANIST_LAB" --comparison pipelines --num_envs 256 \
+  --embodied "$mode" --iterations 30 --seed 43 --train-updates 500000 --perturb-target-rad 0.001 \
+  --benchmark-steps 0 --output "results/$mode.json" presets=newton_mjwarp env.sim.physics.num_substeps=2 visualizer=none
+```
+
 ## Add an embodiment
 
 Derive from `NeuralReducedOptimizer`. Declare the joint types in MuJoCo order. The base class checks
