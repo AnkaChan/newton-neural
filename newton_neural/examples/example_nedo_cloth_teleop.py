@@ -5,6 +5,7 @@
 
 Success criteria:
 - The shirt starts bunched, clears the table, spreads out and folds to less than 28 cm in depth.
+- The resting shirt moves less than 0.15 mm RMS per video frame.
 - The shirt stays above the table and the edge lengths stay below 1.5 times their rest lengths.
 
 Runs:
@@ -86,11 +87,14 @@ def shirt():
 def drive(
     q: wp.array[wp.vec3],
     qd: wp.array[wp.vec3],
+    neighbors: wp.array[int],
+    starts: wp.array[int],
     hand: wp.array[int],
     offset: wp.array[wp.vec3],
     targets: wp.array[wp.vec3],
     dt: float,
     drag: float,
+    velocity: wp.array[wp.vec3],
 ):
     i = wp.tid()
     h = hand[i]
@@ -98,9 +102,13 @@ def drive(
         delta = targets[h] + offset[i] - q[i]
         # A velocity servo capped at 1 m/s leaves position updates to the contact solver.
         step = delta * wp.min(0.32, dt / wp.max(wp.length(delta), 1.0e-7))
-        qd[i] = step / dt
+        velocity[i] = step / dt
     else:
-        qd[i] = qd[i] * (1.0 - dt * drag)
+        # Dampen relative motion along cloth edges. Separate layers in contact can still slide.
+        delta_v = wp.vec3(0.0)
+        for j in range(starts[i], starts[i + 1]):
+            delta_v += qd[neighbors[j]] - qd[i]
+        velocity[i] = (qd[i] + 0.55 * delta_v / float(starts[i + 1] - starts[i])) * (1.0 - dt * drag)
 
 
 class Shirt:
@@ -108,8 +116,13 @@ class Shirt:
 
     def __init__(self, drag=4.0):
         self.rest, self.faces = shirt()
+        # Store the one-ring neighbors in contiguous rows for the velocity update.
+        edges = np.vstack([self.faces[:, pair] for pair in ([0, 1], [1, 2], [2, 0])])
+        src, dst = np.unique(np.vstack((edges, edges[:, ::-1])), axis=0).T
+        self.neighbors = wp.array(dst, dtype=int)
+        self.starts = wp.array(np.r_[0, np.bincount(src).cumsum()], dtype=int)
         b = newton.ModelBuilder()
-        b.add_ground_plane(cfg=shape_cfg(ke=1.0e4))
+        b.add_ground_plane(cfg=shape_cfg(ke=100.0))
         b.add_cloth_mesh(
             pos=wp.vec3(0.0),
             rot=wp.quat_identity(),
@@ -125,15 +138,17 @@ class Shirt:
             edge_kd=0.0000003,
             particle_radius=0.0017,
         )
-        model = finish(b, soft_ke=1000.0, soft_mu=0.55)
-        model.soft_contact_kd = 0.03
+        model = finish(b, soft_ke=100.0, soft_mu=0.55)
+        model.soft_contact_kd = 0.001
         # Across a seam, opposing layers can be only two rings apart.
         # Keep their contacts and let the detector skip shared vertices.
         self.solver = SolverNeDO(
             model,
             precision="fp16",
             compile=False,
-            iterations=6,
+            iterations=7,
+            initialization="inertia-velocity-only",
+            friction_epsilon=0.02,
             particle_enable_self_contact=True,
             particle_topological_contact_filter_threshold=0,
             particle_self_contact_detector="spatial_hashing",
@@ -166,16 +181,18 @@ class Shirt:
             inputs=[
                 self.next.particle_q,
                 self.next.particle_qd,
+                self.neighbors,
+                self.starts,
                 self.hand,
                 self.local,
                 self.targets,
                 DT,
                 self.drag,
             ],
+            outputs=[self.state.particle_qd],
         )
         # Replay advances a single step, so the results must feed the same graph inputs.
         wp.copy(self.state.particle_q, self.next.particle_q)
-        wp.copy(self.state.particle_qd, self.next.particle_qd)
 
     def reset(self):
         self.goals.fill(0.0)
@@ -268,6 +285,14 @@ def check_motion(trajectory, shirt):
     )
     span = np.ptp(trajectory, axis=1)
     print("XYZ spans in metres at reset, spread and finish", span[[0, spread, -1]].round(3))
+    # Also check every step so oscillations cannot hide between video samples.
+    for hold in (trajectory[SIM_HZ : 2 * SIM_HZ], trajectory[-SIM_HZ // 2 :]):
+        for hz, limit_mm in ((SIM_HZ, 0.05), (VIDEO_FPS, 0.15)):
+            motion = np.diff(hold[:: SIM_HZ // hz], axis=0)
+            rms_mm = 1000 * np.sqrt(np.mean(np.sum(motion**2, axis=2)))
+            print(f"Resting displacement at {hz} Hz: {rms_mm:.3f} mm RMS")
+            if rms_mm > limit_mm:
+                raise ValueError(f"Resting displacement exceeds {limit_mm} mm RMS at {hz} Hz")
     if (
         z.min() < 0
         or z[lift].min() < 0.025

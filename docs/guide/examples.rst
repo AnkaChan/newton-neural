@@ -127,14 +127,20 @@ Each grip acts on particles within 21 mm of the pick, so it can catch multiple l
 The hands impose a velocity target limited to 1 m/s. They do not model rigid fingers or slip.
 The fabric settings approximate cotton jersey. ``--drag 4`` damps free particle velocity at
 4 per second in addition to membrane, bending and contact damping. Use ``--drag 0`` to
-remove this extra damping. The solver uses FP16 network products and six iterations per
-step. A separate CUDA graph subdivides the render mesh to 38,144 triangles and computes
+remove this extra damping. To suppress small vibrations, each free particle blends
+55% of the mean velocity of its mesh neighbors into its velocity before drag. Particles
+on opposite sides of a fold exchange no velocity through this term unless they share
+a mesh edge. The solver starts each step from the velocity prediction used in NeDO
+deformable training. It uses FP16 network products and seven iterations per step.
+A separate CUDA graph subdivides the render mesh to 38,144 triangles and computes
 normals for lighting. This leaves the simulation mesh unchanged.
 
 Playback lasts 11 simulated seconds. The viewer draws every 1/240 second step at
 1920 by 1080 with VSync off. It runs as fast as the hardware allows, so wall time can
 differ from simulation time. Use ``--headless`` for EGL or ``--benchmark`` to run a single
 measured replay in a window. Both check lift, spread, fold, stretch and table clearance.
+From 1 to 2 seconds and during the final half second of playback, the checks limit
+root mean square displacement to 0.05 mm per simulation step and 0.15 mm per video frame.
 Set ``EGL_DEVICE_ID`` if EGL numbers GPUs differently.
 
 The counters update every 12 steps using the last 48 completed frames after warm-up.

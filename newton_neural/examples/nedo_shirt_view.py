@@ -45,6 +45,16 @@ float noise(vec2 xy){
     return fract((a.x+a.y)*a.z);
 }
 
+// Blend neighboring yarn samples and fade detail smaller than a pixel.
+float yarn(vec2 st){
+    vec2 cell=floor(st);
+    vec2 t=smoothstep(vec2(0.),vec2(1.),fract(st));
+    float a=mix(noise(cell),noise(cell+vec2(1.,0.)),t.x);
+    float b=mix(noise(cell+vec2(0.,1.)),noise(cell+vec2(1.)),t.x);
+    vec2 footprint=fwidth(st);
+    return (mix(a,b,t.y)-.5)*(1.-smoothstep(.65,1.65,max(footprint.x,footprint.y)));
+}
+
 float visibility(){
     vec3 c=light*.5+.5;
     if(any(greaterThan(abs(light.xy),vec2(.98)))) return 1.;
@@ -74,9 +84,9 @@ vec3 jersey(){
         if(badge.y>0.) dye=vec3(1.,.58,.29);
         else if(fract(badge.y*180.+.15)<.6) dye=trim;
     }
-    float slub=noise(floor(st*vec2(120.,1300.)));
-    float fiber=noise(floor(st*1500.));
-    return dye*(.92+.065*slub+.095*fiber);
+    float slub=yarn(st*vec2(120.,1000.));
+    float fiber=yarn(st*1100.);
+    return dye*(1.+.065*slub+.095*fiber);
 }
 
 void main(){
