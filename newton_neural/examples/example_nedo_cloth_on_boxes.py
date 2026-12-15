@@ -60,6 +60,7 @@ class Example(ExampleNeDO):
             camera=look_at((0.8, -0.8, 0.55), (0.0, 0.0, 0.12)),
             solver_options={
                 "particle_enable_self_contact": True,
+                "particle_self_contact_detector": args.self_contact_detector,
                 "particle_self_contact_margin": 0.005,
                 "particle_self_contact_gap": 0.005,
             },
@@ -79,5 +80,7 @@ class Example(ExampleNeDO):
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init(newton.examples.create_parser())
+    parser = newton.examples.create_parser()
+    parser.add_argument("--self-contact-detector", choices=("bvh", "spatial_hashing"), default="bvh")
+    viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)
