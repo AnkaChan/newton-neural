@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import warp as wp
 from nedo_rigid import NeDORigidTraining
-from nedo_rigid.assets import AssetPool, Source
+from nedo_rigid.assets import AssetPool, Source, load_source
 from nedo_rigid.contact import NewtonCollider
 from nedo_rigid.energy import StepContext, body_gradient, dof_coordinates, energy_terms, joint_coordinates
 from nedo_rigid.lie import quat_exp, quat_mul
@@ -30,6 +30,32 @@ def box(builder, half=(0.1, 0.1, 0.1)):
 
 
 class ImportTest(unittest.TestCase):
+    def test_kamino_cart_keeps_floor_contact_but_ignores_rail(self):
+        builder = newton.ModelBuilder()
+        floor = builder.add_ground_plane()
+        cart = builder.add_link()
+        builder.add_shape_box(cart, hx=0.1, hy=0.25, hz=0.1, label="/cartpole/RigidBodies/cart/Geometry/box")
+        builder.add_shape_box(-1, hx=0.015, hy=4.0, hz=0.015, label="/cartpole/StaticGeometry/rail")
+        builder.add_articulation([builder.add_joint_prismatic(-1, cart, axis=newton.Axis.Y)])
+        meta = {"name": "cart", "kind": "scene", "example": "kamino_basic_heterogeneous", "example_args": []}
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("nedo_rigid.assets.capture_example", return_value=(None, builder)),
+        ):
+            np.savez(Path(folder, "cart.npz"), poses=np.zeros((1, 1, 7)), twists=np.zeros((1, 1, 6)), targets=[[0.0]])
+            source = load_source(Path(folder), meta)
+        scene = source.builder.finalize(device="cpu")
+        model = from_newton(scene, device="cpu")
+        x, q = newton_poses(scene, device="cpu")
+        x[0, 2] = 0.09
+        collider = NewtonCollider(scene, model)
+        contacts = collider.detect(x, q)
+        count = len(contacts.world)
+        self.assertEqual(count, 4)
+        a = collider.contacts.rigid_contact_shape0.numpy()[:count]
+        b = collider.contacts.rigid_contact_shape1.numpy()[:count]
+        self.assertTrue(np.all((a == floor) | (b == floor)))
+
     def test_world_hinge_retains_floor_contacts(self):
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
