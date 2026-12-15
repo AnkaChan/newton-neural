@@ -5,7 +5,8 @@
 
 Success criteria:
 - The grippers spread the crumpled shirt, turn both cuffs inward and fold the hem.
-- The folded shirt stays under 30 cm wide and 28 cm deep. Both shoulders finish within 2 cm of the hem along the table.
+- The folded shirt stays under 30 cm wide and 28 cm deep. Both shoulders stay within 2 cm of the hem along the table.
+- The shoulders stay below 65 mm on average after the last grasp. The folded stack settles below 90 mm.
 - Resting vibration stays below 0.15 mm RMS per video frame. Final drift stays below 5 mm RMS in half a second.
 - The shirt stays above the table and the edge lengths stay below 1.5 times their rest lengths.
 
@@ -34,7 +35,7 @@ DT = 1 / SIM_HZ
 VIDEO_FPS = 60
 # The hand path uses 40 keyframe ticks per simulated second, interpolated at every solver step.
 TICKS = 40
-FRAMES = 24 * SIM_HZ
+FRAMES = 27 * SIM_HZ
 STILLS = tuple(
     t * SIM_HZ // TICKS
     for t in (
@@ -65,7 +66,7 @@ STILLS = tuple(
         834,
         878,
         904,
-        952,
+        1072,
     )
 )
 CELL = 0.008
@@ -88,7 +89,7 @@ FOLD = (
     (218, HALF_SPAN, 0.259, 0.127),
     (248, HALF_SPAN, 0.158, 0.158),
     (280, HALF_SPAN, 0.026, 0.10),
-    (298, HALF_SPAN, -0.046, 0.047),
+    (298, HALF_SPAN, -0.023, 0.056),
 )
 
 
@@ -281,13 +282,13 @@ class Shirt:
             pose[5:7] = [np.sin(angle), np.cos(angle)]
             if not closing:
                 if t <= 34:
-                    # At the hem, open wider and slide clear of the top layer before lifting away.
-                    opening = 0.034 if self.at_hem[h] else RELEASE
-                    delay = 2 if self.at_hem[h] else 0
+                    # At the hem, keep the rear finger close so it can slide off the collar before rising.
+                    opening = 0.012 if self.at_hem[h] else RELEASE
+                    delay = 4 if self.at_hem[h] else 0
                     pose[7:] = gap + (opening - gap) * ease(t / 4) + (OPEN - opening) * ease((t - 16) / 14)
                     pose[:3] = start + (PARK[h] - start) * ease((t - 16) / 18)
                     if self.at_hem[h]:
-                        pose[1] -= 0.036 * ease(t / 13) * ease((33 - t) / 15)
+                        pose[1] -= 0.058 * ease(t / 9) * ease((33 - t) / 15)
                     # Clear the garment before traversing.
                     high = max(start[2], PARK[h, 2])
                     pose[2] = (
@@ -324,24 +325,25 @@ class Shirt:
 
     def smooth(self, t):
         """Press the stack with open fingers, spread them and lift away."""
-        self.pressing = t < 90
-        move = ease(t / 18) - ease((t - 72) / 18)
-        press = ease((t - 18) / 20) - ease((t - 52) / 20)
-        pull = ease((t - 34) / 18)
+        self.pressing = t < 110
+        move = ease(t / 18) - ease((t - 92) / 18)
+        press = ease((t - 18) / 20) - ease((t - 72) / 20)
+        pull = ease((t - 36) / 36)
         yaw = move * np.pi / 4
         for h, pose in enumerate(self.joints):
             pose[5:7] = [np.sin(yaw), np.cos(yaw)]
-            x = 0.024 + (2 * h - 1) * (HALF_SPAN + 0.010 * pull)
-            y = 0.056 - 0.048 * pull
+            x = 0.024 + (2 * h - 1) * (HALF_SPAN + 0.007 * pull)
+            # The right shoulder lands farther from the hem. Give it a longer stroke.
+            y = 0.044 - (0.010 if h == 0 else 0.026) * pull
             pose[0] = PARK[h, 0] + (x - PARK[h, 0]) * move
             pose[1] = PARK[h, 1] + (y - PARK[h, 1]) * move
-            pose[2] = PARK[h, 2] + (0.043 - PARK[h, 2]) * press
-            pose[7:] = OPEN + (0.024 + 0.010 * pull - OPEN) * move
+            pose[2] = PARK[h, 2] + (0.040 - PARK[h, 2]) * press
+            pose[7:] = OPEN + (0.012 + 0.002 * pull - OPEN) * move
 
     def playback(self, k):
         """Spread the shirt, fold each side inward and fold the shoulders toward the hem."""
         tick = k * TICKS / SIM_HZ
-        if 840 <= tick <= 930:
+        if 840 <= tick <= 950:
             self.smooth(tick - 840)
             return
         for start, duration, side in ((124, 158, 0), (360, 88, -1), (528, 88, 1), (696, 110, 0)):
@@ -436,11 +438,22 @@ def check_motion(trajectory, shirt):
     # Measure each half separately so a skewed fold cannot pass by averaging the two sides.
     shoulder = (shirt.rest[:, 1] > 0.19) & (np.abs(shirt.rest[:, 0]) <= 0.16)
     hem = shirt.rest[:, 1] < -0.199
+    # A shoulder can reach the hem and then ride up with a withdrawing finger.
+    released = trajectory[806 * SIM_HZ // TICKS :]
+    peak_shoulder = released[:, shoulder, 2].mean(axis=1).max()
+    settled = trajectory[-2 * SIM_HZ :]
+    peak_stack = settled[:, :, 2].max()
+    print(f"Peak mean shoulder height {peak_shoulder * 1000:.1f} mm, settled peak {peak_stack * 1000:.1f} mm")
+    if peak_shoulder > 0.065 or peak_stack > 0.090:
+        raise ValueError("The top layer curled up after release")
     for side in (-1, 1):
         half = side * shirt.rest[:, 0] > 0
-        gap = trajectory[-1, shoulder & half, 1].mean() - trajectory[-1, hem & half, 1].mean()
-        print(f"Shoulder to hem offset on side {side:+d} after release: {gap * 1000:.1f} mm")
-        if abs(gap) > 0.020:
+        gap = settled[:, shoulder & half, 1].mean(axis=1) - settled[:, hem & half, 1].mean(axis=1)
+        print(
+            f"Shoulder to hem offset on side {side:+d} over final two seconds: "
+            f"{gap.min() * 1000:.1f} to {gap.max() * 1000:.1f} mm"
+        )
+        if np.abs(gap).max() > 0.020:
             raise ValueError("Shoulders and hem did not line up after release")
     # Also check every step so oscillations cannot hide between video samples.
     for settling, hold in enumerate((trajectory[SIM_HZ : 2 * SIM_HZ], trajectory[-SIM_HZ // 2 :])):

@@ -363,8 +363,8 @@ class View:
                     (16.3, "Release"),
                     (20.15, "Fold to hem"),
                     (21, "Release"),
-                    (23.25, "Smooth"),
-                    (24, "Settle"),
+                    (23.75, "Smooth"),
+                    (float("inf"), "Settle"),
                 )
                 if frame / self.fps < end
             )
