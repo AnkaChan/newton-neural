@@ -82,6 +82,9 @@ class SolverNeDO(SolverVBD):
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
         particle_enable_self_contact: Detect and resolve contact between the triangles and edges of the particles.
+        particle_fp64_reductions: Reduce sensitivity to the order of parallel sums in particle forces and
+            the packaged particle optimizer. Round contributions to a binary grid and sum them in FP64.
+            This uses more memory and does not guarantee bitwise agreement across devices.
         particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"bvh"`` for the
             default Newton triangle mesh BVH or ``"spatial_hashing"`` for the Triton grid from standalone NeDO
             on CUDA. This setting is fixed at construction. It has no effect on rigid or body-particle contacts.
@@ -135,6 +138,7 @@ class SolverNeDO(SolverVBD):
         initialization: str = "inertia-adaptive",
         contact_penalty: str = "cubic",
         particle_optimizer: NeuralDynamicsOptimizer | None = None,
+        particle_fp64_reductions: bool = False,
         particle_enable_self_contact: bool = False,
         particle_self_contact_detector: str = "bvh",
         particle_self_contact_margin: float | None = None,
@@ -273,8 +277,14 @@ class SolverNeDO(SolverVBD):
             # adaptive scale s of each body: written as the last action of a step, read by the start of the next.
             # A body with no last step starts with the full gravity, as in the training of NeDO rigid.
             self._body_adaptive_scale = wp.full(body_count, BODY_ADAPTIVE_SCALE_START, dtype=float, device=device)
+        self.particle_fp64_reductions = particle_fp64_reductions
         if has_particles:
             self._particle_q_before = wp.zeros(particle_count, dtype=wp.vec3, device=device)
+            self._force_sum = (
+                wp.empty(particle_count, dtype=wp.vec3d, device=device)
+                if particle_fp64_reductions
+                else self.particle_forces
+            )
             self._particle_update = wp.zeros(particle_count, dtype=wp.vec3, device=device)
             self._particle_applied = wp.zeros(particle_count, dtype=wp.vec3, device=device)
             self._particle_adaptive_scale = wp.zeros(particle_count, dtype=float, device=device)
@@ -733,7 +743,7 @@ class SolverNeDO(SolverVBD):
                 K.evaluate_particle_inertia_force,
                 dim=model.particle_count,
                 inputs=[dt, pos, model.particle_mass, self.inertia, model.particle_flags],
-                outputs=[self.particle_forces],
+                outputs=[self._force_sum],
                 device=device,
             )
             if model.tri_count:
@@ -749,7 +759,7 @@ class SolverNeDO(SolverVBD):
                         model.tri_materials,
                         model.tri_areas,
                     ],
-                    outputs=[self.particle_forces],
+                    outputs=[self._force_sum],
                     device=device,
                 )
             if model.edge_count:
@@ -765,7 +775,7 @@ class SolverNeDO(SolverVBD):
                         model.edge_rest_length,
                         model.edge_bending_properties,
                     ],
-                    outputs=[self.particle_forces],
+                    outputs=[self._force_sum],
                     device=device,
                 )
             if model.tet_count:
@@ -773,7 +783,7 @@ class SolverNeDO(SolverVBD):
                     K.accumulate_tet_force,
                     dim=model.tet_count,
                     inputs=[dt, pos, pos_prev, model.tet_indices, model.tet_poses, model.tet_materials],
-                    outputs=[self.particle_forces],
+                    outputs=[self._force_sum],
                     device=device,
                 )
             if model.spring_count:
@@ -789,7 +799,7 @@ class SolverNeDO(SolverVBD):
                         model.spring_stiffness,
                         model.spring_damping,
                     ],
-                    outputs=[self.particle_forces],
+                    outputs=[self._force_sum],
                     device=device,
                 )
 
@@ -902,7 +912,7 @@ class SolverNeDO(SolverVBD):
                     self._attachment_particle_body_rho,
                 ],
                 outputs=[
-                    self.particle_forces,
+                    self._force_sum,
                     self.body_forces if integrate else self._unused_body_forces,
                     self.body_torques if integrate else self._unused_body_forces,
                 ],
@@ -912,6 +922,14 @@ class SolverNeDO(SolverVBD):
         self._evaluate_contact_forces(state_in, state_out, contacts, dt)
 
         if model.particle_count and self.particle_optimizer is not None:
+            if self._force_sum is not self.particle_forces:
+                wp.launch(
+                    K.cast_particle_forces,
+                    dim=model.particle_count,
+                    inputs=[self._force_sum],
+                    outputs=[self.particle_forces],
+                    device=device,
+                )
             wp.launch(
                 K.mask_kinematic_particle_forces,
                 dim=model.particle_count,
@@ -1015,7 +1033,7 @@ class SolverNeDO(SolverVBD):
                 dim=contacts.soft_contact_max,
                 inputs=[*self._soft_contact_inputs(state_in, state_out, contacts, dt), int(integrate)],
                 outputs=[
-                    self.particle_forces,
+                    self._force_sum,
                     self.body_forces if integrate else self._unused_body_forces,
                     self.body_torques if integrate else self._unused_body_forces,
                 ],
@@ -1040,7 +1058,7 @@ class SolverNeDO(SolverVBD):
                     self.friction_epsilon,
                     self._self_contact_edge_edge_parallel_epsilon,
                 ],
-                outputs=[self.particle_forces],
+                outputs=[self._force_sum],
                 device=device,
             )
         if contacts is not None and integrate and contacts.rigid_contact_max:

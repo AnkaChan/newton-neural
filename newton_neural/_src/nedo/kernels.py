@@ -11,6 +11,8 @@ elements of a node, so the pass needs no adjacency table and no colouring.
 
 from __future__ import annotations
 
+from typing import Any
+
 import warp as wp
 from newton import ParticleFlags
 
@@ -41,6 +43,24 @@ _SMALL_ANGLE = 1.0e-7
 
 
 # ------------------------------------------------------------------------------------------------- particles
+@wp.func
+def particle_force_term(forces: wp.array[wp.vec3], value: wp.vec3):
+    return value
+
+
+@wp.func
+def particle_force_term(forces: wp.array[wp.vec3d], value: wp.vec3):
+    # Align tiny terms to a shared binary grid before the parallel sum.
+    scale = 1099511627776.0  # 2**40 leaves 13 bits for the integer part in FP64.
+    return wp.vec3d(wp.vec3(wp.round(value[0] * scale), wp.round(value[1] * scale), wp.round(value[2] * scale)) / scale)
+
+
+@wp.kernel
+def cast_particle_forces(total: wp.array[wp.vec3d], forces: wp.array[wp.vec3]):
+    p = wp.tid()
+    forces[p] = wp.vec3(total[p])
+
+
 @wp.kernel
 def evaluate_particle_inertia_force(
     dt: float,
@@ -49,14 +69,14 @@ def evaluate_particle_inertia_force(
     inertia: wp.array[wp.vec3],
     particle_flags: wp.array[wp.int32],
     # output
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """``f = m (y - x) / dt^2`` (the inertia line of ``solve_elasticity``); overwrites, 0 on kinematic rows."""
     p = wp.tid()
     if not particle_flags[p] & ParticleFlags.ACTIVE or mass[p] == 0.0:
-        particle_forces[p] = wp.vec3(0.0)
+        particle_forces[p] = particle_forces.dtype()
         return
-    particle_forces[p] = mass[p] * (inertia[p] - pos[p]) / (dt * dt)
+    particle_forces[p] = particle_force_term(particle_forces, mass[p] * (inertia[p] - pos[p]) / (dt * dt))
 
 
 @wp.kernel
@@ -69,7 +89,7 @@ def accumulate_triangle_force(
     tri_materials: wp.array2d[float],
     tri_areas: wp.array[float],
     # output
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """Membrane force of one triangle on its three vertices; one thread per triangle."""
     t = wp.tid()
@@ -89,7 +109,7 @@ def accumulate_triangle_force(
             tri_materials[t, 2],
             dt,
         )
-        wp.atomic_add(particle_forces, tri_indices[t, v_order], f)
+        wp.atomic_add(particle_forces, tri_indices[t, v_order], particle_force_term(particle_forces, f))
 
 
 @wp.kernel
@@ -102,7 +122,7 @@ def accumulate_bending_force(
     edge_rest_length: wp.array[float],
     edge_bending_properties: wp.array2d[float],
     # output
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """Dihedral bending force of one edge on its four vertices; one thread per bending edge."""
     e = wp.tid()
@@ -123,7 +143,7 @@ def accumulate_bending_force(
             edge_bending_properties[e, 1],
             dt,
         )
-        wp.atomic_add(particle_forces, edge_indices[e, v_order], f)
+        wp.atomic_add(particle_forces, edge_indices[e, v_order], particle_force_term(particle_forces, f))
 
 
 @wp.kernel
@@ -135,7 +155,7 @@ def accumulate_tet_force(
     tet_poses: wp.array[wp.mat33],
     tet_materials: wp.array2d[float],
     # output
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """Stable Neo-Hookean force of one tet on its four vertices; one thread per tet."""
     t = wp.tid()
@@ -154,7 +174,7 @@ def accumulate_tet_force(
             tet_materials[t, 2],
             dt,
         )
-        wp.atomic_add(particle_forces, tet_indices[t, v_order], f)
+        wp.atomic_add(particle_forces, tet_indices[t, v_order], particle_force_term(particle_forces, f))
 
 
 @wp.kernel
@@ -167,15 +187,15 @@ def accumulate_spring_force(
     spring_stiffness: wp.array[float],
     spring_damping: wp.array[float],
     # output
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """Spring force on both vertices; one thread per spring."""
     s = wp.tid()
     _e0, _e1, force_v0, force_v1, _h = evaluate_spring_force_and_hessian_both_vertices(
         s, dt, pos, pos_prev, spring_indices, spring_rest_length, spring_stiffness, spring_damping
     )
-    wp.atomic_add(particle_forces, spring_indices[s * 2], force_v0)
-    wp.atomic_add(particle_forces, spring_indices[s * 2 + 1], force_v1)
+    wp.atomic_add(particle_forces, spring_indices[s * 2], particle_force_term(particle_forces, force_v0))
+    wp.atomic_add(particle_forces, spring_indices[s * 2 + 1], particle_force_term(particle_forces, force_v1))
 
 
 # ---------------------------------------------------------------------------------------------------- bodies
@@ -417,12 +437,12 @@ def mask_kinematic_body_forces(
 def mask_kinematic_particle_forces(
     mass: wp.array[float],
     particle_flags: wp.array[wp.int32],
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """Zero the force of every kinematic particle; one thread per particle."""
     p = wp.tid()
     if not particle_flags[p] & ParticleFlags.ACTIVE or mass[p] == 0.0:
-        particle_forces[p] = wp.vec3(0.0)
+        particle_forces[p] = particle_forces.dtype()
 
 
 @wp.kernel
@@ -752,7 +772,7 @@ def accumulate_body_particle_contact_force(
     body_com: wp.array[wp.vec3],
     write_body: int,
     # outputs
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
     body_forces: wp.array[wp.vec3],
     body_torques: wp.array[wp.vec3],
 ):
@@ -795,11 +815,11 @@ def accumulate_body_particle_contact_force(
     bary = soft_contact_barycentric[i]
     if corners[1] < 0:
         bary = wp.vec3(1.0, 0.0, 0.0)
-    wp.atomic_add(particle_forces, corners[0], bary[0] * force)
+    wp.atomic_add(particle_forces, corners[0], particle_force_term(particle_forces, bary[0] * force))
     if corners[1] >= 0:
-        wp.atomic_add(particle_forces, corners[1], bary[1] * force)
+        wp.atomic_add(particle_forces, corners[1], particle_force_term(particle_forces, bary[1] * force))
     if corners[2] >= 0:
-        wp.atomic_add(particle_forces, corners[2], bary[2] * force)
+        wp.atomic_add(particle_forces, corners[2], particle_force_term(particle_forces, bary[2] * force))
     if write_body == 1 and body_index >= 0:
         wp.atomic_add(body_forces, body_index, -force)
         wp.atomic_add(body_torques, body_index, wp.cross(lever, -force))
@@ -1122,7 +1142,7 @@ def accumulate_self_contact_force(
     friction_epsilon: float,
     edge_edge_parallel_epsilon: float,
     # output
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
 ):
     """Contact load (``contact_penalty``), damping and friction of the vertex-triangle and edge-edge pairs of the
     self-contact detector. The launch and the pair lists are those of ``accumulate_self_contact_force_and_hessian`` of
@@ -1164,8 +1184,8 @@ def accumulate_self_contact_force(
                     w1 = s
                     d0, _h0 = damp_collision(gap_rate, w0, n, soft_contact_kd, dt)
                     d1, _h1 = damp_collision(gap_rate, w1, n, soft_contact_kd, dt)
-                    wp.atomic_add(particle_forces, a1, w0 * force + d0)
-                    wp.atomic_add(particle_forces, a2, w1 * force + d1)
+                    wp.atomic_add(particle_forces, a1, particle_force_term(particle_forces, w0 * force + d0))
+                    wp.atomic_add(particle_forces, a2, particle_force_term(particle_forces, w1 * force + d1))
             counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 
     # vertex-triangle pairs: this vertex's list gives the force on the vertex and on the triangle's three vertices
@@ -1195,10 +1215,10 @@ def accumulate_self_contact_force(
                     db, _hb = damp_collision(gap_rate, -bary[1], n, soft_contact_kd, dt)
                     dc, _hc = damp_collision(gap_rate, -bary[2], n, soft_contact_kd, dt)
                     dv, _hv = damp_collision(gap_rate, 1.0, n, soft_contact_kd, dt)
-                    wp.atomic_add(particle_forces, ta, -bary[0] * force + da)
-                    wp.atomic_add(particle_forces, tb, -bary[1] * force + db)
-                    wp.atomic_add(particle_forces, tc, -bary[2] * force + dc)
-                    wp.atomic_add(particle_forces, v, force + dv)
+                    wp.atomic_add(particle_forces, ta, particle_force_term(particle_forces, -bary[0] * force + da))
+                    wp.atomic_add(particle_forces, tb, particle_force_term(particle_forces, -bary[1] * force + db))
+                    wp.atomic_add(particle_forces, tc, particle_force_term(particle_forces, -bary[2] * force + dc))
+                    wp.atomic_add(particle_forces, v, particle_force_term(particle_forces, force + dv))
             counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 
 
@@ -1391,7 +1411,7 @@ def accumulate_attachment_force(
     attachment_enabled: wp.array[wp.bool],
     attachment_rho: wp.array[float],
     # outputs
-    particle_forces: wp.array[wp.vec3],
+    particle_forces: wp.array[Any],
     body_forces: wp.array[wp.vec3],
     body_torques: wp.array[wp.vec3],
 ):
@@ -1426,7 +1446,23 @@ def accumulate_attachment_force(
     C = particle_q[p] - anchor
     C_prev = particle_q_prev[p] - anchor_prev  # at the step start
     force = -k * C - kd * (C - C_prev) / dt
-    wp.atomic_add(particle_forces, p, force)
+    wp.atomic_add(particle_forces, p, particle_force_term(particle_forces, force))
     if b >= 0:
         wp.atomic_add(body_forces, b, -force)
         wp.atomic_add(body_torques, b, wp.cross(anchor - wp.transform_point(X_wb, com_local), -force))
+
+
+# Register both precisions together to avoid recompiling this module on every first launch.
+for _kernel in (
+    evaluate_particle_inertia_force,
+    accumulate_triangle_force,
+    accumulate_bending_force,
+    accumulate_tet_force,
+    accumulate_spring_force,
+    accumulate_attachment_force,
+    accumulate_body_particle_contact_force,
+    accumulate_self_contact_force,
+    mask_kinematic_particle_forces,
+):
+    for _dtype in (wp.vec3, wp.vec3d):
+        wp.overload(_kernel, {"particle_forces": wp.array[_dtype]})

@@ -84,6 +84,10 @@ class _MeanBlock(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
 
 
+# Leave 18 bits of FP64 precision for the integer part of each partial sum.
+_GRID_SCALE = 2.0**35
+
+
 class NeDONetwork(nn.Module):
     """Encoder, ``depth`` neighbour-mean blocks, output norm, a direction head and a step-scale head.
 
@@ -120,6 +124,7 @@ class NeDONetwork(nn.Module):
         scale_response: str = "original",
     ):
         super().__init__()
+        self.fp64_reductions = False
         if scale_response not in SCALE_RESPONSE:
             raise ValueError(f"scale_response must be one of {SCALE_RESPONSE}, got {scale_response!r}")
         if scale_response != "original" and scale_size != 2:
@@ -170,7 +175,10 @@ class NeDONetwork(nn.Module):
         # compute in 16 bits, and ``float()`` returns a float32 tensor as it is.
         hidden = self.input_encoder(features).float()
         for block in self.blocks:
-            mean = torch.zeros_like(hidden).index_add_(0, target, block.norm1(hidden)[source]) * inv_degree
+            values = block.norm1(hidden)
+            if self.fp64_reductions:
+                values = (values.double() * _GRID_SCALE).round() / _GRID_SCALE
+            mean = torch.zeros_like(values).index_add_(0, target, values[source]).to(hidden.dtype) * inv_degree
             hidden = hidden + block.projection(mean).float()
             hidden = hidden + block.mlp(block.norm2(hidden)).float()
         return self.output_norm(hidden)
@@ -188,8 +196,9 @@ class NeDONetwork(nn.Module):
         """(direction [N, V] in (-1, 1), new log step scale [G, S]) from the node inputs and the old log scale."""
         hidden = self.trunk(features, source, target, inv_degree)
         direction = torch.tanh(self.direction_head(hidden).float())
-        pooled = torch.zeros((log_scale.shape[0], hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
-        pooled = pooled.index_add_(0, group, hidden) * inv_group_size
+        values = (hidden.double() * _GRID_SCALE).round() / _GRID_SCALE if self.fp64_reductions else hidden
+        pooled = torch.zeros((log_scale.shape[0], hidden.shape[1]), dtype=values.dtype, device=hidden.device)
+        pooled = pooled.index_add_(0, group, values).to(hidden.dtype) * inv_group_size
         controller = self.scale_head(pooled).float()
         if self.scale_response == "log_reciprocal":
             # The value of ``abs``, with the derivative of the positive branch at zero: ``abs`` has the derivative

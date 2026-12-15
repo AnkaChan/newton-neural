@@ -151,6 +151,7 @@ class NeDODeformable(LearnedOptimizer):
         """Attach to ``solver``: the mesh graph, the group of each particle, the rest frames and a fresh
         history."""
         super().bind(solver)
+        self.network.fp64_reductions = solver.particle_fp64_reductions
         self._deploy(solver)
         model = solver.model
         device = torch.device(wp.device_to_torch(model.device))
@@ -191,7 +192,9 @@ class NeDODeformable(LearnedOptimizer):
         self._free_count = wp.array(graph.free_count.cpu().numpy(), dtype=float, device=self._device)
         # largest magnitude and sum of the scaled squares of the gradient per group, [G, 1]
         self._peak = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
-        self._scaled_squares = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
+        self._scaled_squares = wp.zeros(
+            (graph.group_count, 1), dtype=wp.float64 if solver.particle_fp64_reductions else float, device=self._device
+        )
         self._update = wp.zeros((count, 3), dtype=float, device=self._device)  # the update that the history stores
 
     def fit_frames(self, particle_q: wp.array[wp.vec3]) -> Tensor:

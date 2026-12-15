@@ -13,6 +13,8 @@ nodes of a group need not be contiguous; its float sum depends on the thread ord
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import warp as wp
 
@@ -113,13 +115,24 @@ def group_rms(peak: float, scaled_squares: float, free_count: float) -> float:
 
 
 # ---------------------------------------------------------------------------------------------- gradient RMS
+@wp.func
+def square_term(sums: wp.array2d[float], value: float):
+    return value
+
+
+@wp.func
+def square_term(sums: wp.array2d[wp.float64], value: float):
+    scale = 549755813888.0  # 2**39 leaves 14 bits for the sum of normalized squares.
+    return wp.float64(wp.round(value * scale) / scale)
+
+
 @wp.kernel
 def accumulate_scaled_squares(
     gradient: wp.array2d[float],  # [N, 3 parts]
     group: wp.array[int],  # the group of the RMS of each node
     peak: wp.array2d[float],  # [G, parts]: largest magnitude of each part in the group
     # in/out
-    scaled_squares: wp.array2d[float],  # [G, parts], zero on entry
+    scaled_squares: wp.array2d[Any],  # [G, parts], zero on entry
 ):
     """Sum of the squares of each part of the gradient per group, after the division by the peak of the group."""
     i = wp.tid()
@@ -132,7 +145,8 @@ def accumulate_scaled_squares(
         x = value[0] / divisor
         y = value[1] / divisor
         z = value[2] / divisor
-        wp.atomic_add(scaled_squares, g, part, x * x + y * y + z * z)
+        square = x * x + y * y + z * z
+        wp.atomic_add(scaled_squares, g, part, square_term(scaled_squares, square))
 
 
 # ------------------------------------------------------------------------------------------------ NeDO rigid
@@ -329,7 +343,7 @@ def evaluate_particle_features(
     frames: wp.array[wp.mat33],
     group: wp.array[int],
     peak: wp.array2d[float],
-    scaled_squares: wp.array2d[float],
+    scaled_squares: wp.array2d[Any],
     free_count: wp.array[float],
     log_scale: wp.array2d[float],  # [G, 1]
     # output
@@ -341,7 +355,7 @@ def evaluate_particle_features(
     reads the base-10 logarithm of the gradient RMS of the group. Every value is soft-clipped."""
     p = wp.tid()
     g = group[p]
-    rms = group_rms(peak[g, 0], scaled_squares[g, 0], free_count[g])
+    rms = group_rms(peak[g, 0], float(scaled_squares[g, 0]), free_count[g])
     scale = wp.exp(log_scale[g, 0])
     frame = frames[p]
     current = read3(gradient, p, 0)
@@ -548,3 +562,8 @@ def reset_log_scale(
         return
     for s in range(log_scale.shape[1]):
         log_scale[g, s] = initial_log_scale[g, s]
+
+
+for _dtype in (float, wp.float64):
+    wp.overload(accumulate_scaled_squares, {"scaled_squares": wp.array2d[_dtype]})
+    wp.overload(evaluate_particle_features, {"scaled_squares": wp.array2d[_dtype]})

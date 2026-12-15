@@ -11,6 +11,8 @@ from pyglet.graphics.shader import Shader, ShaderProgram
 from pyglet.image.buffer import Framebuffer
 from pyglet.window import key, mouse
 
+from newton_neural.examples.nedo_panda import hand
+
 WIDTH, HEIGHT = 1920, 1080
 SHADOW = 1536
 
@@ -22,17 +24,22 @@ in vec3 pattern;
 uniform mat3 camera;
 uniform bool shadow;
 uniform vec4 left_tool, right_tool;
+uniform vec2 left_yaw, right_yaw;
 out vec3 p, n, uv, light;
 void main(){
     p = position;
     uv = pattern;
+    n = normal;
     if(pattern.z>2.5){
         vec4 tool = pattern.z<3.5 ? left_tool : right_tool;
-        p+=tool.xyz+vec3(pattern.y*tool.w,0.,0.);
+        vec2 yaw = pattern.z<3.5 ? left_yaw : right_yaw;
+        mat2 turn = mat2(yaw.x,yaw.y,-yaw.y,yaw.x);
+        p.xy = turn*(p.xy+vec2(pattern.y*tool.w,0.));
+        p+=tool.xyz;
+        n.xy=turn*n.xy;
     }
-    n = normal;
     light = vec3(p.x+.44*p.z,p.y+.32*p.z,-p.z)*vec3(1.55,1.55,1.);
-    gl_Position=vec4(shadow ? light : camera*p-vec3(0,.350,0),1.);
+    gl_Position=vec4(shadow ? light : camera*p-vec3(0,.311,0),1.);
 }
 """
 
@@ -102,11 +109,9 @@ void main(){
         vec3 V=-normalize(transpose(camera)[2]);
         vec3 L=normalize(vec3(-.44,-.32,1.));
         float highlight=pow(max(0.,dot(N,normalize(V+L))),32.);
-        vec3 accent=uv.z<3.5 ? vec3(1.,.51,.10) : vec3(.05,.81,.76);
-        vec3 dye=uv.x<.5 ? vec3(.14,.17,.21) : uv.x<1.5 ? vec3(.55,.61,.66) :
-            uv.x<2.5 ? vec3(.96,.96,.93) : uv.x<3.5 ? accent : vec3(.08,.095,.105);
+        vec3 dye=uv.x<.5 ? vec3(.115,.13,.16) : uv.x*vec3(.96,.97,.99);
         vec3 lit=dye*(.48+.17*N.z+.5*sun*max(0.,dot(N,L)));
-        color=vec4(lit+highlight*sun*.39+(uv.x>2.5 && uv.x<3.5 ? .32*accent : vec3(0.)),1.);
+        color=vec4(lit+highlight*sun*.28,1.);
     }else if(uv.z>1.){
         float grain=noise(floor(p.xy*vec2(14.,1800.)));
         vec3 wood=vec3(.89,.84,.765)*(.99+.018*grain-.175*length(p.xy));
@@ -217,83 +222,31 @@ class Surface:
 
 
 def gripper_mesh(program):
-    """Build the two parallel grippers in wrist coordinates, in millimeters."""
+    """Draw the original visual meshes in the same frame as the MJCF collision shapes."""
 
+    model, pos, rot, axes = hand()
     positions, normals, attributes = [], [], []
-
-    def facet(points, color, jaw):
-        a, b, c, d = np.asarray(points)
-        n = np.cross(b - a, c - a)
-        n = n / np.linalg.norm(n)
-        positions.extend((a, b, c, a, c, d))
-        normals.extend([n] * 6)
-        attributes.extend([(color, jaw)] * 6)
-
-    def extrusion(rim, z, height, color, jaw=0, front=False):
-        lower = [(x, y, z) for x, y in rim]
-        upper = [(x, y, z + height) for x, y in rim]
-        if front:
-            lower, upper = [[(x, -z, y) for x, y, z in row] for row in (lower, upper)]
-        for j in range(len(rim)):
-            facet((lower[j - 1], lower[j], upper[j], upper[j - 1]), color, jaw)
-        for row in (lower[::-1], upper):
-            for j in range(1, len(row) - 1):
-                facet((row[0], row[j], row[j + 1], row[0]), color, jaw)
-
-    def block(x, y, z, w, d, h, color, jaw=0, r=1.0):
-        a, b = w / 2, d / 2
-        rim = [
-            (x + i, y + j)
-            for i, j in (
-                (-a + r, -b),
-                (a - r, -b),
-                (a, -b + r),
-                (a, b - r),
-                (a - r, b),
-                (-a + r, b),
-                (-a, b - r),
-                (-a, -b + r),
-            )
-        ]
-        extrusion(rim, z, h, color, jaw)
-
-    def cylinder(x, y, z, r, h, color, jaw=0, front=False, sides=24):
-        rim = [(x + r * np.cos(a), y + r * np.sin(a)) for a in np.arange(sides) * 2 * np.pi / sides]
-        extrusion(rim, z, h, color, jaw, front)
-
-    black, steel, ceramic, accent, rubber = range(5)
-    # Motor housing, guide rail, mounting flange and recessed fasteners.
-    block(0, 0, 58, 90, 37, 8, black, r=3)
-    block(0, 0, 66, 90, 38, 28, ceramic, r=6)
-    block(0, 0, 94, 88, 36, 6, steel, r=5)
-    block(0, -19, 74, 35, 3, 11, black)
-    block(0, -20, 77, 26, 3, 5, accent)
-    cylinder(0, 0, 100, 18, 8, black)
-    cylinder(0, 0, 108, 19, 3, accent)
-    cylinder(0, 0, 111, 19, 6, steel)
-    cylinder(0, 0, 117, 13, 7, black)
-    cylinder(0, 0, 124, 9, 1, steel)
-    cylinder(0, 0, 125, 5, 1, rubber)
-    for side in (-1, 1):
-        for y in (-10, 10):
-            cylinder(side * 34, y, 100, 3.8, 1, black)
-            cylinder(side * 34, y, 101, 2, 1, steel, sides=6)
-        cylinder(side * 31, 80, 19, 3, 1, steel, front=True)
-        cylinder(side * 31, 80, 20, 1.6, 1, black, front=True, sides=6)
-        # Each sliding carriage and pad use the same jaw displacement as the collision shape.
-        block(0, 0, 49, 19, 34, 10, steel, side)
-        block(0, 0, 16, 10, 29, 33, black, side)
-        block(0, 0, 0, 10, 36, 16, rubber, side)
-        block(0, 0, 15, 11, 35, 3, accent, side)
-        for z in (26, 40):
-            cylinder(0, z, 14, 2.4, 1.5, steel, side, front=True, sides=8)
+    for i in np.flatnonzero(model.geom_group == 2):
+        mesh = model.geom_dataid[i]
+        start = model.mesh_faceadr[mesh]
+        faces = slice(start, start + model.mesh_facenum[mesh])
+        vertices = model.mesh_vert[model.mesh_vertadr[mesh] + model.mesh_face[faces].ravel()]
+        n = model.mesh_normal[model.mesh_normaladr[mesh] + model.mesh_facenormal[faces].ravel()]
+        positions.append(vertices @ rot[i].T + pos[i])
+        normals.append(n @ rot[i].T)
+        body = model.geom_bodyid[i]
+        slider = 0 if body == 1 else axes[0, body - 2]
+        attributes.append(np.tile([model.mat_rgba[model.geom_matid[i], 0], slider], (len(vertices), 1)))
+    positions = np.vstack(positions)
+    attributes = np.vstack(attributes)
+    normals = np.vstack(normals)
     # The vertex shader uses the third component to select the wrist transform.
     pattern = np.vstack([np.column_stack((attributes, np.full(len(positions), tool))) for tool in (3, 4)])
     return program.vertex_list(
         2 * len(positions),
         gl.GL_TRIANGLES,
-        position=("f", (np.asarray(positions * 2) * 0.001).ravel()),
-        normal=("f", np.asarray(normals * 2).ravel()),
+        position=("f", np.tile(positions, (2, 1)).ravel()),
+        normal=("f", np.tile(normals, (2, 1)).ravel()),
         pattern=("f", pattern.ravel()),
     )
 
@@ -340,7 +293,7 @@ class View:
             normal="f",
             pattern=("f", [0, 0, 2] * 4),
         )
-        self.aim(0.0, 52.0)
+        self.aim(0.0, 44.0)
         self.grippers = gripper_mesh(self.program)
         self.status = pyglet.text.Label("", x=48, y=HEIGHT - 64, font_size=22, color=(42, 48, 48, 255), weight="bold")
         self.rate = pyglet.text.Label(
@@ -354,7 +307,7 @@ class View:
         x, y = np.cos(az), np.sin(az)
         c, s = np.cos(el), np.sin(el)
         self.camera = np.array([[x, y, 0], [-y * s, x * s, c], [-y * c, x * c, -s]]) * np.array(
-            [[1.93], [1.93 * WIDTH / HEIGHT], [1.0]]
+            [[1.75], [1.75 * WIDTH / HEIGHT], [1.0]]
         )
 
     def draw(self, positions, joints, frame, measured_fps):
@@ -368,6 +321,9 @@ class View:
             program["camera"] = self.camera.T.flatten().tolist()
             program["left_tool"] = joints[0, [0, 1, 2, 7]].tolist()
             program["right_tool"] = joints[1, [0, 1, 2, 7]].tolist()
+            for name, pose in zip(("left_yaw", "right_yaw"), joints, strict=True):
+                z, w = pose[5:7]
+                program[name] = (float(1 - 2 * z * z), float(2 * z * w))
             program["shadow"] = True
             self.map.bind()
             gl.glViewport(0, 0, SHADOW, SHADOW)
@@ -400,12 +356,14 @@ class View:
                     (4.75, "Lift"),
                     (7.05, "Unfold"),
                     (7.9, "Release"),
-                    (9, "Grasp hem"),
-                    (11.75, "Fold hem"),
-                    (12.65, "Release"),
-                    (15.95, "Fold left"),
-                    (16.85, "Release"),
-                    (20.15, "Fold right"),
+                    (9, "Grasp left side"),
+                    (11.2, "Fold left"),
+                    (12.1, "Release"),
+                    (15.4, "Fold right"),
+                    (16.3, "Release"),
+                    (20.15, "Fold to hem"),
+                    (21, "Release"),
+                    (23.25, "Smooth"),
                     (24, "Settle"),
                 )
                 if frame / self.fps < end
@@ -425,10 +383,10 @@ class View:
         gl.glFinish()
 
     def project(self, q):
-        return (q @ self.camera.T + [1.0, 0.650, 0.0]) * [WIDTH / 2, HEIGHT / 2, 1.0]
+        return (q @ self.camera.T + [1.0, 0.689, 0.0]) * [WIDTH / 2, HEIGHT / 2, 1.0]
 
     def controls(self, shirt, play):
-        """Keep two independent grips latched so one mouse can manipulate both sides."""
+        """Keep two independent jaw commands active so one mouse can manipulate both sides."""
         self.frame = 0 if play else None
         self.active = 0
         self.pending_release = None
@@ -456,15 +414,17 @@ class View:
                 return
             self.frame = None
             self.active = int(button == mouse.RIGHT)
-            if shirt.grasp[self.active] >= 0:
+            if shirt.pressing:
+                shirt.release()
+            if shirt.closing[self.active]:
                 self.pending_release = button
                 return
             projected = self.project(shirt.q)
             distance = np.linalg.norm(projected[:, :2] - [x, y], axis=1)
-            candidates = np.flatnonzero((distance < 17) & (shirt.ids < 0))
+            candidates = np.flatnonzero(distance < 17)
             if len(candidates):
                 score = projected[candidates, 2] + distance[candidates] * 0.00065
-                shirt.grip(self.active, candidates[score.argmin()])
+                shirt.grip(self.active, shirt.surface_pick(candidates[score.argmin()]))
 
         @self.window.event
         def on_mouse_release(x, y, button, modifiers):

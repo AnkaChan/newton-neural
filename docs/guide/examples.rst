@@ -105,41 +105,50 @@ OpenGL 3.3 viewer. Use a CUDA GPU and install the examples extra for rendering.
     uv run --extra examples -m newton_neural.examples nedo_cloth_teleop
     uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --playback
 
-Left-click the shirt to send the amber gripper to that point. Right-click for the
-turquoise gripper. Each gripper approaches from above and closes automatically in
-1.1 simulated seconds. Release the mouse button to keep holding. Click again with
+Left-click the shirt to send the left Panda hand to that point. Right-click for the
+right hand. Aim for a raised wrinkle that fits between the fingers. Each gripper
+approaches from above and closes automatically in 1.1 simulated seconds.
+Release the mouse button to keep the fingers closed. Click again with
 the same button to open and retract. Drag to move across the table and Shift-drag
 to lift or lower. The wheel changes the height of the last selected gripper.
 Hold Ctrl while dragging to move both. Use the arrow keys to orbit.
 
 Press P to replay the sequence. After two seconds, the grippers reach for the
-shoulders, lift the shirt and spread it on the table. They fold the hem up over the
-chest, then fold the left side and the right side inward. For each side fold, one
-gripper picks the cuff and the other picks the adjacent hem corner. Press Space to
-stop and release both grippers, R to reset or Esc to quit.
+shoulders, lift the shirt and spread it on the table. They fold each side inward
+by grasping a sleeve and the adjacent hem corner. Then they turn the hands and
+fold the shoulders toward the hem. They press and smooth the stack with open fingers.
+Press Space to stop and release both grippers, R to reset or Esc to quit.
 
 The shirt has 4,854 particles and 9,536 triangles on a nominal 8 mm grid. To create
 the starting pose, we dropped the shirt hem first with a wavy cross section and let it
 settle. Reset restores the positions in ``nedo_shirt_start.npy`` in metres, zeroes velocity,
-clears solver history and parks the grippers. The script picks material landmarks
-and uses the same controller as the mouse. GPU reductions can change the wrinkles,
-the layers caught by each pinch and the final shape of the folds.
+clears solver history and parks the grippers. Replay uses targets tuned for this
+crumple and the default settings. It locates the hem corners by their rest coordinates
+and searches for the shoulder edge before the last fold. A grasp can miss, slip or
+catch several layers. Different GPU or library versions can change the outcome.
 
-Each Newton articulation has a kinematic wrist and two sliding fingers. The jaw gap
-ranges from 16 to 56 mm. Newton computes forward kinematics and NeDO resolves cloth
-contact against the palm and finger boxes. At closure a velocity servo assists the
-pinch by holding a small patch at the fingertips. It can catch several layers.
-The wrist follows the loaded patch as the servo moves it toward the target at up to
-1 m/s. This models a sticking grasp. The example omits arm dynamics, force feedback,
-gripper-to-gripper contact and a physical slip threshold.
+The archive ``panda_hand.zip`` contains the hand model, meshes, README and license from
+`MuJoCo Menagerie <https://github.com/google-deepmind/mujoco_menagerie/tree/affef0836947b64cc06c4ab1cbf0152835693374/franka_emika_panda>`_.
+The example loads the visual meshes, joint axes, limits and primitive collision shapes
+from ``mjx_hand.xml``. It rounds the contact edges of the finger pads. Newton computes
+forward kinematics for both hands. The wrist and slider trajectories are prescribed.
+The fingers close from 23 to 0.5 mm from the centre. They open to 34 mm for smoothing.
+NeDO computes normal forces and friction against the cloth. No attachment holds
+the fabric. The pad friction parameter is 2.6. The example omits arm and actuator dynamics, force
+feedback and gripper-to-gripper contact. The null viewer test checks for fabric between both sets of pads during
+each carry. It repeats the lift
+with frictionless fingers and checks that the shirt slips free.
 
-The fabric settings approximate cotton jersey. ``--drag 4`` damps free particle velocity at
-4 per second in addition to membrane, bending and contact damping. Use ``--drag 0`` to
-remove this extra damping. To suppress small vibrations, each free particle blends
-55% of the mean velocity of its mesh neighbors into its velocity before drag. Particles
+The settings approximate cotton jersey. They have not been calibrated against
+material tests. The default ``--drag 1`` damps free particle velocity at 1 per second
+in addition to membrane, bending and contact damping. Use ``--drag 0`` to remove
+this extra damping. To suppress small vibrations, each particle blends 33% of
+the mean velocity of its mesh neighbors into its velocity before drag. Particles
 on opposite sides of a fold exchange no velocity through this term unless they share
 a mesh edge. The solver starts each step from the velocity prediction used in NeDO
 deformable training. It uses FP16 network products and seven iterations per step.
+The example enables ``particle_fp64_reductions`` to reduce variation between replays.
+It uses spatial hashing for self-contact and captures the physics step in a CUDA graph.
 A separate CUDA graph subdivides the render mesh to 38,144 triangles and computes
 normals for lighting. This leaves the simulation mesh unchanged.
 

@@ -4,7 +4,7 @@
 """Grasp and fold a T-shirt on a table with the packaged NeDO deformable optimizer.
 
 Success criteria:
-- The grippers spread the crumpled shirt, fold the hem and turn both cuffs inward.
+- The grippers spread the crumpled shirt, turn both cuffs inward and fold the hem.
 - The folded shirt stays under 30 cm wide and 28 cm deep after release.
 - Resting vibration stays below 0.15 mm RMS per video frame. Final drift stays below 5 mm RMS in half a second.
 - The shirt stays above the table and the edge lengths stay below 1.5 times their rest lengths.
@@ -25,6 +25,7 @@ import newton
 import numpy as np
 import warp as wp
 
+from newton_neural.examples.nedo_panda import add_gripper
 from newton_neural.examples.nedo_scene import CLOTH_DENSITY, finish, shape_cfg
 from newton_neural.nedo import SolverNeDO
 
@@ -63,13 +64,15 @@ STILLS = tuple(
         806,
         834,
         878,
+        904,
         952,
     )
 )
 CELL = 0.008
 # Each joint row contains the free wrist pose (XYZ and XYZW), then the two jaw displacements.
-OPEN = 0.033
-CLOSED = 0.013
+OPEN = 0.023
+RELEASE = 0.020
+CLOSED = 0.0005
 PARK = np.array([[-0.331, 0.096, 0.15], [0.331, 0.096, 0.15]], np.float32)
 APPROACH = 44
 # Frame, half span, fore-aft position and height in metres.
@@ -78,37 +81,15 @@ UNFOLD = (
     (76, 0.161, -0.205, 0.45),
     (92, 0.161, -0.195, 0.42),
     (126, 0.16, 0.055, 0.25),
-    (163, 0.162, 0.238, 0.033),
+    (163, 0.162, 0.241, 0.031),
 )
-FOLD = ((218, 0.16, -0.145, 0.135), (248, 0.16, 0.014, 0.195), (280, 0.16, 0.154, 0.108), (298, 0.16, 0.212, 0.04))
-
-
-def add_gripper(builder):
-    """Build a kinematically driven parallel gripper with two prismatic joints."""
-    cfg = shape_cfg(ke=60.0, mu=0.85)
-    cfg.margin = 0.0003
-    cfg.has_shape_collision = False
-    palm = builder.add_link(is_kinematic=True)
-    builder.add_shape_box(
-        palm, xform=wp.transform(wp.vec3(0.0, 0.0, 0.079), wp.quat_identity()), hx=0.045, hy=0.019, hz=0.021, cfg=cfg
-    )
-    joints = [builder.add_joint_free(palm)]
-    for sign in (-1.0, 1.0):
-        finger = builder.add_link()
-        builder.add_shape_box(
-            finger,
-            xform=wp.transform(wp.vec3(0.0, 0.0, 0.029), wp.quat_identity()),
-            hx=0.005,
-            hy=0.018,
-            hz=0.029,
-            cfg=cfg,
-        )
-        joints.append(
-            builder.add_joint_prismatic(
-                parent=palm, child=finger, axis=wp.vec3(sign, 0.0, 0.0), limit_lower=CLOSED, limit_upper=OPEN
-            )
-        )
-    builder.add_articulation(joints)
+HALF_SPAN = 0.049
+FOLD = (
+    (218, HALF_SPAN, 0.259, 0.127),
+    (248, HALF_SPAN, 0.158, 0.158),
+    (280, HALF_SPAN, 0.05, 0.10),
+    (298, HALF_SPAN, -0.02, 0.065),
+)
 
 
 def ease(u):
@@ -146,39 +127,25 @@ def shirt():
 
 
 @wp.kernel
-def drive(
-    q: wp.array[wp.vec3],
+def damp(
     qd: wp.array[wp.vec3],
     neighbors: wp.array[int],
     starts: wp.array[int],
-    hand: wp.array[int],
-    offset: wp.array[wp.vec3],
-    targets: wp.array[wp.vec3],
     dt: float,
     drag: float,
     velocity: wp.array[wp.vec3],
 ):
     i = wp.tid()
-    h = hand[i]
-    if h >= 0:
-        target = targets[h] + offset[i]
-        target[2] = wp.max(0.0042, target[2])
-        delta = target - q[i]
-        # A velocity servo capped at 1 m/s leaves position updates to the contact solver.
-        step = delta * wp.min(0.65, dt / wp.max(wp.length(delta), 1.0e-7))
-        velocity[i] = step / dt
-    else:
-        # Dampen relative motion along cloth edges. Separate layers in contact can still slide.
-        delta_v = wp.vec3(0.0)
-        for j in range(starts[i], starts[i + 1]):
-            delta_v += qd[neighbors[j]] - qd[i]
-        velocity[i] = (qd[i] + 0.55 * delta_v / float(starts[i + 1] - starts[i])) * (1.0 - dt * drag)
+    delta_v = wp.vec3(0.0)
+    for j in range(starts[i], starts[i + 1]):
+        delta_v += qd[neighbors[j]] - qd[i]
+    velocity[i] = (qd[i] + 0.33 * delta_v / float(starts[i + 1] - starts[i])) * (1.0 - dt * drag)
 
 
 class Shirt:
     """Step the garment and both grippers with one captured CUDA graph."""
 
-    def __init__(self, drag=4.0):
+    def __init__(self, drag=1.0, mu=2.6):
         self.rest, self.faces = shirt()
         # Store the one-ring neighbors in contiguous rows for the velocity update.
         edges = np.vstack([self.faces[:, pair] for pair in ([0, 1], [1, 2], [2, 0])])
@@ -186,9 +153,9 @@ class Shirt:
         self.neighbors = wp.array(dst, dtype=int)
         self.starts = wp.array(np.r_[0, np.bincount(src).cumsum()], dtype=int)
         b = newton.ModelBuilder()
-        b.add_ground_plane(cfg=shape_cfg(ke=100.0))
+        b.add_ground_plane(cfg=shape_cfg(ke=185.0, mu=0.60))
         for _ in range(2):
-            add_gripper(b)
+            add_gripper(b, mu)
         b.add_cloth_mesh(
             pos=wp.vec3(0.0),
             rot=wp.quat_identity(),
@@ -199,9 +166,9 @@ class Shirt:
             density=CLOTH_DENSITY,
             tri_ke=40.0,
             tri_ka=72.0,
-            tri_kd=0.001,
-            edge_ke=0.000015,
-            edge_kd=0.0000003,
+            tri_kd=0.0004,
+            edge_ke=0.000004,
+            edge_kd=0.00000008,
             particle_radius=0.0017,
         )
         model = finish(b, soft_ke=100.0, soft_mu=0.55)
@@ -215,27 +182,25 @@ class Shirt:
             compile=False,
             iterations=7,
             initialization="inertia-velocity-only",
-            friction_epsilon=0.02,
+            friction_epsilon=0.009,
+            particle_fp64_reductions=True,
             particle_enable_self_contact=True,
+            particle_vertex_contact_buffer_size=96,
+            particle_edge_contact_buffer_size=256,
             particle_topological_contact_filter_threshold=0,
             particle_self_contact_detector="spatial_hashing",
             particle_self_contact_margin=0.0032,
             particle_self_contact_gap=0.004,
-            collision_pipeline=newton.CollisionPipeline(model, soft_contact_gap=0.012),
+            collision_pipeline=newton.CollisionPipeline(model, soft_contact_max=8192, soft_contact_gap=0.009),
         )
         self.state, self.next = model.state(), model.state()
-        self.ids = np.full(len(self.rest), -1, np.int32)
-        self.offset = np.zeros_like(self.rest)
         self.goals = np.zeros((2, 3), np.float32)
-        self.hand = wp.array(self.ids, dtype=int)
-        self.local = wp.array(self.offset, dtype=wp.vec3)
-        self.targets = wp.array(self.goals, dtype=wp.vec3)
         self.drag = drag
         self.joints = np.zeros((2, 9), np.float32)
         self.joints[:, 6] = 1
-        self.grasp = [-1, -1]
-        self.patch = [None, None]
+        self.closing = [False, False]
         self.age = [0, 0]
+        self.yaw = np.zeros(2)
         self.departure = np.zeros_like(self.joints)
         self.pick = np.zeros_like(self.goals)
         self.park()
@@ -250,10 +215,12 @@ class Shirt:
 
     def park(self):
         """Initialize both the command and the previous pose used for moving contacts."""
+        self.joints[:, 5:7] = [0.0, 1.0]
+        self.pressing = False
+        self.yaw.fill(0.0)
         self.joints[:, :3] = PARK
         self.joints[:, 7:] = OPEN
-        self.grasp[:] = [-1, -1]
-        self.patch[:] = [None, None]
+        self.closing[:] = [False, False]
         self.age[:] = [SIM_HZ, SIM_HZ]
         self.next.joint_q.assign(self.joints.ravel())
         newton.eval_fk(self.solver.model, self.next.joint_q, self.next.joint_qd, self.state)
@@ -262,19 +229,9 @@ class Shirt:
         newton.eval_fk(self.solver.model, self.next.joint_q, self.next.joint_qd, self.next)
         self.solver.step(self.state, self.next, None, None, DT)
         wp.launch(
-            drive,
+            damp,
             len(self.rest),
-            inputs=[
-                self.next.particle_q,
-                self.next.particle_qd,
-                self.neighbors,
-                self.starts,
-                self.hand,
-                self.local,
-                self.targets,
-                DT,
-                self.drag,
-            ],
+            inputs=[self.next.particle_qd, self.neighbors, self.starts, DT, self.drag],
             outputs=[self.state.particle_qd],
         )
         # Replay advances a single step, so the results must feed the same graph inputs.
@@ -283,100 +240,116 @@ class Shirt:
 
     def reset(self):
         self.goals.fill(0.0)
-        self.ids.fill(-1)
-        self.hand.assign(self.ids)
         self.park()
         self.solver.reset(self.state)
         self.state.particle_q.assign(self.start)
         self.state.particle_qd.zero_()
         self.q = self.start.copy()
 
-    def grip(self, h, i):
-        """Start an approach to a material point, or open and retract."""
+    def grip(self, h, point, half_yaw=0.0):
+        """Command a wrist target and let contact determine which layers move."""
         self.departure[h] = self.joints[h]
         self.age[h] = 0
-        self.grasp[h] = -1 if i is None else i
-        if i is None:
-            self.patch[h] = None
-            self.ids[self.ids == h] = -1
-            self.hand.assign(self.ids)
-        else:
-            self.goals[h] = self.q[i]
-            near = (np.abs(self.q[:, :2] - self.q[i, :2]) < (0.012, 0.018)).all(axis=1)
-            self.goals[h, 2] = self.q[near, 2].max()
-            self.pick[h] = self.goals[h]
+        self.yaw[h] = half_yaw
+        self.closing[h] = point is not None
+        if point is not None:
+            self.goals[h] = point
+            self.pick[h] = point
+
+    def surface_pick(self, i):
+        """Reach into a wrinkle, leaving room above the table."""
+        point = self.q[i].copy()
+        near = (np.abs(self.q[:, :2] - point[:2]) < (0.009, 0.009)).all(axis=1)
+        point[2] = max(0.006, self.q[near, 2].max() - 0.020)
+        return point
 
     def move_grippers(self):
         """Approach, close, carry and withdraw each tool independently."""
-        for h, i in enumerate(self.grasp):
+        if self.pressing:
+            return
+        for h, closing in enumerate(self.closing):
             t = self.age[h] * TICKS / SIM_HZ
             self.age[h] += 1
             pose = self.joints[h]
             start = self.departure[h, :3]
             gap = self.departure[h, 7]
-            if i < 0:
+            yaw0 = np.arctan2(self.departure[h, 5], self.departure[h, 6])
+            angle = yaw0 + (self.yaw[h] - yaw0) * ease((t - 24) / 10 if not closing else t / 10)
+            pose[5:7] = [np.sin(angle), np.cos(angle)]
+            if not closing:
                 if t <= 34:
-                    pose[7:] = gap + (OPEN - gap) * ease(t / 6)
+                    pose[7:] = gap + (RELEASE - gap) * ease(t / 4) + (OPEN - RELEASE) * ease((t - 16) / 14)
                     pose[:3] = start + (PARK[h] - start) * ease((t - 16) / 18)
-                    # Clear the garment before traversing. A release high in the air starts by opening.
+                    # Clear the garment before traversing.
                     high = max(start[2], PARK[h, 2])
                     pose[2] = start[2] + (high - start[2]) * ease(t / 16) + (PARK[h, 2] - high) * ease((t - 16) / 18)
                 continue
             pick = self.pick[h]
             if t < APPROACH:
                 pose[:3] = start + (pick - start) * ease(t / 20)
-                pose[2] = start[2] + (pick[2] + 0.002 - start[2]) * ease((t - 20) / 16)
-                pose[7:] = gap + (OPEN - gap) * ease(t / 6) + (CLOSED - OPEN) * ease((t - 36) / 8)
-            elif t > APPROACH:
-                # Limit wrist travel to keep the fingertips with the loaded patch as the servo catches up.
-                indices = self.patch[h]
-                anchor = (self.q[indices] - self.offset[indices]).mean(axis=0)
-                target = anchor + np.clip(self.goals[h] - anchor, -0.002, 0.002)
-                # Keep the pads above the outer ply when laying down a new fold.
-                span = (np.abs(self.q[:, 0] - target[0]) < 0.019) & (np.abs(self.q[:, 1] - target[1]) < 0.019)
-                target[2] = max(0.001, self.q[span, 2].max(initial=0.0) - 0.001)
-                delta = target - pose[:3]
-                pose[:3] += delta * min(1.0, DT / max(np.linalg.norm(delta), 1.0e-6))
-                pose[7:] = CLOSED
+                pose[2] = start[2] + (pick[2] - start[2]) * ease((t - 18) / 15)
+                pose[7:] = gap + (OPEN - gap) * ease(t / 6) + (CLOSED - OPEN) * ease((t - 32) / 12)
             else:
+                delta = self.goals[h] - pose[:3]
+                pose[:3] += delta * min(1.0, DT * 0.72 / max(np.linalg.norm(delta), 1.0e-6))
                 pose[7:] = CLOSED
-                # Assist static friction in a small capture volume around the closing pads.
-                delta = self.q - pick
-                mask = (np.abs(delta) < (0.012, 0.018, 0.020)).all(axis=1) & (self.ids < 0)
-                self.patch[h] = np.flatnonzero(mask)
-                if not len(self.patch[h]):
-                    self.grip(h, None)
-                    continue
-                self.ids[mask] = h
-                self.offset[mask] = delta[mask]
-                self.local.assign(self.offset)
-                self.hand.assign(self.ids)
 
     def advance(self):
         self.move_grippers()
         self.next.joint_q.assign(self.joints.ravel())
-        self.targets.assign(self.goals)
         wp.capture_launch(self.graph)
         self.q = self.state.particle_q.numpy()
 
     def release(self):
+        if self.pressing:
+            self.pressing = False
+            for h in range(2):
+                self.grip(h, None)
+            return
         for h in range(2):
-            if self.grasp[h] >= 0:
+            if self.closing[h]:
                 self.grip(h, None)
 
+    def smooth(self, t):
+        """Press the stack with open fingers, spread them and lift away."""
+        self.pressing = t < 90
+        move = ease(t / 18) - ease((t - 72) / 18)
+        press = ease((t - 18) / 20) - ease((t - 52) / 20)
+        pull = ease((t - 34) / 18)
+        yaw = move * np.pi / 4
+        for h, pose in enumerate(self.joints):
+            pose[5:7] = [np.sin(yaw), np.cos(yaw)]
+            x = 0.024 + (2 * h - 1) * (HALF_SPAN + 0.010 * pull)
+            y = 0.068 - 0.054 * pull
+            pose[0] = PARK[h, 0] + (x - PARK[h, 0]) * move
+            pose[1] = PARK[h, 1] + (y - PARK[h, 1]) * move
+            pose[2] = PARK[h, 2] + (0.040 - PARK[h, 2]) * press
+            pose[7:] = OPEN + (0.024 + 0.010 * pull - OPEN) * move
+
     def playback(self, k):
-        """Pick the shoulders, the hem, then the left and right sides of the folded garment."""
+        """Spread the shirt, fold each side inward and fold the shoulders toward the hem."""
         tick = k * TICKS / SIM_HZ
-        for start, duration, points, side in (
-            (124, 158, ((-0.16, 0.2), (0.16, 0.2)), 0),
-            (360, 110, ((-0.15, -0.19), (0.15, -0.19)), 0),
-            (550, 88, ((-0.246, 0.095), (-0.16, -0.18)), -1),
-            (718, 88, ((0.16, -0.18), (0.246, 0.095)), 1),
-        ):
+        if 840 <= tick <= 930:
+            self.smooth(tick - 840)
+            return
+        for start, duration, side in ((124, 158, 0), (360, 88, -1), (528, 88, 1), (696, 110, 0)):
             t = tick - start
             if t == -APPROACH:
-                for h, xy in enumerate(points):
-                    self.grip(h, np.linalg.norm(self.rest[:, :2] - xy, axis=1).argmin())
+                # The initial shoulder and sleeve targets are calibrated for this crumple.
+                if start == 124:
+                    self.grip(0, [-0.130, -0.163, 0.028])
+                    self.grip(1, [0.142, -0.155, 0.005])
+                elif side:
+                    sleeve = int(side > 0)
+                    self.grip(sleeve, [-0.181, 0.203, 0.026] if side < 0 else [0.206, 0.194, 0.012])
+                    corner = np.linalg.norm(self.rest[:, :2] - (side * 0.16, -0.20), axis=1).argmin()
+                    self.grip(1 - sleeve, self.surface_pick(corner))
+                else:
+                    # Rotate both hands 90 degrees to grasp across the shoulders.
+                    for h, x in enumerate((-HALF_SPAN, HALF_SPAN)):
+                        i = np.argmin(-self.q[:, 1] + 1.8 * abs(self.q[:, 0] - x))
+                        inset = 0.005 if h == 0 else 0.009
+                        self.grip(h, [x, self.q[i, 1] - inset, 0.005], np.pi / 4)
             if t == duration:
                 self.release()
             if not 0 <= t < duration:
@@ -386,11 +359,12 @@ class Shirt:
             if side:
                 u = ease(t / duration)
                 self.goals[:] = self.origin
-                self.goals[:, 0] += (side * 0.093 - self.origin[:, 0]) * (1 - np.cos(np.pi * u))
-                self.goals[0 if side < 0 else 1, 1] -= (0.034 if side < 0 else -0.023) * u
+                goal = np.array([0.064, 0.020]) if side < 0 else np.array([-0.005, -0.042])
+                self.goals[:, 0] += (goal - self.origin[:, 0]) * (1 - np.cos(np.pi * u)) * 0.5
+                self.goals[0 if side < 0 else 1, 1] -= (0.028 if side < 0 else 0.044) * u
                 self.goals[:, 2] += (
-                    0.78 * np.abs(self.origin[:, 0] - side * 0.093) * np.sin(np.pi * u)
-                    + (0.020 if side < 0 else 0.034) * u
+                    0.38 * np.abs(self.origin[:, 0] - goal) * np.sin(np.pi * u)
+                    + ((0.020 if side < 0 else 0.028) - self.origin[:, 2]) * u
                 )
             else:
                 path, prev = (UNFOLD, 10) if start == 124 else (FOLD, 190)
@@ -433,19 +407,19 @@ def check_motion(trajectory, shirt):
     for i in range(0, len(trajectory), SIM_HZ):
         batch = trajectory[i : i + SIM_HZ]
         stretch[i : i + len(batch)] = np.linalg.norm(batch[:, a] - batch[:, b], axis=2) / rest
-    lift, spread, hem, left = [t * SIM_HZ // TICKS for t in (200, 310, 500, 670)]
+    lift, spread, left, right = [t * SIM_HZ // TICKS for t in (200, 315, 483, 651)]
     z = trajectory[:, :, 2]
     print(
         f"Lowest point {z.min() * 1000:.2f} mm, peak edge extension {(stretch.max() - 1) * 100:.1f}%, "
         f"p99 extension {(np.percentile(stretch, 99) - 1) * 100:.2f}%"
     )
     span = np.ptp(trajectory, axis=1)
-    print("XYZ spans at reset, spread, hem, left and right folds (m)", span[[0, spread, hem, left, -1]].round(3))
+    print("XYZ spans at reset, spread, left, right and cross folds (m)", span[[0, spread, left, right, -1]].round(3))
     # A compact pile alone does not demonstrate two successful side folds.
-    for sign, frame in ((-1, left), (1, -1)):
+    for sign, frame in ((-1, left), (1, right)):
         cuff = sign * shirt.rest[:, 0] > 0.236
         x = trajectory[:, cuff, 0]
-        if sign * (x[hem].mean() - x[frame].mean()) < 0.10 or abs(x[-1].mean()) > 0.14:
+        if sign * (x[spread].mean() - x[frame].mean()) < 0.10 or abs(x[-1].mean()) > 0.14:
             raise ValueError("A sleeve did not fold inward or the fold reopened")
     # Also check every step so oscillations cannot hide between video samples.
     for settling, hold in enumerate((trajectory[SIM_HZ : 2 * SIM_HZ], trajectory[-SIM_HZ // 2 :])):
@@ -470,7 +444,7 @@ def check_motion(trajectory, shirt):
         or z[lift].min() < 0.025
         or span[0, 1] > 0.28
         or span[spread, 1] < 0.32
-        or span[hem, 1] > 0.28
+        or (trajectory[right, shirt.rest[:, 1] > 0.18, 1] - trajectory[-1, shirt.rest[:, 1] > 0.18, 1]).mean() < 0.10
         or span[-1, 1] > 0.28
         or span[-1, 0] > 0.30
         or stretch.max() > 1.5
@@ -529,7 +503,7 @@ def main():
     parser.add_argument("--benchmark", action="store_true", help="Run one unpaced rendered replay and check motion.")
     parser.add_argument("--video", type=Path, help="Save an MP4 of one replay. Requires imageio-ffmpeg.")
     parser.add_argument("--evidence", type=Path, help="Save selected PNG images and all displayed particle positions.")
-    parser.add_argument("--drag", type=float, default=4.0, help="Free velocity damping rate in inverse seconds.")
+    parser.add_argument("--drag", type=float, default=1.0, help="Free velocity damping rate in inverse seconds.")
     args = parser.parse_args()
     if not 0 <= args.drag <= 20:
         parser.error("--drag must be between 0 and 20")
@@ -545,7 +519,7 @@ def main():
         if args.benchmark or args.video or args.headless or args.evidence:
             parser.error("Use --viewer gl for rendered playback.")
         positions = []
-        grasp_frames = {tick * SIM_HZ // TICKS for tick in (160, 400, 590, 760)}
+        grasp_frames = {tick * SIM_HZ // TICKS for tick in (160, 400, 590, 760, 790)}
         for frame in range(FRAMES):
             shirt.playback(frame)
             shirt.advance()
@@ -553,16 +527,32 @@ def main():
             if args.test and frame in grasp_frames:
                 # Check both physical finger pairs, not just the rendered joint targets.
                 bodies = shirt.state.body_q.numpy().reshape(2, 3, 7)
-                np.testing.assert_allclose(bodies[:, 1:, 0] - bodies[:, :1, 0], [[-CLOSED, CLOSED]] * 2, atol=1e-6)
-                np.testing.assert_array_equal(np.unique(shirt.ids), [-1, 0, 1])
+                axis = int(frame >= 696 * SIM_HZ // TICKS)
+                np.testing.assert_allclose(
+                    bodies[:, 1:, axis] - bodies[:, :1, axis], [[CLOSED, -CLOSED]] * 2, atol=1e-6
+                )
+                # A closed jaw can be empty. Check for fabric in the pad region of each hand.
+                for wrist in shirt.joints:
+                    offset = shirt.q - wrist[:3]
+                    between = (np.abs(offset[:, axis]) < 0.003) & (np.abs(offset[:, 1 - axis]) < 0.009)
+                    if not np.any(between & (offset[:, 2] >= 0.0) & (offset[:, 2] <= 0.017)):
+                        raise ValueError(f"Empty grasp at step {frame}")
         if args.test:
             check_motion(np.array(positions), shirt)
             shirt.reset()
             np.testing.assert_array_equal(shirt.joints[:, :3], PARK)
             np.testing.assert_allclose(shirt.joints[:, 7:], OPEN)
-            np.testing.assert_array_equal(shirt.ids, -1)
+            assert not any(shirt.closing)
             np.testing.assert_array_equal(shirt.state.particle_q.numpy(), shirt.start)
             np.testing.assert_array_equal(shirt.state.particle_qd.numpy(), 0.0)
+            # With frictionless fingers the same trajectory must fail to lift the shirt.
+            slippery = Shirt(args.drag, mu=0.0)
+            for k in range(200 * SIM_HZ // TICKS + 1):
+                slippery.playback(k)
+                slippery.advance()
+            if slippery.q[:, 2].max() > 0.15:
+                raise ValueError("Check frictionless gripper control")
+
         return
 
     import pyglet  # noqa: PLC0415 - The simulation tests do not require a viewer.
