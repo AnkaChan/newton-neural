@@ -95,6 +95,15 @@ FOLD = (
     (280, HALF_SPAN, 0.026, 0.10),
     (298, HALF_SPAN, -0.023, 0.056),
 )
+# The finer mesh uses a lower shoulder arc and a stationary release.
+FINE_FOLD = (
+    (218, HALF_SPAN, 0.245, 0.116),
+    (248, HALF_SPAN, 0.158, 0.144),
+    (280, HALF_SPAN, 0.026, 0.10),
+    (298, HALF_SPAN, -0.056, 0.045),
+)
+OPEN_TICKS = 6
+LIFT_TICK = 10
 
 
 def ease(u):
@@ -138,20 +147,24 @@ def damp(
     starts: wp.array[int],
     dt: float,
     drag: float,
+    smoothing: float,
     velocity: wp.array[wp.vec3],
 ):
     i = wp.tid()
     delta_v = wp.vec3(0.0)
     for j in range(starts[i], starts[i + 1]):
         delta_v += qd[neighbors[j]] - qd[i]
-    velocity[i] = (qd[i] + 0.33 * delta_v / float(starts[i + 1] - starts[i])) * (1.0 - dt * drag)
+    velocity[i] = (qd[i] + smoothing * delta_v / float(starts[i + 1] - starts[i])) * (1.0 - dt * drag)
 
 
 class Shirt:
     """Step the garment and both grippers with one captured CUDA graph."""
 
     def __init__(self, drag=1.0, mu=2.6, *, mesh=4854, iterations=7):
-        if mesh == 10000:
+        self.fine = mesh == 10000
+        self.smoothing = 0.22 if self.fine else 0.33
+        self.fold_path = FINE_FOLD if self.fine else FOLD
+        if self.fine:
             with np.load(Path(__file__).with_name("nedo_shirt_10k.npz")) as garment:
                 self.rest = garment["rest"]
                 self.faces = garment["faces"]
@@ -244,7 +257,7 @@ class Shirt:
         wp.launch(
             damp,
             len(self.rest),
-            inputs=[self.next.particle_qd, self.neighbors, self.starts, DT, self.drag],
+            inputs=[self.next.particle_qd, self.neighbors, self.starts, DT, self.drag, self.smoothing],
             outputs=[self.state.particle_qd],
         )
         # Replay advances a single step, so the results must feed the same graph inputs.
@@ -292,19 +305,25 @@ class Shirt:
             pose[5:7] = [np.sin(angle), np.cos(angle)]
             if not closing:
                 if t <= 34:
-                    # At the hem, keep the rear finger close so it can slide off the collar before rising.
-                    opening = 0.012 if self.at_hem[h] else RELEASE
-                    delay = 4 if self.at_hem[h] else 0
-                    pose[7:] = gap + (opening - gap) * ease(t / 4) + (OPEN - opening) * ease((t - 16) / 14)
-                    pose[:3] = start + (PARK[h] - start) * ease((t - 16) / 18)
-                    if self.at_hem[h]:
+                    if self.fine:
+                        # Keep the wrist fixed until the pads open fully and the fabric has time to slip free.
+                        pose[7:] = gap + (OPEN - gap) * ease(t / OPEN_TICKS)
+                        delay, clear = LIFT_TICK, 21
+                    else:
+                        # The coarse replay slides the rear finger off the collar before rising.
+                        opening = 0.012 if self.at_hem[h] else RELEASE
+                        delay, clear = (4 if self.at_hem[h] else 0), 16
+                        pose[7:] = gap + (opening - gap) * ease(t / 4) + (OPEN - opening) * ease((t - 16) / 14)
+                    # Rise vertically before returning to park.
+                    travel = ease((t - clear) / (34 - clear))
+                    pose[:3] = start + (PARK[h] - start) * travel
+                    if self.at_hem[h] and not self.fine:
                         pose[1] -= 0.058 * ease(t / 9) * ease((33 - t) / 15)
-                    # Clear the garment before traversing.
                     high = max(start[2], PARK[h, 2])
                     pose[2] = (
                         start[2]
-                        + (high - start[2]) * ease((t - delay) / (16 - delay))
-                        + (PARK[h, 2] - high) * ease((t - 16) / 18)
+                        + (high - start[2]) * ease((t - delay) / (clear - delay))
+                        + (PARK[h, 2] - high) * travel
                     )
                 continue
             pick = self.pick[h]
@@ -340,11 +359,13 @@ class Shirt:
         press = ease((t - 18) / 20) - ease((t - 72) / 20)
         pull = ease((t - 36) / 36)
         yaw = move * np.pi / 4
+        spread = 0.005 if self.fine else 0.007
+        stroke = (0.008, 0.018) if self.fine else (0.010, 0.026)
         for h, pose in enumerate(self.joints):
             pose[5:7] = [np.sin(yaw), np.cos(yaw)]
-            x = 0.024 + (2 * h - 1) * (HALF_SPAN + 0.007 * pull)
+            x = 0.024 + (2 * h - 1) * (HALF_SPAN + spread * pull)
             # The right shoulder lands farther from the hem. Give it a longer stroke.
-            y = 0.044 - (0.010 if h == 0 else 0.026) * pull
+            y = 0.044 - stroke[h] * pull
             pose[0] = PARK[h, 0] + (x - PARK[h, 0]) * move
             pose[1] = PARK[h, 1] + (y - PARK[h, 1]) * move
             pose[2] = PARK[h, 2] + (0.040 - PARK[h, 2]) * press
@@ -383,15 +404,19 @@ class Shirt:
             if side:
                 u = ease(t / duration)
                 self.goals[:] = self.origin
-                goal = np.array([0.064, 0.020]) if side < 0 else np.array([-0.005, -0.042])
+                if self.fine:
+                    goal = np.array([0.047, 0.009]) if side < 0 else np.array([0.006, -0.030])
+                    pull, height = (0.021, 0.022) if side < 0 else (0.032, 0.030)
+                else:
+                    goal = np.array([0.064, 0.020]) if side < 0 else np.array([-0.005, -0.042])
+                    pull, height = (0.028, 0.020) if side < 0 else (0.044, 0.028)
                 self.goals[:, 0] += (goal - self.origin[:, 0]) * (1 - np.cos(np.pi * u)) * 0.5
-                self.goals[0 if side < 0 else 1, 1] -= (0.028 if side < 0 else 0.044) * u
+                self.goals[0 if side < 0 else 1, 1] -= pull * u
                 self.goals[:, 2] += (
-                    0.38 * np.abs(self.origin[:, 0] - goal) * np.sin(np.pi * u)
-                    + ((0.020 if side < 0 else 0.028) - self.origin[:, 2]) * u
+                    0.38 * np.abs(self.origin[:, 0] - goal) * np.sin(np.pi * u) + (height - self.origin[:, 2]) * u
                 )
             else:
-                path, prev = (UNFOLD, 10) if start == 124 else (FOLD, 190)
+                path, prev = (UNFOLD, 10) if start == 124 else (self.fold_path, 190)
                 local = t + prev
                 p0 = self.origin
                 for end, x, y, z in path:
@@ -579,6 +604,15 @@ def main():
             shirt.playback(frame)
             shirt.advance()
             positions.append(shirt.q)
+            if args.test and shirt.fine and not shirt.pressing:
+                for h, closing in enumerate(shirt.closing):
+                    if closing:
+                        continue
+                    elapsed = (shirt.age[h] - 1) * TICKS / SIM_HZ
+                    if elapsed <= LIFT_TICK:
+                        np.testing.assert_allclose(shirt.joints[h, :7], shirt.departure[h, :7], atol=1e-7)
+                    if OPEN_TICKS <= elapsed <= 34:
+                        np.testing.assert_allclose(shirt.joints[h, 7:], OPEN, atol=1e-7)
             if args.test and frame in grasp_frames:
                 # Check both physical finger pairs, not just the rendered joint targets.
                 bodies = shirt.state.body_q.numpy().reshape(2, 3, 7)

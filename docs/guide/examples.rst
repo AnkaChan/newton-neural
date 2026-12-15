@@ -116,7 +116,7 @@ Hold Ctrl while dragging to move both. Use the arrow keys to orbit.
 Press P to replay the sequence. After two seconds, the grippers reach for the
 shoulders, lift the shirt and spread it on the table. They fold each side inward
 by grasping a sleeve and the adjacent hem corner. Then they turn the hands and
-fold the shoulders toward the hem. They open the fingers slightly and slide them
+fold the shoulders toward the hem. On the default mesh, they open the fingers slightly and slide them
 toward the hem before lifting to avoid pulling the collar up. Both hands press
 the shirt and smooth it toward the hem. The right hand travels farther because
 the right shoulder lands farther from the hem. The hands park for the last
@@ -136,7 +136,8 @@ The archive ``panda_hand.zip`` contains the hand model, meshes, README and licen
 The example loads the visual meshes, joint axes, limits and primitive collision shapes
 from ``mjx_hand.xml``. It rounds the contact edges of the finger pads. Newton computes
 forward kinematics for both hands. The wrist and slider trajectories are prescribed.
-The fingers close from 23 to 0.5 mm from the centre. At the hem, each finger opens to 12 mm from the centre.
+The fingers close from 23 to 0.5 mm from the centre. At the hem, each finger
+initially opens to 12 mm on the default mesh and 23 mm on the finer mesh.
 NeDO computes normal forces and friction against the cloth. No attachment holds
 the fabric. The pad friction parameter is 2.6. The example omits arm and actuator dynamics, force
 feedback and gripper-to-gripper contact. The null viewer test checks for fabric between both sets of pads during
@@ -146,8 +147,9 @@ with frictionless fingers and checks that the shirt slips free.
 The settings approximate cotton jersey. They have not been calibrated against
 material tests. The default ``--drag 1`` damps free particle velocity at 1 per second
 in addition to membrane, bending and contact damping. Use ``--drag 0`` to remove
-this extra damping. To suppress small vibrations, each particle blends 33% of
-the mean velocity of its mesh neighbors into its velocity before drag. Particles
+this extra damping. To suppress small vibrations, each particle blends in the mean
+velocity of its mesh neighbors before drag. The blend weight is 33% on the
+default mesh and 22% on the finer mesh. Particles
 on opposite sides of a fold exchange no velocity through this term unless they share
 a mesh edge. The solver starts each step from the velocity prediction used in NeDO
 deformable training. It uses FP16 network products and seven iterations per step.
@@ -161,6 +163,11 @@ Use ``--mesh 10000`` for the experimental finer shirt. Both panels together have
 crumpled pose to the finer pattern and let it settle for another 480 steps.
 ``nedo_shirt_10k.npz`` stores the rest positions, triangles and settled pose.
 This preset uses a 2.25 mm self-contact margin and a wider camera view.
+The hands take shorter side folds and a lower arc for the final fold. When
+releasing the cloth, each wrist stays still for 250 ms of simulation time.
+The fingers open fully in the first 150 ms. After another 100 ms the wrist
+lifts straight up before returning to park. This also applies to manual
+releases with this mesh.
 Use ``--iterations 5`` to try fewer solver iterations. The default is seven.
 
 .. code-block:: console
@@ -168,7 +175,7 @@ Use ``--iterations 5`` to try fewer solver iterations. The default is seven.
     uv run --extra examples -m newton_neural.examples nedo_cloth_teleop --mesh 10000 --playback
     uv run --extra examples --with imageio-ffmpeg -m newton_neural.examples nedo_cloth_teleop --mesh 10000 --headless --video shirt.mp4
 
-The gripper paths were tuned for the default mesh. The finer shirt can stretch
+Each mesh has its own gripper path. The finer shirt can stretch
 too far and the shoulders can miss the hem. A 10,000-vertex video or evidence
 export reports a failed motion check and keeps the recording for inspection.
 Tests and benchmarks enforce the same limits on both meshes.
