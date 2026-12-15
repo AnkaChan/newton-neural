@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .baseline import baseline_features, full_inertia_pose
+from .baseline import baseline_features, inertia_position, inertia_rotation
 from .energy import (
     StepContext,
     _wrap,
@@ -34,9 +34,7 @@ from .lie import (
     quat_normalize,
     quat_relative,
     quat_rotate,
-    quat_rotate_inv,
     retract,
-    solve3,
 )
 from .model import RigidModel
 from .optimizer import NeDORigidTraining
@@ -349,13 +347,10 @@ class RigidSim:
         x, q, v, w, selected = state["x"], state["q"], state["v"], state["w"], state["selected"]
         body = selected[model.world][:, None]
         h = model.timestep[model.world][:, None]
-        angular_momentum = (model.inertia @ w[:, :, None]).squeeze(-1)
-        # Evaluate the free spin midway through the step in the rotating body frame.
-        mid_momentum = quat_rotate_inv(quat_exp(0.5 * h * w), angular_momentum)
-        spin = solve3(model.inertia, mid_momentum)
-        target_x = x + h * v
-        target_q = quat_normalize(quat_mul(q, quat_exp(h * spin)))
-        target_q = torch.where((spin == 0).all(-1, keepdim=True), q, target_q)
+        # The target always includes the full load. Only the initial iterate depends on mode.
+        gravity = model.gravity[model.world]
+        target_x = inertia_position(model, x, v, h, gravity)
+        target_q = inertia_rotation(model, q, w, h, model.body_wrench)
         if self.driver is not None:
             driver = self.driver
             kin_x, kin_q = driver.pose((state["time"] + model.timestep)[model.world[driver.bodies]])
@@ -400,27 +395,21 @@ class RigidSim:
             )
             modes = state["modes"][model.world, None]
         guess_x, guess_q = target_x, target_q
-        if mode != "velocity":
-            gravity = model.gravity[model.world]
-            if mode in ("adaptive-gravity", "mixed"):
-                denom = gravity.square().sum(-1, keepdim=True)
-                fraction = (state["last_acceleration"] * gravity).sum(-1, keepdim=True) / torch.where(
-                    denom > 0, denom, 1
-                )
-                weight = torch.where(state["has_acceleration"][model.world, None], fraction.clamp(0, 1), 1)
-                if modes is not None:
-                    weight = torch.where(modes == POSE_GUESSES.index("adaptive-gravity"), weight, 1)
-                gravity = gravity * weight
-            guess_x, guess_q = full_inertia_pose(model, q, w, target_x, target_q, h, gravity=gravity)
-        if mode == "velocity" or modes is not None:
-            free_q = quat_normalize(quat_mul(q, quat_exp(h * w)))
-            velocity_q = torch.where(model.kinematic[:, None], target_q, free_q)
-            if modes is None:
-                guess_q = velocity_q
-            else:
-                use_velocity = modes == POSE_GUESSES.index("velocity")
-                guess_x = torch.where(use_velocity, target_x, guess_x)
-                guess_q = torch.where(use_velocity, velocity_q, guess_q)
+        moving = ~model.kinematic[:, None]
+        if mode in ("adaptive-gravity", "mixed"):
+            denom = gravity.square().sum(-1, keepdim=True)
+            fraction = (state["last_acceleration"] * gravity).sum(-1, keepdim=True) / torch.where(denom > 0, denom, 1)
+            weight = torch.where(state["has_acceleration"][model.world, None], fraction.clamp(0, 1), 1)
+            adaptive = moving if modes is None else moving & (modes == POSE_GUESSES.index("adaptive-gravity"))
+            guess_x = torch.where(adaptive, inertia_position(model, x, v, h, weight * gravity), target_x)
+        if mode in ("velocity", "mixed"):
+            # SolverNeDO still integrates gyroscopic spin for a velocity-only start.
+            velocity_x, velocity_q = x + h * v, target_q
+            if model.body_wrench is not None:
+                velocity_q = inertia_rotation(model, q, w, h, None)
+            velocity = moving if modes is None else moving & (modes == POSE_GUESSES.index("velocity"))
+            guess_x = torch.where(velocity, velocity_x, guess_x)
+            guess_q = torch.where(velocity, velocity_q, guess_q)
         old_q = state["candidate_q"]
         # Reset worlds may have been teleported. Their history is already zero.
         history = self.transport_history(history, old_q, torch.where(body, guess_q, old_q))
@@ -532,7 +521,6 @@ class RigidSim:
             "v": self.v,
             "w": self.w,
             "time": self.time,
-            "target_q": self.context.target_q,
             "last_acceleration": self.last_acceleration,
             "has_acceleration": self.has_acceleration,
         }
@@ -549,13 +537,9 @@ class RigidSim:
         v = (new_x - x) / h
         body = selected[model.world][:, None]
         turn = quat_relative(q, new_q)
-        # Free rotation carries constant world angular momentum. The optimized rotation
-        # relative to the inertia target contributes the impulse from the step objective.
-        start_momentum = (model.inertia @ state["w"].unsqueeze(-1)).squeeze(-1)
-        end_momentum = quat_rotate_inv(turn, start_momentum)
-        free_spin = solve3(model.inertia, end_momentum)
-        correction = quat_log(quat_relative(state["target_q"], new_q)) / h
-        w = torch.where(model.kinematic[:, None], quat_log(turn) / h, free_spin + correction)
+        # Newton differences the accepted orientations. The same rotation axis is
+        # expressed here in body coordinates because the trainer stores body spin.
+        w = quat_log(turn) / h
         return {
             "x": torch.where(body, new_x, x),
             "q": torch.where(body, new_q, q),

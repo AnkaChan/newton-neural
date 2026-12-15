@@ -52,21 +52,21 @@ def baseline_features(gradient, history, kinematic, object_ids, object_count):
     return torch.cat(channels, dim=-1).masked_fill(kinematic[:, None], 0), gradient
 
 
-def full_inertia_pose(model, q, omega, target_x, target_q, h, gravity=None):
-    """Newton VBD's semi-implicit free motion, with a body-frame angular increment."""
-    acceleration = model.gravity[model.world] if gravity is None else gravity
-    angular_momentum = (model.inertia @ omega.unsqueeze(-1)).squeeze(-1)
-    torque = -torch.linalg.cross(omega, angular_momentum)
+def inertia_position(model, x, v, h, gravity):
+    """Semi-implicit centre-of-mass motion with gravity and any applied force."""
+    acceleration = gravity
     if model.body_wrench is not None:
         mass = torch.where(model.kinematic, 1, model.mass)
         acceleration = acceleration + model.body_wrench[:, :3] / mass[:, None]
-        torque = torque + quat_rotate_inv(q, model.body_wrench[:, 3:])
-    alpha = solve3(model.inertia, torque)
-    half_turn = 0.5 * h * (omega + h * alpha)
-    increment = torch.cat((half_turn, torch.ones_like(h)), dim=-1)
-    predicted_q = quat_normalize(quat_mul(q, increment))
-    moving = ~model.kinematic[:, None]
-    return (
-        torch.where(moving, target_x + h.square() * acceleration, target_x),
-        torch.where(moving, predicted_q, target_q),
-    )
+    return x + h * (v + h * acceleration)
+
+
+def inertia_rotation(model, q, omega, h, wrench):
+    """Newton's gyroscopic update in the body frame, including any external torque."""
+    momentum = (model.inertia @ omega.unsqueeze(-1)).squeeze(-1)
+    torque = -torch.linalg.cross(omega, momentum)
+    if wrench is not None:
+        torque = torque + quat_rotate_inv(q, wrench[:, 3:])
+    spin = omega + h * solve3(model.inertia, torque)
+    increment = torch.cat((0.5 * h * spin, torch.ones_like(h)), dim=-1)
+    return quat_normalize(quat_mul(q, increment))

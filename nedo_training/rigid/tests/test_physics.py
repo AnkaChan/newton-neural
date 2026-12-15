@@ -15,7 +15,7 @@ import warp as wp
 from nedo_rigid import NeDORigidTraining
 from nedo_rigid.assets import AssetPool, Source
 from nedo_rigid.contact import NewtonCollider
-from nedo_rigid.energy import StepContext, dof_coordinates, energy_terms, joint_coordinates
+from nedo_rigid.energy import StepContext, body_gradient, dof_coordinates, energy_terms, joint_coordinates
 from nedo_rigid.lie import quat_exp, quat_mul
 from nedo_rigid.model import from_newton, newton_poses
 from nedo_rigid.scenes import JointSpec, WorldSpec, build_model, chain_poses
@@ -232,3 +232,103 @@ class JointStateTest(unittest.TestCase):
         sim.x, sim.q, sim.v, sim.w = x, q, v, spin
         sim.prepare()
         torch.testing.assert_close(sim.context.start_dof_rate, expected, rtol=1e-7, atol=1e-8)
+
+
+class InertiaTest(unittest.TestCase):
+    def test_vertical_translation_preserves_zero_free_fall_force(self):
+        spec = WorldSpec([], [], free=[np.full(3, 0.1)])
+        _, model = build_model([spec] * 3, ground=False, device="cpu", timestep=1 / 600)
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.x[:, 2] = torch.tensor([0.0, 0.0625, 0.5])
+        sim.prepare(pose_guess="full")
+        gradient, _ = body_gradient(model, *sim.candidate, sim.context)
+        torch.testing.assert_close(gradient[:, :3], torch.zeros_like(sim.x), atol=0, rtol=0)
+
+    def test_velocity_guess_includes_gyroscopic_rotation(self):
+        spec = WorldSpec([], [], free=[np.array([0.15, 0.08, 0.05])])
+        _, model = build_model([spec], ground=False, device="cpu")
+        model.gravity.zero_()
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.w[:] = torch.tensor([4.0, 8.0, 12.0])
+        sim.prepare(pose_guess="full")
+        full = sim.candidate[1].clone()
+        sim.prepare(pose_guess="velocity")
+        torch.testing.assert_close(sim.candidate[1], full, atol=0, rtol=0)
+
+    def test_accepted_rotation_sets_spin(self):
+        spec = WorldSpec([], [], free=[np.array([0.15, 0.08, 0.05])])
+        _, model = build_model([spec], ground=False, device="cpu")
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.w[:] = torch.tensor([4.0, 8.0, 12.0])
+        sim.prepare()
+        accepted_spin = torch.tensor([[2.0, 3.0, -1.0]])
+        sim.candidate = sim.x.clone(), quat_exp(accepted_spin * model.timestep[0])
+        sim.finish()
+        torch.testing.assert_close(sim.w, accepted_spin)
+
+    def test_full_start_has_zero_spin_residual(self):
+        spec = WorldSpec([], [], free=[np.array([0.15, 0.08, 0.05])])
+        _, model = build_model([spec], ground=False, device="cpu")
+        model.gravity.zero_()
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.w[:] = torch.tensor([4.0, 8.0, 12.0])
+        sim.prepare(pose_guess="full")
+        gradient, energy = body_gradient(model, *sim.candidate, sim.context)
+        self.assertEqual(torch.count_nonzero(gradient), 0)
+        self.assertEqual(torch.count_nonzero(energy), 0)
+        # Compare with an independent Euler update for the asymmetric box.
+        h = model.timestep[0]
+        inertia = model.inertia[0]
+        spin = sim.w[0]
+        alpha = torch.linalg.solve(inertia, -torch.linalg.cross(spin, inertia @ spin))
+        turn = torch.cat((0.5 * h * (spin + h * alpha), torch.ones(1)))
+        torch.testing.assert_close(sim.context.target_q[0], turn / turn.norm())
+
+    def test_pose_guess_changes_only_the_initial_iterate(self):
+        spec = WorldSpec([], [], free=[np.full(3, 0.1)])
+        _, model = build_model([spec], ground=False, device="cpu")
+        model.body_wrench = torch.tensor([[8.0, 0.0, 0.0, 0.0, 0.0, 0.25]])
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.has_acceleration.fill_(True)
+        sim.prepare(pose_guess="full")
+        x, q = sim.candidate
+        h = model.timestep[0]
+        self.assertAlmostEqual(float(x[0, 0] / h.square()), 8 / float(model.mass[0]), places=5)
+        self.assertGreater(q[0, 2], 0)
+        for mode in ("full", "velocity", "adaptive-gravity"):
+            sim.prepare(pose_guess=mode)
+            torch.testing.assert_close(sim.context.target_x, x, rtol=0, atol=0)
+            torch.testing.assert_close(sim.context.target_q, q, rtol=0, atol=0)
+            gradient, _ = body_gradient(model, x, q, sim.context)
+            self.assertEqual(torch.count_nonzero(gradient), 0)
+            if mode == "velocity":
+                torch.testing.assert_close(sim.candidate[0], sim.x)
+                torch.testing.assert_close(sim.candidate[1], sim.q)
+            elif mode == "adaptive-gravity":
+                self.assertEqual(sim.candidate[0][0, 2], 0)
+                self.assertEqual(sim.candidate[0][0, 0], x[0, 0])
+                torch.testing.assert_close(sim.candidate[1], q)
+
+    def test_slider_drive_and_limit_never_act_together(self):
+        spec = WorldSpec([np.full(3, 0.1)], [JointSpec("prismatic", axis=np.array([1.0, 0.0, 0.0]))])
+        _, model = build_model([spec], ground=False, device="cpu", timestep=0.01)
+        model.dof_ke.fill_(100)
+        model.dof_kd.fill_(2)
+        model.dof_hi.fill_(0.5)
+        model.dof_target.fill_(0.8)
+        model.dof_limit_ke = torch.tensor([200.0])
+        model.dof_limit_kd = torch.tensor([3.0])
+        sim = RigidSim(model, NeDORigidTraining())
+        sim.prepare()
+        start = sim.context.start_dof.item()
+        for value in (0.25, 0.5, 0.75):
+            with self.subTest(coordinate=value):
+                x = sim.x.clone()
+                x[0, 0] += value - start
+                x.requires_grad_()
+                terms = energy_terms(model, x, sim.q, sim.context)
+                loss = terms["drive"] + terms["limit"] + terms.get("limit_damping", 0.0)
+                gradient = torch.autograd.grad(loss.sum(), x)[0]
+                k, d = (100, 2) if value <= 0.5 else (200, 3)
+                expected = k * (value - 0.5) + d * (value - start) / 0.01
+                self.assertAlmostEqual(gradient[0, 0].item(), expected, places=4)
