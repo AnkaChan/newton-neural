@@ -122,7 +122,7 @@ def from_newton(
     x_p, x_c = array("joint_X_p").astype(np.float64), array("joint_X_c").astype(np.float64)
     axis, dims, start = array("joint_axis").astype(np.float64), array("joint_dof_dim"), array("joint_qd_start")
     lower, upper = array("joint_limit_lower"), array("joint_limit_upper")
-    keep = [j for j in range(len(joint_type)) if joint_type[j] != FREE]
+    keep = np.flatnonzero(array("joint_enabled") & (joint_type != FREE))
     for j in keep:
         if joint_type[j] not in (PRISMATIC, REVOLUTE, BALL, FIXED, DISTANCE, D6, ROD):
             raise NotImplementedError(f"joint type {joint_type[j]}")
@@ -140,17 +140,18 @@ def from_newton(
         linear, angular = int(dims[j][0]), int(dims[j][1])
         if joint_type[j] == DISTANCE:
             distance[row] = True
-            distance_lo[row], distance_hi[row] = lower[start[j]], upper[start[j]]
+            lo, hi = lower[start[j]], upper[start[j]]
+            distance_lo[row] = max(0.0, lo)
+            distance_hi[row] = hi if hi >= 0 else np.inf
             free_lin[row] = free_ang[row] = np.eye(3)
             continue
         if joint_type[j] == ROD:
-            # No constrained row: the rod term of the objective holds the joint. Newton's slots: stretch, shear,
-            # bend, twist.
+            # Newton 1.8 stores the six material axes in strain order, X/Y/Z for
+            # shear/shear/stretch and X/Y/Z for bend/bend/twist.
             free_lin[row] = free_ang[row] = np.eye(3)
             rod["joint"].append(row)
-            for name, source in (("ke", target_ke), ("kd", target_kd)):
-                stretch, shear, bend, twist = (float(source[start[j] + k]) for k in range(4))
-                rod[name].append([shear, shear, stretch, bend, bend, twist])
+            rod["ke"].append(target_ke[start[j] : start[j] + 6])
+            rod["kd"].append(target_kd[start[j] : start[j] + 6])
             continue
         for k in range(linear + angular):
             a = axis[start[j] + k]
@@ -164,12 +165,15 @@ def from_newton(
             dof["lo"].append(lo if limited else -np.inf)
             dof["hi"].append(hi if limited else np.inf)
     pairs = np.array([(parent[j], child[j]) for j in keep if parent[j] >= 0], dtype=np.int64).reshape(-1, 2)
-    # A body with a zero principal moment (a thin part in a robot file) has no inertia about one axis. Raise the
-    # small moments to 1 % of the largest moment of the body, so that the rotation has a finite inertia term.
-    inertia = array("body_inertia").reshape(-1, 3, 3).astype(np.float64)
-    values, vectors = np.linalg.eigh(inertia)
-    floor = np.maximum(0.01 * values.max(-1, keepdims=True), 1.0e-9)
-    inertia = (vectors * np.maximum(values, floor)[:, None, :]) @ np.swapaxes(vectors, -1, -2)
+    # Kinematic rows never contribute to inertia, but the batched free-motion solve includes them.
+    inertia = array("body_inertia").reshape(-1, 3, 3).copy()
+    inertia[kinematic] = np.eye(3)
+    finite = np.isfinite(inertia).all(axis=(1, 2))
+    valid = finite.copy()
+    valid[finite] = np.linalg.eigvalsh(inertia[finite].astype(np.float64))[:, 0] > 0
+    if not valid.all():
+        bad = np.flatnonzero(~valid)
+        raise ValueError(f"Invalid dynamic inertia for bodies {bad.tolist()} in worlds {world[bad].tolist()}")
 
     def f32(value):
         return torch.as_tensor(np.asarray(value), dtype=torch.float32, device=device)
@@ -232,11 +236,12 @@ def from_newton(
         **rods,
     )
     if rods:
-        # Newton's VBD takes the rod's rest shape from the body poses of the model.
-        from .energy import joint_relative, rod_measure  # noqa: PLC0415 - energy imports RigidModel
+        # A bent or twisted initialization can differ from the authored rest rotation.
+        from .energy import rod_bend_twist  # noqa: PLC0415 - energy imports RigidModel
 
-        x, q = newton_poses(model, device=device)
-        result.rod_rest = rod_measure(result, *joint_relative(result, x, q))[:, 3:]
+        starts = array("joint_q_start")[keep[rod["joint"]]]
+        rotations = f32(array("joint_rest_q")[starts[:, None] + np.arange(3, 7)])
+        result.rod_rest = rod_bend_twist(rotations / rotations.norm(dim=-1, keepdim=True))
     return result
 
 
@@ -249,7 +254,7 @@ def newton_poses(model, device="cuda"):
 
 
 def dof_map(newton_model):
-    """For each coordinate of the rigid LeCO model: its Newton dof index and its Newton coordinate index."""
+    """Bank columns use Newton order, including disabled joints. Select active columns when packing the pool."""
     joint_type = newton_model.joint_type.numpy()
     dims, qd_start, q_start = (
         newton_model.joint_dof_dim.numpy(),

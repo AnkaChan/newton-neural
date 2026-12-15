@@ -1,0 +1,172 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Small rigid worlds that isolate the energies and state transitions used by training."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import newton
+import numpy as np
+import torch
+import warp as wp
+from nedo_rigid import NeDORigidTraining
+from nedo_rigid.assets import AssetPool, Source
+from nedo_rigid.contact import NewtonCollider
+from nedo_rigid.energy import StepContext, energy_terms
+from nedo_rigid.model import from_newton, newton_poses
+from nedo_rigid.scenes import JointSpec, WorldSpec, build_model, chain_poses
+from nedo_rigid.turn import Turn
+
+
+def box(builder, half=(0.1, 0.1, 0.1)):
+    body = builder.add_link()
+    builder.add_shape_box(body, hx=half[0], hy=half[1], hz=half[2])
+    return body
+
+
+class ImportTest(unittest.TestCase):
+    def test_world_hinge_retains_floor_contacts(self):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = box(builder)
+        builder.add_articulation([builder.add_joint_revolute(-1, body)])
+        scene = builder.finalize(device="cpu")
+        model = from_newton(scene, device="cpu")
+        x, q = newton_poses(scene, device="cpu")
+        x[0, 2] = 0.09
+        collider = NewtonCollider(scene, model)
+        contacts = collider.detect(x, q)
+        self.assertEqual(len(contacts.world), 4)
+        self.assertEqual(len(contacts.world), int(collider.contacts.rigid_contact_count.numpy()[0]))
+
+    def test_authored_pair_filter(self):
+        for exclude in (True, False):
+            builder = newton.ModelBuilder()
+            parent, child = box(builder), box(builder)
+            free = builder.add_joint_free(parent)
+            joint = builder.add_joint_fixed(parent, child, collision_filter_parent=exclude)
+            builder.add_articulation([free, joint])
+            scene = builder.finalize(device="cpu")
+            model = from_newton(scene, device="cpu")
+            x, q = newton_poses(scene, device="cpu")
+            x[1, 0] = 0.19
+            contacts = NewtonCollider(scene, model).detect(x, q)
+            self.assertEqual(len(contacts.world) == 0, exclude)
+
+    def test_disabled_joint_has_no_constraint_or_edge(self):
+        builder = newton.ModelBuilder()
+        parent, child = box(builder), box(builder)
+        builder.add_articulation(
+            [builder.add_joint_free(parent), builder.add_joint_revolute(parent, child, enabled=False)]
+        )
+        model = from_newton(builder.finalize(device="cpu"), device="cpu")
+        self.assertEqual(len(model.joint_child), 0)
+        self.assertEqual(len(model.dof_joint), 0)
+        self.assertEqual(len(model.pairs), 0)
+
+    def test_bank_skips_disabled_target_and_anchor_columns(self):
+        builder = newton.ModelBuilder()
+        a, b = box(builder), box(builder)
+        builder.add_articulation(
+            [
+                builder.add_joint_revolute(-1, a, enabled=False, target_ke=1.0),
+                builder.add_joint_revolute(a, b, target_ke=2.0),
+            ]
+        )
+        poses = np.zeros((1, 2, 7), np.float32)
+        poses[:, :, 6] = 1
+        anchors = poses.copy()
+        anchors[0, :, 0] = [3, 4]
+        source = Source(
+            "pair",
+            "scene",
+            builder,
+            poses,
+            np.zeros((1, 2, 6), np.float32),
+            np.array([[5, 6]], np.float32),
+            False,
+            0.005,
+            2,
+            anchors=anchors,
+        )
+        with tempfile.TemporaryDirectory() as folder, patch("nedo_rigid.assets.load_source", return_value=source):
+            Path(folder, "pair.json").write_text('{"name": "pair", "ok": true}')
+            pool = AssetPool(NeDORigidTraining(), folder, worlds=2, seed=13, device="cpu", max_triangle_pairs=128)
+        self.assertEqual(pool.base["ke"].tolist(), [2.0, 2.0])
+        self.assertEqual(pool.bank[0]["targets"].tolist(), [[6.0]])
+        self.assertEqual(pool.bank[0]["anchor_x"][0, :, 0].tolist(), [4.0])
+
+    def test_negative_distance_bounds_are_open(self):
+        for lo, hi in ((0.2, -1.0), (-1.0, -1.0), (-1.0, 1.0)):
+            builder = newton.ModelBuilder()
+            body = box(builder)
+            builder.add_articulation([builder.add_joint_distance(-1, body, min_distance=lo, max_distance=hi)])
+            scene = builder.finalize(device="cpu")
+            model = from_newton(scene, device="cpu")
+            x, q = newton_poses(scene, device="cpu")
+            x[0, 0] = 0.5
+            self.assertEqual(energy_terms(model, x, q, StepContext(x, q, x, q))["joint"].item(), 0)
+            x[0, 0] = 0.1 if lo > 0 else 1.1
+            if max(lo, hi) > 0:
+                self.assertGreater(energy_terms(model, x, q, StepContext(x, q, x, q))["joint"].item(), 0)
+
+    def test_slender_body_preserves_inertia(self):
+        builder = newton.ModelBuilder()
+        builder.add_articulation([builder.add_joint_free(box(builder, (0.5, 0.01, 0.01)))])
+        scene = builder.finalize(device="cpu")
+        model = from_newton(scene, device="cpu")
+        np.testing.assert_array_equal(model.inertia.numpy(), scene.body_inertia.numpy())
+
+    def test_singular_dynamic_inertia_reports_body_and_world(self):
+        builder = newton.ModelBuilder()
+        builder.add_articulation([builder.add_joint_free(box(builder))])
+        scene = builder.finalize(device="cpu")
+        scene.body_inertia.zero_()
+        with self.assertRaisesRegex(ValueError, r"bodies \[0\] in worlds \[0\]"):
+            from_newton(scene, device="cpu")
+
+    def test_rod_uses_six_newton_material_axes(self):
+        builder = newton.ModelBuilder()
+        a, b = box(builder), box(builder)
+        free = builder.add_joint_free(a)
+        rod = builder.add_joint_rod(
+            a,
+            b,
+            stretch_stiffness=11,
+            shear_stiffness=12,
+            bend_stiffness=13,
+            twist_stiffness=14,
+            stretch_damping=1,
+            shear_damping=2,
+            bend_damping=3,
+            twist_damping=4,
+        )
+        builder.add_articulation([free, rod])
+        model = from_newton(builder.finalize(device="cpu"), device="cpu")
+        self.assertEqual(model.rod_ke.tolist(), [[12, 12, 11, 13, 13, 14]])
+        self.assertEqual(model.rod_kd.tolist(), [[2, 2, 1, 3, 3, 4]])
+
+    def test_rod_rest_twist_is_independent_of_initial_pose(self):
+        builder = newton.ModelBuilder()
+        a, b = box(builder), box(builder)
+        twist = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3)
+        free = builder.add_joint_free(a)
+        rod = builder.add_joint_rod(a, b, rest_rotation=twist, twist_stiffness=20.0)
+        builder.add_articulation([free, rod])
+        scene = builder.finalize(device="cpu")
+        model = from_newton(scene, device="cpu")
+        x, q = newton_poses(scene, device="cpu")
+        self.assertAlmostEqual(model.rod_rest[0, 2].item(), 0.3, places=6)
+        self.assertAlmostEqual(energy_terms(model, x, q, StepContext(x, q, x, q))["rod"].item(), 0.9, places=5)
+        q[1] = torch.tensor(list(twist))
+        self.assertLess(energy_terms(model, x, q, StepContext(x, q, x, q))["rod"].item(), 1e-10)
+
+    def test_universal_starts_on_free_axes(self):
+        spec = WorldSpec([np.full(3, 0.1)], [JointSpec("universal")])
+        _, model = build_model([spec], ground=False, device="cpu")
+        poses = chain_poses(spec, Turn.identity(), spec.root_position, [np.ones(2)])
+        x, q = (torch.tensor(value, dtype=torch.float32) for value in poses)
+        self.assertLess(energy_terms(model, x, q, StepContext(x, q, x, q))["joint"].item(), 1e-8)

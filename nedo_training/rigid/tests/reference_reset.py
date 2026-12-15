@@ -34,7 +34,7 @@ def _joint_transform(spec: JointSpec, coordinates):
         return Rotation.from_rotvec(coordinates[:3]), np.zeros(3)
     if spec.kind == "universal":
         b, c = _perpendicular(a)
-        return Rotation.from_rotvec(b * coordinates[0]) * Rotation.from_rotvec(c * coordinates[1]), np.zeros(3)
+        return Rotation.from_rotvec(b * coordinates[0] + c * coordinates[1]), np.zeros(3)
     if spec.kind == "cylindrical":
         return Rotation.from_rotvec(a * coordinates[1]), a * coordinates[0]
     if spec.kind == "planar":

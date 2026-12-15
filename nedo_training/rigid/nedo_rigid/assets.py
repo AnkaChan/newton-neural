@@ -559,12 +559,15 @@ class AssetPool:
             model.kd_lin, model.kd_ang, model.kd_contact = (torch.zeros_like(model.k_lin) for _ in range(3))
 
         dofs, _ = dof_map(self.newton_model)
+        joints = _dof_joint(self.newton_model)
+        enabled = self.newton_model.joint_enabled.numpy()[joints]
+        dofs, joints = dofs[enabled], joints[enabled]
 
         def read(name):
             return torch.as_tensor(getattr(self.newton_model, name).numpy()[dofs], dtype=torch.float32, device=device)
 
         dof_world = model.joint_world[model.dof_joint]
-        joint_kind = torch.as_tensor(self.newton_model.joint_type.numpy()[_dof_joint(self.newton_model)], device=device)
+        joint_kind = torch.as_tensor(self.newton_model.joint_type.numpy()[joints], device=device)
         self.single = (joint_kind == REVOLUTE) | (joint_kind == PRISMATIC) | (joint_kind == D6)
         uses_armature = torch.tensor([sources[s].armature for s in self.world_source], device=device)[dof_world]
         self.base = {
@@ -604,7 +607,12 @@ class AssetPool:
             q = tensor(source.poses[:, :, 3:])
             twist = tensor(source.twists)
             dof_rows = slice(self.dof_offsets[first[s]], self.dof_offsets[first[s] + 1])
-            targets = tensor(source.targets)
+            # Recorded targets use the original joint order. Anchors include free joints too.
+            enabled = np.asarray(source.builder.joint_enabled, dtype=bool)
+            kinds = np.asarray(source.builder.joint_type)
+            counts = np.asarray(source.builder.joint_dof_dim).reshape(-1, 2).sum(axis=1).astype(int)
+            counts[np.isin(kinds, (FREE, DISTANCE, ROD))] = 0
+            targets = tensor(source.targets[:, np.repeat(enabled, counts)])
             if targets.shape[1] != dof_rows.stop - dof_rows.start:
                 raise ValueError(
                     f"{source.name}: expected joint targets {targets.shape[1]}, got {dof_rows.stop - dof_rows.start}"
@@ -626,7 +634,7 @@ class AssetPool:
                     model.body_wrench = torch.zeros((model.bodies, 6), device=device)
             if source.anchors is not None:  # the moving joint frames, from the centre of mass of the parent body
                 joint_rows = slice(self.joint_offsets[first[s]], self.joint_offsets[first[s] + 1])
-                kept = np.flatnonzero(np.asarray(source.builder.joint_type) != FREE)
+                kept = np.flatnonzero(enabled & (kinds != FREE))
                 parent = model.joint_parent[joint_rows] - rows.start
                 world_parent = model.joint_parent[joint_rows] >= model.bodies
                 parent_com = torch.where(world_parent[:, None], 0.0, com[parent.clamp(0, com.shape[0] - 1)])

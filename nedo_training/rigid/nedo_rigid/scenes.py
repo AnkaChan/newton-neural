@@ -222,7 +222,7 @@ def _joint_transform(spec: JointSpec, coordinates):
         return Turn.from_rotvec(coordinates[:3]), np.zeros(3)
     if spec.kind == "universal":
         b, c = _perpendicular(a)
-        return Turn.from_rotvec(b * coordinates[0]) * Turn.from_rotvec(c * coordinates[1]), np.zeros(3)
+        return Turn.from_rotvec(b * coordinates[0] + c * coordinates[1]), np.zeros(3)
     if spec.kind == "cylindrical":
         return Turn.from_rotvec(a * coordinates[1]), a * coordinates[0]
     if spec.kind == "planar":
@@ -359,8 +359,11 @@ def build_model(specs, *, device="cuda", ground=True, rigid_gap=0.03, **paramete
     newton_model = builder.finalize(device=device)
     model = from_newton(newton_model, device=device, **parameters)
     if rods:
-        kept = np.cumsum(newton_model.joint_type.numpy() != FREE) - 1
+        active = newton_model.joint_enabled.numpy() & (newton_model.joint_type.numpy() != FREE)
+        kept = np.cumsum(active) - 1
         for joint_id, (linear, angular) in rods:
+            if not active[joint_id]:
+                continue
             rows = model.dof_joint == int(kept[joint_id])
             model.dof_ke[rows] = torch.where(model.dof_angular[rows], angular, linear).to(model.dof_ke.dtype)
     return newton_model, model
