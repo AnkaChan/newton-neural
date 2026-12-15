@@ -5,12 +5,13 @@
 
 import numpy as np
 import pyglet
+import warp as wp
 from pyglet import gl
 from pyglet.graphics.shader import Shader, ShaderProgram
 from pyglet.image.buffer import Framebuffer
 from pyglet.window import key, mouse
 
-WIDTH, HEIGHT = 1280, 720
+WIDTH, HEIGHT = 1920, 1080
 SHADOW = 1536
 
 VERTEX = """
@@ -98,38 +99,96 @@ void main(){
 """
 
 
-class Surface:
-    """Round the silhouette with one subdivision pass. The solver keeps the original mesh."""
+@wp.kernel
+def _subdivide(
+    q: wp.array[wp.vec3],
+    indices: wp.array[int],
+    weights: wp.array[float],
+    offsets: wp.array[int],
+    points: wp.array[wp.vec3],
+    normals: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    value = wp.vec3(0.0)
+    for j in range(offsets[i], offsets[i + 1]):
+        value += weights[j] * q[indices[j]]
+    points[i] = value
+    normals[i] = wp.vec3(0.0)
 
-    def __init__(self, faces, count):
+
+@wp.kernel
+def _normals(points: wp.array[wp.vec3], faces: wp.array[wp.vec3i], normals: wp.array[wp.vec3]):
+    tri = faces[wp.tid()]
+    a, b, c = tri[0], tri[1], tri[2]
+    n = wp.cross(points[b] - points[a], points[c] - points[a])
+    wp.atomic_add(normals, a, n)
+    wp.atomic_add(normals, b, n)
+    wp.atomic_add(normals, c, n)
+
+
+class Surface:
+    """Precompute subdivision weights and capture refinement and normal generation on CUDA."""
+
+    def __init__(self, faces, rest):
+        count = len(rest)
         a, b, c = faces.T
         edge = np.sort(np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])), axis=1)
         ends, first, inv = np.unique(edge, axis=0, return_index=True, return_inverse=True)
-        self.left, self.right = ends.T
+        ab, bc, ca = (count + inv).reshape(3, -1)
+        self.faces = np.concatenate([np.column_stack(t) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
+        # Each interior edge gets 3/8 per endpoint and 1/8 per opposite vertex.
         opposite = np.concatenate((c, a, b))
         last = np.full(len(ends), -1)
         np.maximum.at(last, inv, np.arange(len(inv)))
-        self.up, self.down = opposite[first], opposite[last]
-        self.boundary = first == last
-        ab, bc, ca = (count + inv).reshape(3, -1)
-        self.faces = np.concatenate([np.column_stack(t) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
-        self.ids = self.faces.T.ravel()
-        self.source, self.target = np.hstack((ends.T, ends.T[::-1]))
-        self.degree = np.bincount(self.target)[:, None]
-        # Smooth neck, cuffs and hem along the opening to keep the trim straight.
-        rim = ends[self.boundary]
-        u, v = np.hstack((rim.T, rim.T[::-1]))
-        self.rim = np.unique(u)
-        self.adjacent = v[np.argsort(u)].reshape(-1, 2)
+        boundary = first == last
+        ids = np.arange(count + len(ends))
+        middle = ids[count:]
+        src, dst = np.hstack((ends.T, ends.T[::-1]))
+        degree = np.bincount(dst)
+        rim = np.zeros(count, dtype=bool)
+        rim[ends[boundary]] = True
+        # Boundary vertices only average their two neighbours on the same opening.
+        keep = ~rim[dst] | np.tile(boundary, 2)
+        rows = np.concatenate((ids[:count], dst[keep], middle, middle, middle[~boundary], middle[~boundary]))
+        cols = np.concatenate((ids[:count], src[keep], *ends.T, opposite[first[~boundary]], opposite[last[~boundary]]))
+        blend = np.where(boundary, 0.5, 0.375)
+        weights = np.concatenate(
+            (
+                np.where(rim, 0.75, 0.625),
+                np.where(rim, 0.125, 0.375 / degree)[dst[keep]],
+                blend,
+                blend,
+                np.full(2 * sum(~boundary), 0.125),
+            )
+        )
+        order = np.argsort(rows, kind="stable")
+        offsets = np.r_[0, np.bincount(rows).cumsum()]
+        self.q = wp.array(rest, dtype=wp.vec3)
+        self.points = wp.empty(len(ids), dtype=wp.vec3)
+        self.normals = wp.empty_like(self.points)
+        self.triangles = wp.array(self.faces, dtype=wp.vec3i)
+        self.stencil = [
+            wp.array(cols[order], dtype=int),
+            wp.array(weights[order], dtype=float),
+            wp.array(offsets, dtype=int),
+        ]
+        self.output = wp.empty((2, len(ids)), dtype=wp.vec3, device="cpu", pinned=True)
+        self._update()
+        with wp.ScopedCapture() as capture:
+            self._update()
+        self.graph = capture.graph
 
-    def refine(self, q):
-        mid = 0.5 * (q[self.left] + q[self.right])
-        other = 0.5 * (q[self.up] + q[self.down])
-        other[self.boundary] = mid[self.boundary]
-        neighbors = np.column_stack([np.bincount(self.target, axis[self.source]) for axis in q.T])
-        smooth = 0.625 * q + 0.375 * neighbors / self.degree
-        smooth[self.rim] = 0.75 * q[self.rim] + 0.125 * q[self.adjacent].sum(axis=1)
-        return np.vstack((smooth, 0.75 * mid + 0.25 * other)).astype(np.float32)
+    def _update(self):
+        wp.launch(_subdivide, len(self.points), inputs=[self.q, *self.stencil, self.points, self.normals])
+        wp.launch(_normals, len(self.faces), inputs=[self.points, self.triangles, self.normals])
+        wp.copy(self.output[0], self.points)
+        wp.copy(self.output[1], self.normals)
+
+    def refine(self, positions):
+        self.q.assign(positions)
+        wp.capture_launch(self.graph)
+        wp.synchronize_stream()
+        return self.output.numpy()
 
 
 class View:
@@ -155,8 +214,8 @@ class View:
         if not self.map.is_complete:
             raise RuntimeError(self.map.get_status())
         self.map.unbind()
-        self.surface = Surface(faces, len(rest))
-        rest = self.surface.refine(rest)
+        self.surface = Surface(faces, rest)
+        rest, _ = self.surface.refine(rest)
         faces = self.surface.faces
         self.mesh = self.program.vertex_list_indexed(
             len(rest),
@@ -176,13 +235,13 @@ class View:
         )
         self.aim(0.0, 52.0)
         self.rings = [
-            pyglet.shapes.Arc(0, 0, radius=11, thickness=3, color=color) for color in ((255, 173, 68), (88, 242, 219))
+            pyglet.shapes.Arc(0, 0, radius=15, thickness=4, color=color) for color in ((255, 173, 68), (88, 242, 219))
         ]
-        self.status = pyglet.text.Label("", x=32, y=HEIGHT - 44, font_size=15, color=(42, 48, 48, 255), weight="bold")
+        self.status = pyglet.text.Label("", x=48, y=HEIGHT - 64, font_size=22, color=(42, 48, 48, 255), weight="bold")
         self.rate = pyglet.text.Label(
-            "", x=WIDTH - 32, y=HEIGHT - 46, anchor_x="right", font_size=20, weight="bold", color=(24, 64, 69, 255)
+            "", x=WIDTH - 48, y=HEIGHT - 66, anchor_x="right", font_size=25, weight="bold", color=(24, 64, 69, 255)
         )
-        self.hint = pyglet.text.Label("", x=32, y=26, font_size=11, color=(55, 56, 52, 255))
+        self.hint = pyglet.text.Label("", x=48, y=38, font_size=16, color=(55, 56, 52, 255))
 
     def aim(self, yaw, pitch):
         self.yaw, self.pitch = yaw, pitch
@@ -194,13 +253,10 @@ class View:
         )
 
     def draw(self, positions, hands, frame, measured_fps):
-        q = self.surface.refine(positions)
-        a, b, c = q[self.surface.faces.T]
-        normals = np.cross(b - a, c - a)
-        ids = self.surface.ids
-        smooth = np.column_stack([np.bincount(ids, np.tile(axis, 3), minlength=len(q)) for axis in normals.T])
-        self.mesh.position[:] = q.ravel()
-        self.mesh.normal[:] = smooth.astype(np.float32).ravel()
+        q, normals = self.surface.refine(positions)
+        # Write the two buffers as contiguous arrays, avoiding per-component ctypes conversion.
+        np.ctypeslib.as_array(self.mesh.position)[:] = q.ravel()
+        np.ctypeslib.as_array(self.mesh.normal)[:] = normals.ravel()
         gl.glEnable(gl.GL_DEPTH_TEST)
         program = self.program
         with program:
@@ -236,19 +292,20 @@ class View:
             phase = next(
                 name
                 for end, name in (
-                    (10, "Gathered"),
-                    (76, "Lift"),
-                    (168, "Unfold"),
-                    (190, "Release"),
-                    (300, "Fold"),
-                    (360, "Settle"),
+                    (2.25, "Gathered"),
+                    (3.9, "Lift"),
+                    (6.2, "Unfold"),
+                    (6.75, "Release"),
+                    (9.5, "Fold"),
+                    (11, "Settle"),
                 )
-                if frame < end
+                if frame / self.fps < end
             )
             hint = f"Playback     {frame / self.fps:04.1f} s"
         self.status.text = f"NeDO    /    {phase}"
         self.hint.text = hint
-        self.rate.text = f"{measured_fps:.1f} FPS" if measured_fps is not None else "-- FPS"
+        sim, overall = ("--", "--") if measured_fps is None else (f"{value:.1f}" for value in measured_fps)
+        self.rate.text = f"Simulation   {sim} FPS       Overall   {overall} FPS"
         self.rate.draw()
         self.status.draw()
         self.hint.draw()

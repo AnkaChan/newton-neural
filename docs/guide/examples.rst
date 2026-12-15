@@ -116,28 +116,37 @@ lowering the shirt. Press Space to release both hands. Grasp the bottom corners 
 carry the hem over the chest. Press R to restore the crumple, P to restart playback,
 Space to stop playback and release, or Esc to quit.
 
-For a repeatable start, ``nedo_shirt_start.npy`` stores 1,234 XYZ positions in metres
-in mesh order. The shirt was dropped hem first with a wavy cross section and simulated
-for 1.2 seconds. Reset restores those positions, zeroes velocity and clears solver history.
-Playback uses shoulder and hem landmarks and drives the same velocity targets as the mouse.
-The cloth responds to the solver at each step. GPU reductions can change individual wrinkles.
+The shirt has 4,854 particles and 9,536 triangles on a nominal 8 mm grid. To create
+the starting pose, we dropped the shirt hem first with a wavy cross section and let it
+settle. Reset restores the positions in ``nedo_shirt_start.npy`` in metres, zeroes velocity
+and clears solver history. Playback leaves the crumple in view for 2.25 simulated seconds.
+It then picks shoulder and hem landmarks and drives the same velocity targets as the mouse.
+GPU reductions can change individual wrinkles between runs.
 
-Each grip acts on particles within 31 mm of the pick, so it can catch multiple layers.
-The hands impose a velocity target capped at 1 m/s. They do not model rigid fingers or slip.
+Each grip acts on particles within 21 mm of the pick, so it can catch multiple layers.
+The hands impose a velocity target limited to 1 m/s. They do not model rigid fingers or slip.
 The fabric settings approximate cotton jersey. ``--drag 4`` damps free particle velocity at
 4 per second in addition to membrane, bending and contact damping. Use ``--drag 0`` to
-remove this extra damping. One subdivision pass smooths the display mesh only.
+remove this extra damping. The solver uses FP16 network products and six iterations per
+step. A separate CUDA graph subdivides the render mesh to 38,144 triangles and computes
+normals for lighting. This leaves the simulation mesh unchanged.
 
-Playback lasts nine simulated seconds at 240 Hz, with six steps per frame. Use
-``--headless`` for paced 1280 by 720 EGL rendering. Add ``--benchmark`` for unpaced
-throughput. Both modes time synchronized frames after warm-up and check the lift, spread,
-fold, stretch and table clearance. Set ``EGL_DEVICE_ID`` if EGL numbers GPUs differently.
-The upper right counter shows the measured frame rate over the last ten completed
-frame intervals, including pacing. It appears once all ten intervals are available. Video and still export
-redraw the recorded positions and counter values after timing ends. This keeps encoding
-out of the measurements. The video plays at a fixed 40 FPS. Use ``--evidence`` to save
-PNG images, a NumPy trajectory in metres and the intervals and counter values in
-``frame-times.csv``. The null viewer runs simulation checks without OpenGL.
+Playback lasts 11 simulated seconds. The viewer draws every 1/240 second step at
+1920 by 1080 with VSync off. It runs as fast as the hardware allows, so wall time can
+differ from simulation time. Use ``--headless`` for EGL or ``--benchmark`` to run a single
+measured replay in a window. Both check lift, spread, fold, stretch and table clearance.
+Set ``EGL_DEVICE_ID`` if EGL numbers GPUs differently.
+
+The counters update every 12 steps using the last 48 completed frames after warm-up.
+Simulation FPS measures steps per second of simulation work, including target upload and
+synchronized position readback. Overall FPS measures completed frames per wall second,
+including input, simulation, mesh updates, drawing and presentation through ``glFinish``.
+The null viewer runs simulation checks without OpenGL.
+
+Video and still export redraw the recorded positions and counter values after timing
+ends. The 60 FPS video shows every fourth state at simulation speed. Use ``--evidence``
+to save PNG images, a NumPy trajectory in metres and the measured intervals and
+displayed rates in ``frame-times.csv``. The first 48 frames have no rate sample.
 
 .. code-block:: console
 
