@@ -283,13 +283,20 @@ class DirectSolver(PilotSolver):
             training = trainer is not None and not trainer.complete
             if optimizer.budgets is not None:
                 optimizer.active = optimizer.budgets >= iteration
+                if getattr(optimizer, "frozen", None) is not None:
+                    optimizer.active.logical_and_(~optimizer.frozen)
             if training:
                 old = cost.clone()
                 # Trainer.propose has already advanced a and evaluated the new native gradient.
-                _, logs = trainer.propose(self, previous, dt2)
+                proposal, logs = trainer.propose(self, previous, dt2)
                 scale = logs.exp().index_select(1, optimizer.scale_groups)
                 g, cost = self.last_residual, self.last_cost
-                trainer.accepted(a, before, cost, old, g)
+                if proposal is None:
+                    # No parameter or scheduler step. Keep valid worlds, restore frozen ones.
+                    a.copy_(torch.where(optimizer.frozen[:, None], before, a))
+                    g, cost = self._objective()
+                else:
+                    trainer.accepted(a, before, cost, old, g)
             else:
                 direction, logs = optimizer(previous)
                 scale = logs.exp().index_select(1, optimizer.scale_groups)

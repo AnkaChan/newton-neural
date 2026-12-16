@@ -246,3 +246,13 @@ Feedback reads the last committed scales, including across physical substeps. Th
 feedback arms use the same fixed input normalization and carry bound. The absolute decoder never adds
 the previous scale to its output. Version 6 identifies the absolute model with feedback. Version 7
 identifies the joint model. Log RMS remains a separate input option.
+
+### Shared joint training recovery
+
+During mixed-budget shadow training, all workers skip the optimizer and scheduler update
+if any worker sees a nonfinite proposal, energy, gradient or head derivative, a zero step
+scale, a nonfinite global parameter gradient norm or an empty global batch. The report
+counts skipped attempts separately. The target counts only applied parameter updates.
+A world with an invalid proposal keeps its prior acceleration, clears its optimizer history
+and stops taking shadow steps until the native rollout resets it. Other worlds keep their
+valid proposals. Inference has no skip, clamp or fallback added by this training change.

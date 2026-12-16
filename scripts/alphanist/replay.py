@@ -382,6 +382,7 @@ with launch_simulation(cfg, args):
                 trainer.save(path, opt)
                 identity.update(
                     training_rollout=args.train_rollout,
+                    skipped_updates=trainer.skipped,
                     updates=len(trainer.metrics),
                     network_seed=394327,
                     policy_actions=steps,

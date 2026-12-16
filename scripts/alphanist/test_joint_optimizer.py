@@ -4,14 +4,17 @@
 """Check shared weights, topology, history and packing across distinct MuJoCo trees."""
 
 import math
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import torch
+import torch.distributed as dist
 import warp as wp
 from joint_optimizer import SharedJointOptimizer
+from pilot import Trainer
 
 
 def build(trees, checkpoint=None):
@@ -30,6 +33,40 @@ def build(trees, checkpoint=None):
 
 
 class TestSharedJoint(unittest.TestCase):
+    @torch.no_grad()
+    def test_reject_invalid_training_step(self):
+        distributed = int(os.getenv("WORLD_SIZE", "1")) > 1
+        if distributed:
+            dist.init_process_group("gloo")
+            self.addCleanup(dist.destroy_process_group)
+        net, _ = build([("hinge", "slide")])
+        net.sample_budgets(43)
+        net.active = torch.ones(2, dtype=torch.bool)
+        net.history.fill_(1)
+        trainer = Trainer(net.weights, 1)
+        gradient = torch.ones(2, 2)
+        cost = torch.ones(2, dtype=torch.float64)
+        solver = SimpleNamespace(optimizer=net, _cost=wp.from_torch(cost), _acceleration=torch.zeros(2, 2))
+        solver._objective = lambda: (gradient, cost)
+        inject = not distributed or dist.get_rank() == 0
+        if inject:
+            gradient[1, 0] = torch.inf
+        proposal, _ = trainer.propose(solver, torch.ones_like(gradient), torch.ones(1, 1))
+        self.assertIsNone(proposal)
+        self.assertEqual(net.frozen.tolist(), [False, inject])
+        self.assertEqual(bool(net.history[1].any()), not inject)
+        self.assertEqual(trainer.skipped, 1)
+        self.assertEqual(len(trainer.metrics), 0)
+        self.assertTrue(all(s.last_epoch == 0 for s in trainer.schedules))
+        net.reset(torch.tensor([False, True]))
+        self.assertFalse(net.frozen.any())
+        net.active.fill_(True)
+        gradient.fill_(1)
+        proposal, _ = trainer.propose(solver, gradient.clone(), torch.ones(1, 1))
+        self.assertIsNotNone(proposal)
+        self.assertTrue(trainer.complete)
+        self.assertTrue(all(s.last_epoch == 1 for s in trainer.schedules))
+
     def test_scatter_and_mask(self):
         net, _ = build([("free",), ("hinge", "hinge", "slide"), ("ball",)])
         self.assertEqual(net.counts.tolist(), [3, 3, 1, 2, 1, 3])

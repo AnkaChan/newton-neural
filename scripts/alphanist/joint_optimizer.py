@@ -3,7 +3,10 @@
 
 """Apply one shared rigid-style network to reduced joint nodes in the native MJWarp solve."""
 
+import math
+
 import torch
+import warp as wp
 from embodied import DirectOptimizer
 from torch import nn
 
@@ -35,6 +38,7 @@ class SharedJointOptimizer(DirectOptimizer):
             for head in (self.weights.direction_head, self.weights.scale_head):
                 nn.init.zeros_(head[-1].weight)
                 nn.init.zeros_(head[-1].bias)
+        self.frozen = None
         self.budgets = None
         self.active = None
         self.weights.root_weights = "shared"
@@ -91,6 +95,26 @@ class SharedJointOptimizer(DirectOptimizer):
         offsets = self.nodes * torch.arange(batch, device=device)
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()
         self.inv_degree = self.target.bincount(minlength=batch * self.nodes).float().reciprocal()[:, None]
+
+    def sample_budgets(self, seed):
+        self.frozen = torch.zeros(len(self.log), dtype=torch.bool, device=self.log.device)
+        super().sample_budgets(seed)
+
+    def reset(self, world_mask=None):
+        super().reset(world_mask)
+        if self.frozen is not None:
+            if world_mask is None or not len(world_mask):
+                self.frozen.zero_()
+            else:
+                mask = world_mask if torch.is_tensor(world_mask) else wp.to_torch(world_mask)
+                self.frozen.masked_fill_(mask[: len(self.log)].bool(), False)
+
+    def freeze_invalid(self, invalid):
+        # Keep the original iteration budget until the native rollout resets this world.
+        self.frozen.logical_or_(invalid)
+        self.active.logical_and_(~invalid)
+        self.history.masked_fill_(invalid[:, None, None, None], 0.0)
+        self.log.masked_fill_(invalid[:, None], math.log(1e-4))
 
     def forward(self, gradient):
         self.previous = gradient
