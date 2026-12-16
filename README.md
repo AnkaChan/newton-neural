@@ -18,7 +18,7 @@ Use Linux with a CUDA 13 compatible NVIDIA driver, Git, Git LFS and uv.
 Setup downloads Isaac Lab, the scene and the robot policy. No training or OSMO account is needed.
 
 ```bash
-git clone --depth 1 --branch nedo-alphanist https://github.com/AnkaChan/newton-neural.git
+git clone --depth 1 --branch ankac/nedo-alphanist-demo https://github.com/AnkaChan/newton-neural.git
 cd newton-neural
 bash scripts/alphanist/setup.sh
 bash scripts/alphanist/run.sh
