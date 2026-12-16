@@ -270,7 +270,7 @@ presence bits. Compute RMS separately per articulation and unit before padding. 
 output slots. The version 7 world baseline pools all joint states to predict one pair of relative scale updates.
 Inactive units have no step. The checkpoint stores no joint count or scene topology.
 
-Use `--embodied joint --latent-size 192 --history carry --scale-scope embodiment` for version 8.
+Use `--embodied joint --latent-size 192 --history carry --scale-scope embodiment` for per-articulation scales.
 A shared scale decoder reads the mean hidden state of each articulation separately. It predicts one
 log step per active physical unit. A free body counts as one articulation. Every joint receives the
 same optional pair of inputs as its siblings in the same articulation. Missing units get zero.
@@ -279,10 +279,11 @@ Supply the same flags for training and replay.
 | Experiment | Additional flags | Inputs per joint |
 |---|---|---|
 | G1 | None | 48, relative scale update |
-| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped log10 of the previous scales divided by 1e-4 |
+| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped log10 of the previous scales divided by the reference |
 | G3 | `--absolute-scale --log-rms` | 50, including soft-clipped log10 of the current gradient RMS |
 
-G2 and G3 predict the absolute natural log of each step. The decoder bias starts at ln(1e-4).
+G2 and G3 predict the absolute natural log of each step scale. New G2 runs use acceleration
+units and start at ln(4). The version 8 displacement experiments use ln(1e-4).
 
 ### Scale feedback experiments
 
@@ -311,18 +312,27 @@ valid proposals. Inference has no skip, clamp or fallback added by this training
 
 ### Direct acceleration scales for G2
 
-Run `bash scripts/alphanist/run.sh --acceleration-scale` to test the bundled G2 weights in acceleration
-units. The default still uses displacement units. The optional path predicts absolute log scales
-for linear and angular acceleration, in m/s² and rad/s². It adds direction times scale directly
-to generalized acceleration. It stores the applied acceleration change divided by its predicted scale.
+New G2 training runs predict absolute linear and angular acceleration scales in m/s² and rad/s²
+from the first update. Use the usual training options with the following model flags.
 
-G2 trained at a 5 ms substep. On loading the bundled checkpoint, the optional path adds
+```bash
+--embodied joint --latent-size 192 --history carry --scale-scope embodiment --absolute-scale --previous-scale
+```
+
+The scale head starts at ln(4). Each articulation uses 4 as the reference for feedback and reset.
+The network reads the previous scales as inputs. It predicts each new log scale independently of
+any explicit multiplier on the previous scale. The solver adds direction times scale directly to
+generalized acceleration. History stores the applied acceleration change divided by the predicted
+scale. Neither training nor inference divides the update by the timestep squared.
+
+Training saves version 9 checkpoints with `scale_units=acceleration`. Use the same model flags
+and `--nedo-checkpoint` for replay. Replay reads units from the checkpoint. To reproduce version 8
+displacement training or continue from version 8 weights, explicitly add `--displacement-scale`.
+
+The bundled G2 demo still replays its original version 8 weights by default. To test those weights
+in acceleration units, run `bash scripts/alphanist/run.sh --acceleration-scale`. Only this bundled
+checkpoint receives a one-time conversion. It trained at a 5 ms substep, so the loader adds
 `-2 ln(0.005)` to both scale decoder biases and converts the feedback and reset reference from
 `1e-4` to `4`. The conversion leaves the file unchanged. It preserves the update at 5 ms in exact
 arithmetic. Floating-point differences can accumulate over successive iterations. The native
 physics problem still depends on the timestep.
-
-To train directly in acceleration units, use `--embodied joint --scale-scope embodiment --history carry`
-with `--absolute-scale --previous-scale --acceleration-scale` and the usual training options. Use the same
-flags to replay a new version 9 checkpoint with `--nedo-checkpoint`. Only the bundled G2 weights
-receive the one-time conversion. Explicit checkpoint paths must match the requested units.

@@ -153,9 +153,10 @@ class TestSharedJoint(unittest.TestCase):
             }
             net, _ = build(trees, **opts)
             g = torch.tensor([[3.0, 4.0, 0.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0]]).repeat(2, 1)
-            net.log.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]).log() - math.log(1e4))
+            reference = 4.0 if previous else 1e-4
+            net.log.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]).log() + math.log(reference))
             _, logs = net(g)
-            torch.testing.assert_close(logs, torch.full_like(logs, math.log(1e-4)))
+            torch.testing.assert_close(logs, torch.full_like(logs, math.log(reference)))
             units = [1.0, 2.0, 3.0, 4.0] if previous else [math.sqrt(12.5), 0.0, 1.0, 10.0]
             a, b, c, d = torch.tensor(units).log10()
             expected = 10 * torch.tanh(torch.tensor([[0, a], [0, a], [b, 0], [c, d]]) / 10)
@@ -184,6 +185,10 @@ class TestSharedJoint(unittest.TestCase):
         ckpt = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
         opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
         old, _ = build(trees, ckpt, **opts)
+        self.assertFalse(old.acceleration_scale)
+        legacy, _ = build(trees, **opts, acceleration_scale=False)
+        self.assertEqual(legacy.weights.metadata, old.weights.metadata)
+        torch.testing.assert_close(legacy.log, old.log)
         new, q = build(trees, ckpt, **opts, acceleration_scale=True, convert_g2=True)
         self.assertEqual(new.weights.metadata["version"], 9)
         self.assertEqual(new.weights.metadata["scale_units"], "acceleration")
@@ -210,8 +215,11 @@ class TestSharedJoint(unittest.TestCase):
 
     @torch.no_grad()
     def test_acceleration_step_and_training(self):
-        opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True, "acceleration_scale": True}
+        opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
         net, _ = build([("hinge", "slide")], **opts)
+        self.assertTrue(net.acceleration_scale)
+        self.assertEqual(net.weights.metadata["version"], 9)
+        self.assertEqual(net.weights.metadata["scale_units"], "acceleration")
         net.weights.direction_head[-1].bias.fill_(math.atanh(0.5))
         g = torch.ones(2, 2)
         cost = torch.ones(2, dtype=torch.float64)
@@ -238,6 +246,9 @@ class TestSharedJoint(unittest.TestCase):
             checkpoint = Path(path) / "acceleration.pt"
             trainer.save(checkpoint, solver)
             loaded, _ = build([("hinge", "slide")], checkpoint, **opts)
+            self.assertTrue(loaded.acceleration_scale)
             torch.testing.assert_close(loaded.weights.state_dict(), net.weights.state_dict())
+            with self.assertRaises(ValueError):
+                build([("hinge", "slide")], checkpoint, **opts, acceleration_scale=False)
             with self.assertRaises(ValueError):
                 build([("hinge", "slide")], checkpoint, **opts, convert_g2=True)

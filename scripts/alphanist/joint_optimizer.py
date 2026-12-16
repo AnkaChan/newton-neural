@@ -15,7 +15,7 @@ from newton_neural.nedo import NeuralReducedOptimizer
 
 # The bundled G2 displacement weights were trained at a fixed 5 ms substep.
 _G2_TRAINING_DT = 0.005
-_ACCELERATION_REFERENCE = 1e-4 / _G2_TRAINING_DT**2
+_ACCELERATION_REFERENCE = 4.0  # m/s² or rad/s² for initialization, reset and feedback
 _SLOTS = {"free": (0, 1, 2, 3, 4, 5), "ball": (3, 4, 5), "hinge": (3,), "slide": (0,)}
 
 
@@ -32,10 +32,15 @@ class SharedJointOptimizer(DirectOptimizer):
         absolute_scale=False,
         previous_scale=False,
         log_rms=False,
-        acceleration_scale=False,
+        acceleration_scale=None,
         convert_g2=False,
     ):
-        if acceleration_scale and not (absolute_scale and previous_scale and scale_by == "embodiment"):
+        g2 = absolute_scale and previous_scale and scale_by == "embodiment"
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True) if checkpoint else None
+        if acceleration_scale is None:
+            # Fresh G2 runs train directly in acceleration units. Replay preserves checkpoint units.
+            acceleration_scale = g2 and (saved is None or saved.get("version") == 9)
+        if acceleration_scale and not g2:
             raise ValueError("Acceleration scales require G2 with feedback and per-articulation absolute scales")
         if convert_g2 and (not acceleration_scale or checkpoint is None):
             raise ValueError("Conversion requires displacement G2 weights and acceleration scales")
@@ -103,8 +108,7 @@ class SharedJointOptimizer(DirectOptimizer):
             )
         if acceleration_scale and not convert_g2:
             self.weights.metadata.update(version=9, scale_units="acceleration")
-        if checkpoint:
-            saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if saved is not None:
             expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
             if any(saved.get(k) != v for k, v in expected.items()):
                 raise ValueError("Incompatible shared joint checkpoint")

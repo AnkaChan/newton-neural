@@ -1,1 +1,1 @@
-Add an optional G2 acceleration scale mode to AlphaNIST training and replay.
+Train AlphaNIST G2 with absolute acceleration scales by default and preserve the units of existing checkpoints during replay.
