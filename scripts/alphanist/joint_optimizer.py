@@ -19,11 +19,29 @@ _SLOTS = {"free": (0, 1, 2, 3, 4, 5), "ball": (3, 4, 5), "hinge": (3,), "slide":
 class SharedJointOptimizer(DirectOptimizer):
     """Keep state per tree and share all trainable parameters across joints and worlds."""
 
-    def __init__(self, trees, checkpoint=None, *, width=192):
+    def __init__(
+        self,
+        trees,
+        checkpoint=None,
+        *,
+        width=192,
+        scale_by="world",
+        absolute_scale=False,
+        previous_scale=False,
+        log_rms=False,
+    ):
+        if scale_by == "world" and (absolute_scale or previous_scale or log_rms):
+            raise ValueError("The world baseline uses relative scales without optional inputs")
+        if previous_scale and log_rms:
+            raise ValueError("Choose one pair of articulation features")
+        self.absolute_scale = absolute_scale
+        self.previous_scale = previous_scale
+        self.log_rms = log_rms
+        inputs = 50 if previous_scale or log_rms else 48
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(394327)
             owners = [NeuralReducedOptimizer(tree, width=width) for tree in trees]
-            super().__init__(owners, scale_by="world", history_at_step_start="carry")
+            super().__init__(owners, scale_by=scale_by, history_at_step_start="carry")
             del self.scales
             self.weights = NeDONetwork(
                 48,
@@ -38,6 +56,13 @@ class SharedJointOptimizer(DirectOptimizer):
             for head in (self.weights.direction_head, self.weights.scale_head):
                 nn.init.zeros_(head[-1].weight)
                 nn.init.zeros_(head[-1].bias)
+            if absolute_scale:
+                nn.init.constant_(self.weights.scale_head[-1].bias, math.log(1e-4))
+            if inputs > 48:
+                # Match the baseline trunk at initialization, including the RNG stream.
+                encoder = self.weights.input_encoder[0]
+                encoder.weight = nn.Parameter(nn.functional.pad(encoder.weight.detach(), (0, inputs - 48)))
+                encoder.in_features = self.weights.input_size = inputs
         self.frozen = None
         self.budgets = None
         self.active = None
@@ -45,7 +70,7 @@ class SharedJointOptimizer(DirectOptimizer):
         self.weights.metadata = {
             "version": 7,
             "embodied": "joint",
-            "layout": (48, width, 4 * width, width, 6),
+            "layout": (inputs, width, 4 * width, width, 6),
             "step_rule": "direct",
             "step_history": "carry",
             "scale_carry_ratio": 1e8,
@@ -55,9 +80,17 @@ class SharedJointOptimizer(DirectOptimizer):
             "weight_sharing": "all_joints",
             "graph_depth": 1,
         }
+        if scale_by == "embodiment":
+            self.weights.metadata.update(
+                version=8,
+                scale_prediction="absolute" if absolute_scale else "relative",
+                scale_carry_ratio=None if absolute_scale and not previous_scale else 1e8,
+                previous_scale=previous_scale,
+                log_rms=log_rms,
+            )
         if checkpoint:
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-            expected = {**self.weights.metadata, "root_weights": "shared", "scope": "world"}
+            expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
             if any(saved.get(k) != v for k, v in expected.items()):
                 raise ValueError("Incompatible shared joint checkpoint")
             self.weights.load_state_dict(saved["network"], strict=True)
@@ -73,16 +106,25 @@ class SharedJointOptimizer(DirectOptimizer):
         slots = [6 * j + slot for j, kind in enumerate(joints) for slot in _SLOTS[kind]]
         self.slots = torch.tensor(slots, device=device)
         self.padded = self.log.new_zeros(batch, 6 * self.nodes, 7)
-        self.features = self.log.new_zeros(batch, self.nodes, 48)
+        self.features = self.log.new_zeros(batch, self.nodes, self.weights.input_size)
         mask = self.log.new_zeros(6 * self.nodes)
         mask.index_fill_(0, self.slots, 1.0)
-        self.features[:, :, 42:].copy_(mask.reshape(self.nodes, 6))
+        self.features[:, :, 42:48].copy_(mask.reshape(self.nodes, 6))
 
         # RMS sees only real DOFs, grouped by tree and physical unit. A tree can lack a unit.
         keys = [2 * i + u for i, e in enumerate(self.embodiments) for u in e.units]
         groups = torch.tensor(keys, device=device)
         self.groups = groups.expand(batch, -1)
         self.counts = groups.bincount(minlength=2 * len(self.embodiments)).clamp_min(1).to(self.log.dtype)
+
+        if self.scale_by == "embodiment":
+            # Average the latent vectors inside each tree, using one shared decoder.
+            ids = [i for i, e in enumerate(self.embodiments) for _ in e.joints]
+            self.tree_ids = torch.tensor(ids, device=device)
+            pool = self.log.new_zeros(len(self.embodiments), self.nodes)
+            pool[self.tree_ids, torch.arange(self.nodes, device=device)] = 1
+            self.pool = pool / pool.sum(1, keepdim=True)
+            self.active_units = groups.bincount(minlength=len(self.counts)) > 0
 
         # The parent DOF of a joint's first DOF skips welded bodies and stays in the same tree.
         edges = [(j, j) for j in range(self.nodes)]
@@ -124,6 +166,15 @@ class SharedJointOptimizer(DirectOptimizer):
         peaks = zeros.scatter_reduce(1, self.groups, gradient.abs(), "amax").clamp_min(tiny)
         scaled = gradient / peaks.gather(1, self.groups)
         rms = peaks * (zeros.scatter_add(1, self.groups, scaled.square()) / self.counts).sqrt()
+        if self.previous_scale or self.log_rms:
+            if self.previous_scale:
+                # Restore empty slots for trees with only one active physical unit.
+                decades = (self.log.detach() - math.log(1e-4)) / math.log(10)
+                units = zeros.index_copy(1, self._selection, decades)
+            else:
+                units = torch.where(self.active_units, rms.log10(), 0.0)
+            feedback = 10 * torch.tanh(units / 10)
+            self.features[:, :, 48:].copy_(feedback.view(batch, -1, 2).index_select(1, self.tree_ids))
         rms = rms.gather(1, self.groups).clamp_min(tiny)
         pairs = torch.stack((self.history[..., 0] / rms.unsqueeze(-1), self.history[..., 1]), -1)
         values = torch.cat(((gradient / rms).unsqueeze(-1), pairs.flatten(2)), 2)
@@ -132,10 +183,16 @@ class SharedJointOptimizer(DirectOptimizer):
             self.padded.view(batch, self.nodes, 6, 7).transpose(2, 3)
         )
         net = self.weights
-        hidden = net.trunk(self.features.view(-1, 48), self.source, self.target, self.inv_degree)
+        hidden = net.trunk(self.features.flatten(0, 1), self.source, self.target, self.inv_degree)
         direction = net.direction_head(hidden).view(batch, -1).index_select(1, self.slots).tanh()
-        pooled = hidden.view(batch, self.nodes, -1).mean(1)
-        raw = net.scale_head(pooled).index_select(1, self._selection)
+        nodes = hidden.view(batch, self.nodes, -1)
+        if self.scale_by == "embodiment":
+            pooled = torch.bmm(self.pool.expand(batch, -1, -1), nodes)
+            raw = net.scale_head(pooled).flatten(1).index_select(1, self._selection)
+        else:
+            raw = net.scale_head(nodes.mean(1)).index_select(1, self._selection)
+        if self.absolute_scale:
+            return direction, raw
         # Preserve the unit derivative at zero for the initially zero scale decoder.
         response = torch.log1p(torch.log1p(torch.where(raw >= 0, raw, -raw)))
         return direction, self.log + torch.where(raw >= 0, response, -response)

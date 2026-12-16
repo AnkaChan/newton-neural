@@ -73,7 +73,15 @@ class ReducedSolver(MJWarpSolver):
         with torch.random.fork_rng(devices=[model.device.ordinal]):
             if args.embodied == "joint":
                 trees = [("free",), ("free",), ("hinge",) * 7 + ("slide",) * 2, ("free",), ("free",)]
-                optimizer = SharedJointOptimizer(trees, args.nedo_checkpoint, width=args.latent_size)
+                optimizer = SharedJointOptimizer(
+                    trees,
+                    args.nedo_checkpoint,
+                    width=args.latent_size,
+                    scale_by=args.scale_scope,
+                    absolute_scale=args.absolute_scale,
+                    previous_scale=args.previous_scale,
+                    log_rms=args.log_rms,
+                )
             elif args.embodied:
                 optimizer = EmbodiedOptimizer(
                     args.embodied,
@@ -142,9 +150,9 @@ if workers > 1 and not (args.embodied and args.train_updates):
 if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
     parser.error("--latent-size requires --embodied and a positive width")
 if (args.absolute_scale or args.log_rms or args.previous_scale) and (
-    args.history != "carry" or args.embodied != "plain"
+    args.history != "carry" or args.embodied not in ("plain", "joint")
 ):
-    parser.error("Scale and RMS options require --history carry --embodied plain")
+    parser.error("Scale and RMS options require carry history with plain or joint weights")
 if args.a8_budgets and (
     not args.embodied or args.history != "carry" or not args.train_updates or args.iterations != max(A8_BUDGETS)
 ):
@@ -156,8 +164,8 @@ if args.embodied:
     if args.audit_peer or args.solver != "nedo" or args.train_rollout != "native":
         parser.error("Use native training starts and direct NeDO inference")
     if joint:
-        if args.scale_scope != "world" or args.root_weights == "separate" or args.history != "carry":
-            parser.error("Shared joints require --scale-scope world --history carry and shared weights")
+        if args.root_weights == "separate" or args.history != "carry":
+            parser.error("Shared joints require --history carry and shared weights")
     elif args.scale_scope != "embodiment" or args.root_weights == "shared" or args.history not in ("clear", "carry"):
         parser.error("Use independent embodied weights and clear or carry history")
     ReducedSolver.solver_class = DirectSolver

@@ -17,7 +17,7 @@ from joint_optimizer import SharedJointOptimizer
 from pilot import Trainer
 
 
-def build(trees, checkpoint=None):
+def build(trees, checkpoint=None, **options):
     import mujoco
 
     bodies = []
@@ -25,7 +25,7 @@ def build(trees, checkpoint=None):
         bodies.extend(f'<body><joint type="{kind}"/><geom type="sphere" size="0.05"/>' for kind in tree)
         bodies.append("</body>" * len(tree))
     mj = mujoco.MjModel.from_xml_string("<mujoco><worldbody>" + "".join(bodies) + "</worldbody></mujoco>")
-    net = SharedJointOptimizer(trees, checkpoint)
+    net = SharedJointOptimizer(trees, checkpoint, **options)
     net.bind(SimpleNamespace(device=wp.get_device("cpu"), mj_model=mj, mjw_data=SimpleNamespace(nworld=2)))
     q = torch.tensor(mj.qpos0, dtype=torch.float32).repeat(2, 1)
     net.initialize(q)
@@ -117,3 +117,62 @@ class TestSharedJoint(unittest.TestCase):
             self.assertEqual(l.shape, (2, 1))
             self.assertEqual(other._selection.tolist(), [1])
             torch.testing.assert_close(other.weights.state_dict(), net.weights.state_dict())
+
+    def test_articulation_scales(self):
+        trees = [("free",), ("hinge", "hinge"), ("slide",)]
+        net, _ = build(trees, scale_by="embodiment")
+        baseline, _ = build(trees)
+        torch.testing.assert_close(net.weights.state_dict(), baseline.weights.state_dict())
+        self.assertEqual(net._selection.tolist(), [0, 1, 3, 4])
+        self.assertEqual(net.scale_groups.tolist(), [0, 0, 0, 1, 1, 1, 2, 2, 3])
+        self.assertEqual(net.log.shape, (2, 4))
+        with torch.no_grad():
+            net.weights.scale_head[-1].weight.fill_(0.01)
+        g = torch.randn(2, 9)
+        _, logs = net(g)
+        h = net.weights.trunk(net.features.flatten(0, 1), net.source, net.target, net.inv_degree).view(2, 4, -1)
+        pooled = torch.stack((h[:, 0], h[:, 1:3].mean(1), h[:, 3]), 1)
+        raw = net.weights.scale_head(pooled).flatten(1)[:, [0, 1, 3, 4]]
+        torch.testing.assert_close(logs, net.log + raw.sign() * torch.log1p(torch.log1p(raw.abs())))
+        logs.sum().backward()
+        self.assertTrue(torch.isfinite(net.weights.scale_head[-1].weight.grad).all())
+        g[:, 6:8].neg_()
+        _, changed = net(g)
+        torch.testing.assert_close(logs[:, [0, 1, 3]], changed[:, [0, 1, 3]])
+        self.assertFalse(torch.equal(logs[:, 2], changed[:, 2]))
+
+    def test_absolute_features(self):
+        trees = [("hinge", "hinge"), ("slide",), ("free",)]
+        for previous in (False, True):
+            opts = {
+                "scale_by": "embodiment",
+                "absolute_scale": True,
+                "previous_scale": previous,
+                "log_rms": not previous,
+            }
+            net, _ = build(trees, **opts)
+            g = torch.tensor([[3.0, 4.0, 0.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0]]).repeat(2, 1)
+            net.log.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]).log() - math.log(1e4))
+            _, logs = net(g)
+            torch.testing.assert_close(logs, torch.full_like(logs, math.log(1e-4)))
+            units = [1.0, 2.0, 3.0, 4.0] if previous else [math.sqrt(12.5), 0.0, 1.0, 10.0]
+            a, b, c, d = torch.tensor(units).log10()
+            expected = 10 * torch.tanh(torch.tensor([[0, a], [0, a], [b, 0], [c, d]]) / 10)
+            torch.testing.assert_close(net.features[0, :, 48:], expected)
+            self.assertTrue(net.features.isfinite().all())
+            self.assertEqual(net.features[0, :, 42:48].flatten().nonzero().flatten().tolist(), net.slots.tolist())
+            with TemporaryDirectory() as path:
+                ckpt = Path(path) / "joint.pt"
+                torch.save(
+                    {
+                        **net.weights.metadata,
+                        "network": net.weights.state_dict(),
+                        "scope": "embodiment",
+                        "root_weights": "shared",
+                    },
+                    ckpt,
+                )
+                other, _ = build([("slide",), ("ball",)], ckpt, **opts)
+                self.assertEqual(other.log.shape, (2, 2))
+                with self.assertRaises(ValueError):
+                    build(trees, ckpt, scale_by="embodiment")

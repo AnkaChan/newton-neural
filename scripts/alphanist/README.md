@@ -229,8 +229,22 @@ Each joint has three linear and three angular slots. A slide uses the first line
 uses the first angular slot. Ball joints fill the angular slots. Free joints use all six. Pack the
 current gradient and three pairs of past gradients and normalized updates into 42 channels. Add six
 presence bits. Compute RMS separately per articulation and unit before padding. Gather only active
-output slots. Pool hidden states over joints in a world for a shared pair of relative log scale updates.
+output slots. The version 7 world baseline pools all joint states to predict one pair of relative scale updates.
 Inactive units have no step. The checkpoint stores no joint count or scene topology.
+
+Use `--embodied joint --latent-size 192 --history carry --scale-scope embodiment` for version 8.
+A shared scale decoder reads the mean hidden state of each articulation separately. It predicts one
+log step per active physical unit. A free body counts as one articulation. Every joint receives the
+same optional pair of inputs as its siblings in the same articulation. Missing units get zero.
+Supply the same flags for training and replay.
+
+| Experiment | Additional flags | Inputs per joint |
+|---|---|---|
+| G1 | None | 48, relative scale update |
+| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped log10 of the previous scales divided by 1e-4 |
+| G3 | `--absolute-scale --log-rms` | 50, including soft-clipped log10 of the current gradient RMS |
+
+G2 and G3 predict the absolute natural log of each step. The decoder bias starts at ln(1e-4).
 
 ### Scale feedback experiments
 
@@ -245,7 +259,7 @@ Use the plain carry model for each experiment. Supply the same flags to training
 Feedback reads the last committed scales, including across physical substeps. The relative and absolute
 feedback arms use the same fixed input normalization and carry bound. The absolute decoder never adds
 the previous scale to its output. Version 6 identifies the absolute model with feedback. Version 7
-identifies the joint model. Log RMS remains a separate input option.
+identifies the world-scale joint model. Log RMS remains a separate input option.
 
 ### Shared joint training recovery
 
