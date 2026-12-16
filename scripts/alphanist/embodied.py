@@ -71,7 +71,7 @@ class DenseOwners(nn.Module):
 
     root_weights = "separate"
 
-    def __init__(self, mode, width, *, carry=False, log_rms=False):
+    def __init__(self, mode, width, *, carry=False, log_rms=False, absolute_scale=False):
         super().__init__()
         layout = (128 if carry else 64, width, 256, width, 16)
         self.metadata = {"version": 2, "owners": OWNERS, "layout": layout, "embodied": mode, "step_rule": "direct"}
@@ -85,6 +85,10 @@ class DenseOwners(nn.Module):
         self.down = OwnerLinear(256, width)
         self.output_norm = OwnerNorm(width)
         self.decoder = OwnerLinear(width, 16, zero=True)
+        if absolute_scale:
+            self.metadata.update(version=5, scale_prediction="absolute", scale_carry_ratio=None)
+            # Learn the log scale in each owner's two decoder biases. No runtime scale factor.
+            nn.init.constant_(self.decoder.bias[:, :, 9:11], math.log(1e-4))
 
     def forward(self, features):
         x = F.silu(self.encoder(features))
@@ -103,16 +107,30 @@ class FixedOwner(NeuralReducedOptimizer):
 class EmbodiedOptimizer(NeDOReduced):
     """Gather all tangent features into five rows, then scatter proposals in native DOF order."""
 
-    def __init__(self, mode, checkpoint=None, *, latent_size=DEFAULT_LATENT_SIZE, history="clear", log_rms=False):
+    def __init__(
+        self,
+        mode,
+        checkpoint=None,
+        *,
+        latent_size=DEFAULT_LATENT_SIZE,
+        history="clear",
+        log_rms=False,
+        absolute_scale=False,
+    ):
         if history not in ("clear", "carry") or (log_rms and (mode != "plain" or history != "carry")):
             raise ValueError("Log RMS requires plain carry")
+        if absolute_scale and (mode != "plain" or history != "carry" or log_rms):
+            raise ValueError("The absolute scale arm requires plain carry without log RMS")
         if latent_size < 1:
             raise ValueError("Expected a positive latent size")
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(394327)
             super().__init__([FixedOwner(name, latent_size) for name in OWNERS], history_at_step_start=history)
             del self.scales  # Both independent scales are channels of the batched decoder.
-            self.weights = DenseOwners(mode, latent_size, carry=history == "carry", log_rms=log_rms)
+            self.weights = DenseOwners(
+                mode, latent_size, carry=history == "carry", log_rms=log_rms, absolute_scale=absolute_scale
+            )
+        self.absolute_scale = absolute_scale
         self.log_rms = log_rms
         self.budgets = None
         self.active = None
@@ -121,7 +139,7 @@ class EmbodiedOptimizer(NeDOReduced):
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
             if any(saved.get(k) != v for k, v in self.weights.metadata.items()):
                 raise ValueError(
-                    "Incompatible embodiment order, inertia setting, layout, history, log RMS or step rule"
+                    "Incompatible owners, inertia, layout, history, log RMS, scale prediction or step rule"
                 )
             self.weights.load_state_dict(saved["network"], strict=True)
 
@@ -203,6 +221,9 @@ class EmbodiedOptimizer(NeDOReduced):
         output = self.weights(self.features)
         direction = torch.cat([o[:, : e.nv] for o, e in zip(output.unbind(), self.embodiments, strict=True)], 1)
         raw = output[:, :, 9:11].transpose(0, 1).flatten(1)
+        if self.absolute_scale:
+            # The stored log is only a diagnostic in this arm. Never accumulate it.
+            return direction.tanh(), raw
         response = torch.log1p(torch.log1p(torch.where(raw >= 0, raw, -raw)))
         return direction.tanh(), self.log + torch.where(raw >= 0, response, -response)
 

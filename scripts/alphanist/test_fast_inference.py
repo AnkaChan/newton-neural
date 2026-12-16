@@ -20,18 +20,25 @@ if HAS_TRITON:
 class TestFrozenStep(unittest.TestCase):
     @torch.no_grad()
     def test_owner_updates(self):
-        for history, log_rms in (("clear", False), ("carry", False), ("carry", True)):
-            with self.subTest(history=history, log_rms=log_rms):
-                self.compare_owner_updates(history, log_rms)
+        for history, log_rms, absolute_scale in (
+            ("clear", False, False),
+            ("carry", False, False),
+            ("carry", True, False),
+            ("carry", False, True),
+        ):
+            with self.subTest(history=history, log_rms=log_rms, absolute_scale=absolute_scale):
+                self.compare_owner_updates(history, log_rms, absolute_scale)
 
-    def compare_owner_updates(self, history, log_rms):
+    def compare_owner_updates(self, history, log_rms, absolute_scale):
         wp.init()
         batch = 257
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             torch.cuda.manual_seed(42)
-            net = EmbodiedOptimizer("plain", history=history, log_rms=log_rms).cuda()
+            net = EmbodiedOptimizer("plain", history=history, log_rms=log_rms, absolute_scale=absolute_scale).cuda()
             net.weights.decoder.weight.normal_(std=0.04)
             net.weights.decoder.bias.uniform_(-0.2, 0.2)
+            if absolute_scale:
+                net.weights.decoder.bias[:, :, 9:11].uniform_(-11, -8)
             net.sections = [slice(0, 6), slice(6, 12), slice(12, 21), slice(21, 27), slice(27, 33)]
             net.groups = net.scale_groups.expand(batch, -1)
             net.counts = net.scale_groups.bincount(minlength=10).float()

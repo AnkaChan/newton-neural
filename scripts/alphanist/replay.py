@@ -77,6 +77,7 @@ class ReducedSolver(MJWarpSolver):
                     latent_size=args.latent_size,
                     history=args.history,
                     log_rms=args.log_rms,
+                    absolute_scale=args.absolute_scale,
                 )
                 if args.embodied
                 else build_optimizer(
@@ -112,6 +113,7 @@ parser.add_argument("--train-updates", type=int, default=0)
 parser.add_argument("--train-rollout", choices=["native", "learned"], default="native")
 parser.add_argument("--iterations", type=int, default=60)
 parser.add_argument("--precision", choices=["fp32", "tf32", "fp16", "bf16"], default="fp32")
+parser.add_argument("--absolute-scale", action="store_true", help="Predict log scales directly per embodiment")
 parser.add_argument("--log-rms", action="store_true", help="Append the current linear and angular log RMS per owner")
 parser.add_argument("--a8-budgets", action="store_true", help="Draw one training budget per world at reset")
 parser.add_argument("--history", choices=["clear", "carry", "keep_scale"], default="clear")
@@ -132,6 +134,8 @@ if workers > 1 and not (args.embodied and args.train_updates):
     parser.error("Use torchrun only for embodied training")
 if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
     parser.error("--latent-size requires --embodied and a positive width")
+if args.absolute_scale and (args.history != "carry" or args.embodied != "plain" or args.log_rms):
+    parser.error("--absolute-scale requires --history carry --embodied plain without --log-rms")
 if args.log_rms and (args.history != "carry" or args.embodied != "plain"):
     parser.error("--log-rms needs --history carry --embodied plain")
 if args.a8_budgets and (

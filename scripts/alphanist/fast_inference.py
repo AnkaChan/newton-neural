@@ -105,7 +105,19 @@ def _advance_log(logs, prediction):
 
 @triton.jit
 def _apply(
-    Out, Bias, Log, A, Dt, Ma, Smooth, Constraint, History, B: tl.constexpr, NDT: tl.constexpr, BLOCK: tl.constexpr
+    Out,
+    Bias,
+    Log,
+    A,
+    Dt,
+    Ma,
+    Smooth,
+    Constraint,
+    History,
+    B: tl.constexpr,
+    NDT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ABSOLUTE: tl.constexpr,
 ):
     owner = tl.program_id(1)
     w = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -115,8 +127,11 @@ def _apply(
     dt2 = dt * dt
     raw_l = tl.load(Out + row + 9, w < B, 0.0).to(tl.float32) + tl.load(Bias + owner * 16 + 9)
     raw_a = tl.load(Out + row + 10, w < B, 0.0).to(tl.float32) + tl.load(Bias + owner * 16 + 10)
-    l = _advance_log(tl.load(log, w < B, 0.0), raw_l)
-    a = _advance_log(tl.load(log + 1, w < B, 0.0), raw_a)
+    if ABSOLUTE:
+        l, a = raw_l, raw_a
+    else:
+        l = _advance_log(tl.load(log, w < B, 0.0), raw_l)
+        a = _advance_log(tl.load(log + 1, w < B, 0.0), raw_a)
     tl.store(log, l, w < B)
     tl.store(log + 1, a, w < B)
 
@@ -227,6 +242,7 @@ class FrozenStep:
             self.batch,
             self.dt.numel(),
             16,
+            self.net.absolute_scale,
             num_warps=1,
             enable_fp_fusion=False,
         )

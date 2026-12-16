@@ -194,3 +194,16 @@ training solves on that trajectory. The worlds advance physics together, so a wo
 early waits with its acceleration, history and scales frozen. Only active worlds contribute to the
 global mean gradient. Metrics average the per-rank summaries. The number of active examples varies
 by iteration. One update means one synchronized weight update across all workers.
+
+### Absolute scale ablation
+
+Add `--absolute-scale` to the plain 96-wide carry control for both training and evaluation.
+Keep `--log-rms` off. Train with the same mixed budgets. Each owner predicts linear and angular
+log scales directly in decoder channels 9 and 10. Initialize both trainable biases to
+`ln(1e-4)`. Exponentiate each output once to scale the direction. No inference parameter
+sets the starting scale. The optimizer stores the last scale for inspection only.
+
+This arm keeps the three gradient and normalized displacement pairs across substeps. It omits
+both the relative head's double-log transform and its addition to the prior log scale. The
+comparison measures the combined change to the scale head. Version 5 checkpoints require
+`--absolute-scale`. The coupled MJWarp objective and direct update rule are unchanged.
