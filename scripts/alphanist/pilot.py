@@ -125,12 +125,14 @@ class Trainer:
     def __init__(self, network, updates):
         self.target = updates
         self.metrics = []
-        if hasattr(network, "metadata"):
+        self.skipped = 0
+        self.joint = getattr(network, "metadata", {}).get("embodied") == "joint"
+        if getattr(network, "metadata", {}).get("embodied") in ("plain", "inertia"):
             self.optimizers = owner_optimizers(network)
         else:
             matrices, other = [], []
             for name, param in network.named_parameters():
-                output = "direction.2." in name or name.startswith("scales.2.")
+                output = "direction.2." in name or name.startswith(("scales.2.", "direction_head.2.", "scale_head.2."))
                 (matrices if param.ndim == 2 and not output else other).append(param)
             self.optimizers = [
                 torch.optim.Muon(matrices, lr=3.5e-5, adjust_lr_fn="match_rms_adamw"),
@@ -168,12 +170,49 @@ class Trainer:
         torch.autograd.backward(heads, [nn.functional.normalize(x, dim=1) / count for x in responses])
         if torch.distributed.is_initialized():
             average_gradients(opt.optimizer.weights)
-        norm = nn.utils.clip_grad_norm_(opt.optimizer.weights.parameters(), float("inf"), error_if_nonfinite=True)
+        if self.joint and active is not None:
+            # Gradients are already averaged. Vote on local proposal failures as well.
+            norm = nn.utils.get_total_norm([p.grad for p in opt.optimizer.weights.parameters()])
+            scale = logs.detach().exp()
+            invalid = active & ~(
+                torch.isfinite(gradient).all(1)
+                & torch.isfinite(cost)
+                & torch.isfinite(delta).all(1)
+                & torch.isfinite(scale).all(1)
+                & (scale > 0).all(1)
+                & torch.isfinite(responses[0]).all(1)
+                & torch.isfinite(responses[1]).all(1)
+            )
+            skip = invalid.any() | ~norm.isfinite() | (count == 0)
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(skip, op=torch.distributed.ReduceOp.MAX)
+            if bool(skip):
+                self.skipped += 1
+                if self.skipped <= 5 or self.skipped % 100 == 0:
+                    print(
+                        "Skipped joint update",
+                        self.skipped,
+                        "effective",
+                        len(self.metrics),
+                        "bad worlds",
+                        invalid.sum().item(),
+                        "parameter norm",
+                        norm.item(),
+                        "nonfinite inputs, steps, gradients, head derivatives",
+                        *(int((~x.isfinite()).sum()) for x in (features, delta, gradient, *responses)),
+                        flush=True,
+                    )
+                opt.optimizer.freeze_invalid(invalid)
+                return None, logs.detach()
+        else:
+            norm = nn.utils.clip_grad_norm_(opt.optimizer.weights.parameters(), float("inf"), error_if_nonfinite=True)
         for optimizer, schedule in zip(self.optimizers, self.schedules, strict=True):
             optimizer.step()
             schedule.step()
         self.active = active
-        self.metrics.append(torch.stack((self.mean(cost - prior), self.mean(gradient.norm(dim=1)), norm)).tolist())
+        self.metrics.append(
+            torch.stack((self.mean(cost - prior), self.mean(gradient.norm(dim=1, dtype=torch.float64)), norm)).tolist()
+        )
         return direction.detach(), logs.detach()
 
     def mean(self, values):
@@ -183,7 +222,9 @@ class Trainer:
 
     def accepted(self, a, before, cost, old_cost, g):
         zero = self.mean((a == before).all(1).float())
-        self.metrics[-1].extend(torch.stack((self.mean(cost - old_cost), self.mean(g.norm(dim=1)), zero)).tolist())
+        self.metrics[-1].extend(
+            torch.stack((self.mean(cost - old_cost), self.mean(g.norm(dim=1, dtype=torch.float64)), zero)).tolist()
+        )
 
     def save(self, path, opt):
         with path.open("xb") as file:

@@ -20,18 +20,30 @@ if HAS_TRITON:
 class TestFrozenStep(unittest.TestCase):
     @torch.no_grad()
     def test_owner_updates(self):
-        for history, log_rms in (("clear", False), ("carry", False), ("carry", True)):
-            with self.subTest(history=history, log_rms=log_rms):
-                self.compare_owner_updates(history, log_rms)
+        for history, log_rms, absolute_scale, previous_scale in (
+            ("clear", False, False, False),
+            ("carry", False, False, False),
+            ("carry", True, False, False),
+            ("carry", False, True, False),
+            ("carry", False, False, True),
+            ("carry", False, True, True),
+            ("carry", True, True, False),
+        ):
+            with self.subTest(history=history, rms=log_rms, absolute=absolute_scale, previous=previous_scale):
+                self.compare_owner_updates(history, log_rms, absolute_scale, previous_scale)
 
-    def compare_owner_updates(self, history, log_rms):
+    def compare_owner_updates(self, history, log_rms, absolute_scale, previous_scale):
         wp.init()
         batch = 257
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             torch.cuda.manual_seed(42)
-            net = EmbodiedOptimizer("plain", history=history, log_rms=log_rms).cuda()
+            net = EmbodiedOptimizer(
+                "plain", history=history, log_rms=log_rms, absolute_scale=absolute_scale, previous_scale=previous_scale
+            ).cuda()
             net.weights.decoder.weight.normal_(std=0.04)
             net.weights.decoder.bias.uniform_(-0.2, 0.2)
+            if absolute_scale:
+                net.weights.decoder.bias[:, :, 9:11].uniform_(-11, -8)
             net.sections = [slice(0, 6), slice(6, 12), slice(12, 21), slice(21, 27), slice(27, 33)]
             net.groups = net.scale_groups.expand(batch, -1)
             net.counts = net.scale_groups.bincount(minlength=10).float()
@@ -55,6 +67,9 @@ class TestFrozenStep(unittest.TestCase):
                 with self.subTest(precision=precision):
                     net.history = torch.randn(batch, 33, 3, 2, device="cuda")
                     net.log = torch.full((batch, 10), -9.0, device="cuda")
+                    if previous_scale:
+                        net.log.uniform_(-12, -7)
+                        net.weights.encoder.weight[:, :, 66:68].uniform_(-0.2, 0.2)
                     step = FrozenStep(solver, net, precision)
                     for _ in range(3):
                         direction, logs = net(gradient)

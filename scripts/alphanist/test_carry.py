@@ -15,9 +15,11 @@ import warp as wp
 from embodied import A8_BUDGETS, EmbodiedOptimizer
 
 
-def bound_optimizer(log_rms):
+def bound_optimizer(log_rms, absolute_scale=False, previous_scale=False):
     wp.init()
-    net = EmbodiedOptimizer("plain", history="carry", log_rms=log_rms)
+    net = EmbodiedOptimizer(
+        "plain", history="carry", log_rms=log_rms, absolute_scale=absolute_scale, previous_scale=previous_scale
+    )
     mj = SimpleNamespace(
         nv=33,
         jnt_type=[0, 0] + [3] * 7 + [2, 2, 0, 0],
@@ -67,6 +69,65 @@ class TestCarry(unittest.TestCase):
         self.assertTrue((net.history[0, :, 0, 0] == 1).all())
         self.assertTrue((net.history[0, :, 0, 1] == 0).all())
         self.assertTrue((net.history[2, :, 1:] == 2).all())
+
+    def test_absolute_scale(self):
+        net = bound_optimizer(False, True)
+        g = torch.ones(3, 33)
+        direction, logs = net(g)
+        torch.testing.assert_close(logs.exp(), torch.full_like(logs, 1e-4), atol=1e-10, rtol=0)
+        self.assertTrue((direction == 0).all())
+        target = torch.linspace(-14, -5, 10)
+        with torch.no_grad():
+            net.weights.decoder.bias[:, :, 9:11].copy_(target.view(5, 1, 2))
+            net.log.uniform_(-20, 7)
+        _, logs = net(g)
+        torch.testing.assert_close(logs, target.expand(3, -1))
+        logs.sum().backward()
+        torch.testing.assert_close(net.weights.decoder.bias.grad[:, :, 9:11], torch.full((5, 1, 2), 3.0))
+        net.commit_direct(torch.zeros_like(g), logs.detach())
+        torch.testing.assert_close(net(g)[1], logs)
+        with TemporaryDirectory() as root:
+            path = Path(root) / "net.pt"
+            torch.save({**net.weights.metadata, "network": net.weights.state_dict()}, path)
+            EmbodiedOptimizer("plain", path, history="carry", absolute_scale=True)
+            with self.assertRaises(ValueError):
+                EmbodiedOptimizer("plain", path, history="carry")
+            control = bound_optimizer(False)
+            torch.save({**control.weights.metadata, "network": control.weights.state_dict()}, path)
+            with self.assertRaises(ValueError):
+                EmbodiedOptimizer("plain", path, history="carry", absolute_scale=True)
+
+    def test_previous_scale(self):
+        on, off = bound_optimizer(False, previous_scale=True), bound_optimizer(False)
+        torch.testing.assert_close(on.weights.state_dict(), off.weights.state_dict(), rtol=0, atol=0)
+        g = torch.ones(3, 33)
+        off(g)
+        on(g)
+        self.assertTrue((on.features[:, :, 64:] == 0).all())
+        decades = torch.linspace(-8, 8, 30).view(3, 10)
+        incoming = math.log(1e-4) + decades * math.log(10)
+        for net in (on, off):
+            net.commit_direct(torch.zeros_like(g), incoming)
+        torch.testing.assert_close(on(g), off(g), rtol=0, atol=0)
+        expected = 10 * torch.tanh(decades.view(3, 5, 2).transpose(0, 1) / 10)
+        torch.testing.assert_close(on.features[:, :, 66:68], expected)
+        self.assertTrue((on.features[:, :, 64:66] == 0).all())
+        self.assertTrue((on.features[:, :, 68:] == 0).all())
+        on.reset(torch.tensor([False, True, False]))
+        on(g)
+        expected[:, 1] = 0
+        torch.testing.assert_close(on.features[:, :, 66:68], expected)
+        with TemporaryDirectory() as root:
+            path = Path(root) / "net.pt"
+            torch.save({**on.weights.metadata, "network": on.weights.state_dict()}, path)
+            EmbodiedOptimizer("plain", path, history="carry", previous_scale=True)
+            with self.assertRaises(ValueError):
+                EmbodiedOptimizer("plain", path, history="carry")
+            torch.save({**off.weights.metadata, "network": off.weights.state_dict()}, path)
+            with self.assertRaises(ValueError):
+                EmbodiedOptimizer("plain", path, history="carry", previous_scale=True)
+        with self.assertRaises(ValueError):
+            EmbodiedOptimizer("plain", previous_scale=True)
 
     def test_log_rms(self):
         on, off = bound_optimizer(True), bound_optimizer(False)

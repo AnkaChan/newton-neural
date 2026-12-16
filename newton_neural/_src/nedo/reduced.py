@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 _START = math.log(1e-4)
 _RADIUS = math.log(1e8)
 # Zero indexes translations, one indexes rotations.
-_UNITS = {"hinge": (1,), "slide": (0,), "free": (0, 0, 0, 1, 1, 1)}
+_UNITS = {"ball": (1, 1, 1), "hinge": (1,), "slide": (0,), "free": (0, 0, 0, 1, 1, 1)}
 
 
 def _rotate(q: Tensor, vectors: Tensor, inverse: bool = False) -> Tensor:
@@ -69,19 +69,20 @@ class NeuralReducedOptimizer(NeuralDynamicsOptimizer):
     Instances may share PyTorch layers. Each instance keeps its own history for each world.
 
     Args:
-        joints: Sequence of hinge and slide joints or a single free joint in native order.
+        joints: Joint types in native order. A free joint must be the root.
         width: Size of each node embedding used by the shared scale head.
     """
 
     def __init__(self, joints: Sequence[str], *, width: int = 256) -> None:
         super().__init__()
         self.joints = tuple(joints)
-        if not self.joints or any(k not in _UNITS for k in self.joints) or ("free" in joints and len(joints) != 1):
-            raise ValueError("Expected scalar joints or one free root")
+        if not self.joints or any(k not in _UNITS for k in self.joints) or "free" in self.joints[1:]:
+            raise ValueError("Expected hinge, slide, ball or a leading free joint")
         self.width = width
         self.units = tuple(unit for kind in self.joints for unit in _UNITS[kind])
         self.active_units = tuple(sorted(set(self.units)))
         self.nv = len(self.units)
+        self.nq = self.nv + sum(j in ("ball", "free") for j in self.joints)
         self._data = NeDOStateData()
 
     def bind(self, solver: SolverNeDOReduced) -> None:
@@ -91,18 +92,27 @@ class NeuralReducedOptimizer(NeuralDynamicsOptimizer):
         self.groups = torch.tensor([self.active_units.index(i) for i in self.units], device=device)
         self.counts = torch.tensor([self.units.count(i) for i in self.active_units], device=device)
         self.history = torch.zeros((solver.mjw_data.nworld, self.nv, 3, 2), device=device)
-        if self.joints == ("free",):
-            self._frame = self.history.new_zeros((len(self.history), 4))
-            self._frame[:, 0] = 1
+        self._frames = []
+        q = v = 0
+        for kind in self.joints:
+            angular = kind in ("ball", "free")
+            if angular:
+                offset = 3 if kind == "free" else 0
+                frame = self.history.new_zeros((len(self.history), 4))
+                frame[:, 0] = 1
+                self._frames.append((q + offset, v + offset, frame))
+            v += len(_UNITS[kind])
+            q += len(_UNITS[kind]) + int(angular)
 
     def initialize(self, data: NeDOStateData) -> None:
-        """Transport both angular history channels into the new free-root frame."""
-        if self.joints == ("free",):
-            frame = data.joint_q[:, 3:7]
-            vectors = self.history[:, 3:].flatten(2).transpose(1, 2)
-            moved = _rotate(frame, _rotate(self._frame, vectors), inverse=True)
-            self.history[:, 3:].copy_(moved.transpose(1, 2).reshape(-1, 3, 3, 2))
-            self._frame.copy_(frame)
+        """Transport both angular history channels into each free or ball joint's new local frame."""
+        for q, v, previous in self._frames:
+            frame = data.joint_q[:, q : q + 4]
+            history = self.history[:, v : v + 3]
+            vectors = history.flatten(2).transpose(1, 2)
+            moved = _rotate(frame, _rotate(previous, vectors), inverse=True)
+            history.copy_(moved.transpose(1, 2).reshape(-1, 3, 3, 2))
+            previous.copy_(frame)
 
     def forward(self, features: Tensor) -> tuple[Tensor, Tensor]:
         """Map [world, DOF, 7] features to [world, node, width] embeddings and [world, DOF] unitless directions."""
@@ -283,7 +293,7 @@ class NeDOReduced(nn.Module):
         else:
             self.log.clamp_(_START - _RADIUS, _START + _RADIUS)
         for e in self.embodiments:
-            e._data.joint_q = qpos[:, e._qstart : e._qstart + e.nv + int(e.joints == ("free",))]
+            e._data.joint_q = qpos[:, e._qstart : e._qstart + e.nq]
             e.initialize(e._data)
 
     def forward(self, gradient: Tensor) -> tuple[Tensor, Tensor]:

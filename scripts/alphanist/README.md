@@ -17,16 +17,24 @@ Setup downloads the pinned public Isaac Lab checkout, the NIST assets and the ro
 To check the runtime, GPU and optimizer checkpoint without starting physics, run
 `bash scripts/alphanist/run.sh --check`.
 
-The replay runs headless for 14 simulated seconds. The first run can take time to compile GPU kernels.
-Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
-`first_episode_successes` with `first_episode_completed`. The original evaluation recorded **186 of 256**
-successful first episodes at seed 42 with 30 learned iterations per substep. The simulation is
-nondeterministic. Individual runs can differ.
+The default replay uses the [G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_500k.pt)
+trained for 500,000 updates. It runs 256 environments for 14 simulated seconds, with 20 iterations
+per physical substep. All joints share a 192-wide network. Each articulation has its own linear and
+angular step scales. The network reads the previous scales and predicts absolute log scales.
+It carries history across substeps and applies direct updates without line search.
 
-The included [500K checkpoint](../../newton_neural/_src/nedo/weights/alphanist_plain_96_500k.pt)
-uses the plain 96-wide model, separate weights for five embodiments and direct updates without line search.
-It clears history at each physical substep. It uses relative scale updates and no inertia features.
-The optimizer is specific to this scene. The robot policy is a separate file downloaded by setup.
+Setup and replay verify the checkpoint SHA-256 before loading it. The robot policy is a separate
+file downloaded by setup. The first replay can take extra time to compile GPU kernels.
+Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
+`first_episode_successes` with `first_episode_completed`. G2 recorded **196 of 256** successful first
+episodes with seed 42 and **198 of 256** with seed 142. The simulation is nondeterministic.
+
+To replay the previous [plain 96-wide checkpoint](../../newton_neural/_src/nedo/weights/alphanist_plain_96_500k.pt),
+run `bash scripts/alphanist/run.sh --plain`. It uses separate weights for five embodiments, clears
+history each substep and runs 30 iterations. Add `--check` to validate either model without simulation.
+
+When running `replay.py` directly, NeDO inference without `--nedo-checkpoint` selects G2.
+Use `--iterations` to change the budget. Training and custom checkpoints keep their explicit model settings.
 
 ## Optimizers
 
@@ -123,7 +131,7 @@ uv run --no-project -- "$ALPHANIST_LAB/.venv/bin/python" -m torch.distributed.ru
 Derive from `NeuralReducedOptimizer`. Declare the joint types in MuJoCo order. The base class checks
 the tree boundary, normalizes the current and stored gradients by the current local RMS for each unit,
 and soft-clips the inputs. A hinge has no linear group. A slide has no angular group. A free root has
-three coordinates of each kind. Ball joints and floating articulated robots are outside this pilot.
+three coordinates of each kind. The shared joint optimizer also supports ball joints and floating roots.
 
 ```python
 from torch import nn
@@ -143,7 +151,7 @@ class SlidingCarriage(NeuralReducedOptimizer):
 
 The features have shape `[world, DOF, 7]`. Return node embeddings of shape `[world, node, width]` and bounded
 directions of shape `[world, DOF]`. Keep contact coupling in the solver. It converts the proposed displacement
-to acceleration by dividing by the squared timestep. One native line search chooses a multiplier for the whole
+to acceleration by dividing by the squared timestep. In the original pilot, one native line search chooses a multiplier for the whole
 world. Only the applied displacement enters history. A cost increase or nonfinite trial restores the previous
 acceleration, refreshes the reactions and clears that world's history. The deployed solver has no numerical fallback.
 
@@ -212,11 +220,20 @@ uses world axes. Hinge and slide histories stay on their joint axes. Restrict in
 a factor of 1e8 around their initial value of 1e-4. A world reset clears only that world's state.
 MJWarp handles acceleration warm starts separately.
 
-Both carry arms use 128 → 96 → 256 → 96 → 16. The first 64 inputs retain the original layout.
+All carry arms use 128 → 96 → 256 → 96 → 16. The first 64 inputs retain the original layout.
 Input indices 64 and 65 optionally hold the current linear and angular gradient RMS for each
-owner, transformed by `10 * tanh(log10(rms) / 10)`. Zero maps to −10. Both runs start with zero
+owner, transformed by `10 * tanh(log10(rms) / 10)`. Zero maps to −10. All runs start with zero
 weights on all extra inputs. The control leaves those inputs zero. The free owners have no
 inertia inputs. The native objective still includes the full mass matrix.
+
+For the scale ablation, add `--previous-scale` to the carry control for training and evaluation.
+Leave `--log-rms` off. Before each iteration, input indices 66 and 67 hold the owner's incoming
+linear and angular scale features. Each is `10 * tanh(log10(s / s0) / 10)`, computed from the
+stored log scale. The reference `s0` is 1e-4 m or 1e-4 rad. A reset maps both inputs to zero.
+The first iteration reads the bounded scales carried from the previous substep. Each later
+iteration reads the last committed scales. The transform only affects the network input.
+The scale update and the coupled MuJoCo objective stay the same. Checkpoint version 4 records
+this input and requires the same flags on load.
 
 The training budget is drawn per world at reset from `[1, 1, 2, 2, 4, 5, 5, 5, 10, 10, 20, 30]`.
 MJWarp advances the physical state. The neural optimizer carries its own state between consecutive
@@ -224,3 +241,70 @@ training solves on that trajectory. The worlds advance physics together, so a wo
 early waits with its acceleration, history and scales frozen. Only active worlds contribute to the
 global mean gradient. Metrics average the per-rank summaries. The number of active examples varies
 by iteration. One update means one synchronized weight update across all workers.
+
+### Absolute scale ablation
+
+Add `--absolute-scale` to the plain 96-wide carry control for both training and evaluation.
+Keep `--log-rms` off. Train with the same mixed budgets. Each owner predicts linear and angular
+log scales directly in decoder channels 9 and 10. Initialize both trainable biases to
+`ln(1e-4)`. Exponentiate each output once to scale the direction. No inference parameter
+sets the starting scale. The optimizer stores the last scale for inspection only.
+
+This arm keeps the three gradient and normalized displacement pairs across substeps. It omits
+both the relative head's double-log transform and its addition to the prior log scale. The
+comparison measures the combined change to the scale head. Version 5 checkpoints require
+`--absolute-scale`. The coupled MJWarp objective and direct update rule are unchanged.
+
+### Shared joint optimizer
+
+Use `--embodied joint --latent-size 192 --history carry --scale-scope world` with the direct solver.
+All joints use one network. Each articulation keeps separate state. The AlphaNIST entry point supplies
+its five joint lists. The compiled MuJoCo DOF parents determine edges, including through fixed bodies.
+Each node receives one mean message from itself and its parent and child joints. Each world has its
+own graph. MJWarp computes all contact, inertia and constraint coupling in native coordinates.
+
+Each joint has three linear and three angular slots. A slide uses the first linear slot and a hinge
+uses the first angular slot. Ball joints fill the angular slots. Free joints use all six. Pack the
+current gradient and three pairs of past gradients and normalized updates into 42 channels. Add six
+presence bits. Compute RMS separately per articulation and unit before padding. Gather only active
+output slots. The version 7 world baseline pools all joint states to predict one pair of relative scale updates.
+Inactive units have no step. The checkpoint stores no joint count or scene topology.
+
+Use `--embodied joint --latent-size 192 --history carry --scale-scope embodiment` for version 8.
+A shared scale decoder reads the mean hidden state of each articulation separately. It predicts one
+log step per active physical unit. A free body counts as one articulation. Every joint receives the
+same optional pair of inputs as its siblings in the same articulation. Missing units get zero.
+Supply the same flags for training and replay.
+
+| Experiment | Additional flags | Inputs per joint |
+|---|---|---|
+| G1 | None | 48, relative scale update |
+| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped log10 of the previous scales divided by 1e-4 |
+| G3 | `--absolute-scale --log-rms` | 50, including soft-clipped log10 of the current gradient RMS |
+
+G2 and G3 predict the absolute natural log of each step. The decoder bias starts at ln(1e-4).
+
+### Scale feedback experiments
+
+Use the plain carry model for each experiment. Supply the same flags to training and replay.
+
+| Experiment | Additional flags | Scale decoder |
+|---|---|---|
+| Relative with feedback | `--previous-scale` | Predict a relative change |
+| Absolute with feedback | `--absolute-scale --previous-scale` | Predict the next log scale directly |
+| Absolute with gradient magnitude | `--absolute-scale --log-rms` | Predict the next log scale directly |
+
+Feedback reads the last committed scales, including across physical substeps. The relative and absolute
+feedback arms use the same fixed input normalization and carry bound. The absolute decoder never adds
+the previous scale to its output. Version 6 identifies the absolute model with feedback. Version 7
+identifies the world-scale joint model. Log RMS remains a separate input option.
+
+### Shared joint training recovery
+
+During mixed-budget shadow training, all workers skip the optimizer and scheduler update
+if any worker sees a nonfinite proposal, energy, gradient or head derivative, a zero step
+scale, a nonfinite global parameter gradient norm or an empty global batch. The report
+counts skipped attempts separately. The target counts only applied parameter updates.
+A world with an invalid proposal keeps its prior acceleration, clears its optimizer history
+and stops taking shadow steps until the native rollout resets it. Other worlds keep their
+valid proposals. Inference has no skip, clamp or fallback added by this training change.
