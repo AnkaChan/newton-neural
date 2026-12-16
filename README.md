@@ -11,6 +11,22 @@
   <b>Learned robot dynamics for the <a href="https://github.com/newton-physics/newton">Newton</a> physics engine.</b>
 </p>
 
+## Try the AlphaNIST reduced NeDO demo
+
+This branch includes the trained optimizer weights for a headless assembly replay.
+Use Linux with a CUDA 13 compatible NVIDIA driver, Git, Git LFS and uv.
+Setup downloads Isaac Lab, the scene and the robot policy. No training or OSMO account is needed.
+
+```bash
+git clone --depth 1 --branch ankac/nedo-alphanist-demo https://github.com/AnkaChan/newton-neural.git
+cd newton-neural
+bash scripts/alphanist/setup.sh
+bash scripts/alphanist/run.sh
+```
+
+Read the [demo instructions](scripts/alphanist/README.md#run-the-pretrained-demo) for system dependencies,
+the reference result and the JSON output.
+
 > [!WARNING]
 > **newton-neural is in preview.** APIs may change, and checkpoints saved by one version may not load in the next.
 

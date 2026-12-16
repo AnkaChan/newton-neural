@@ -1,5 +1,35 @@
 # Reduced NeDO for AlphaNIST
 
+## Run the pretrained demo
+
+Use a Linux machine with an NVIDIA GPU and a CUDA 13 compatible driver. The reference run used an L40.
+Install Git, Git LFS and uv. On a minimal Ubuntu system, Isaac Lab also needs
+`libgl1 libglib2.0-0 libxrender1 libxext6 libsm6 libegl1 libgomp1 libxkbcommon0 libxrandr2 libxi6`.
+Run the following commands from the repository root.
+
+```bash
+bash scripts/alphanist/setup.sh
+bash scripts/alphanist/run.sh
+```
+
+Setup downloads the pinned public Isaac Lab checkout, the NIST assets and the robot policy into
+`scripts/alphanist/runtime/IsaacLab`. It creates a separate Python environment there. Run setup once.
+To check the runtime, GPU and optimizer checkpoint without starting physics, run
+`bash scripts/alphanist/run.sh --check`.
+
+The replay runs headless for 14 simulated seconds. The first run can take time to compile GPU kernels.
+Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
+`first_episode_successes` with `first_episode_completed`. The original evaluation recorded **186 of 256**
+successful first episodes at seed 42 with 30 learned iterations per substep. The simulation is
+nondeterministic. Individual runs can differ.
+
+The included [500K checkpoint](../../newton_neural/_src/nedo/weights/alphanist_plain_96_500k.pt)
+uses the plain 96-wide model, separate weights for five embodiments and direct updates without line search.
+It clears history at each physical substep. It uses relative scale updates and no inertia features.
+The optimizer is specific to this scene. The robot policy is a separate file downloaded by setup.
+
+## Optimizers
+
 The three optimizer types share the `newton_neural.nedo` API.
 
 | State | Optimizer | Solver |
@@ -32,7 +62,7 @@ solver = SolverNeDOReduced(model, optimizer=optimizer, neural_iterations=10)
 
 Here `model` is the Newton model and `trained_state_dict` is a matching NeDOReduced state dictionary.
 Fresh direction heads start at zero. Use `pilot.build_optimizer` for the original version-one pilot files.
-It preserves the inactive network branches for training across scenes. Checkpoints are local research
+It preserves the inactive network branches for training across scenes. The version-one pilot checkpoints are local research
 artifacts and are excluded from the package. Short pilot checkpoints still give large table reactions.
 
 Omit `share_with` to specialize the free bodies independently. Sharing the network leaves optimizer state
@@ -49,7 +79,7 @@ history pairs gives 63 inputs. Keep each owner's history separate and solve one 
 
 The code below describes the existing pilot. Its `NeDOFranka` uses one round of neighbor averaging on a
 fixed joint graph. Preserve this approach as a candidate for generic reduced models across joint trees.
-The earlier 100k and 500k checkpoints used that graph and line search.
+The version-one pilot checkpoints used that graph and line search.
 
 ### Fixed AlphaNIST experiment
 
