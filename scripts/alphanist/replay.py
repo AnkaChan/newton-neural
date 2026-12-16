@@ -68,6 +68,8 @@ def replay_optimizer(args):
             trees,
             args.nedo_checkpoint,
             width=args.latent_size,
+            acceleration_scale=args.acceleration_scale,
+            convert_g2=use_g2 and args.acceleration_scale,
             scale_by=args.scale_scope,
             absolute_scale=args.absolute_scale,
             previous_scale=args.previous_scale,
@@ -130,6 +132,7 @@ parser.add_argument("--train-updates", type=int, default=0)
 parser.add_argument("--train-rollout", choices=["native", "learned"], default="native")
 parser.add_argument("--iterations", type=int, help="Iterations per substep (20 for the G2 demo, otherwise 60)")
 parser.add_argument("--precision", choices=["fp32", "tf32", "fp16", "bf16"], default="fp32")
+parser.add_argument("--acceleration-scale", action="store_true", help="Predict G2 step scales in acceleration units")
 parser.add_argument("--absolute-scale", action="store_true", help="Predict log scales directly per embodiment")
 parser.add_argument(
     "--previous-scale", action="store_true", help="Append each owner's incoming linear and angular log scales"
@@ -166,6 +169,10 @@ if use_g2:
     args.embodied = "joint"
     args.history = "carry"
     args.absolute_scale = args.previous_scale = True
+if args.acceleration_scale and not (
+    args.embodied == "joint" and args.scale_scope == "embodiment" and args.absolute_scale and args.previous_scale
+):
+    parser.error("--acceleration-scale requires the G2 model with per-articulation scales and previous-scale input")
 if args.history is None:
     args.history = "clear"
 if args.iterations is None:
@@ -312,6 +319,7 @@ with launch_simulation(cfg, args):
                 if args.nedo_checkpoint
                 else None,
                 numerical_solver_fallback=False,
+                converted_g2=use_g2 and args.acceleration_scale,
             )
             if args.embodied:
                 identity.update(

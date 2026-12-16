@@ -107,6 +107,8 @@ class FixedOwner(NeuralReducedOptimizer):
 class DirectOptimizer(NeDOReduced):
     """Keep accepted steps and synchronized budgets for either batched architecture."""
 
+    acceleration_scale = False
+
     def bind(self, solver):
         super().bind(solver)
         self.history = self.log.new_zeros(len(self.log), solver.mj_model.nv, 3, 2)
@@ -268,7 +270,9 @@ class DirectSolver(PilotSolver):
 
     def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
         self._start(optimizer)
-        dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
+        dt2 = None
+        if not optimizer.acceleration_scale:
+            dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
         a = self._acceleration
         g, cost = self._objective()
         limit = self.neural_iterations
@@ -300,9 +304,11 @@ class DirectSolver(PilotSolver):
             else:
                 direction, logs = optimizer(previous)
                 scale = logs.exp().index_select(1, optimizer.scale_groups)
-                a.add_(direction * scale / dt2)
+                step = direction * scale
+                a.add_(step if dt2 is None else step / dt2)
                 g, cost = self._objective()
-            optimizer.commit_direct((a - before) * dt2 / scale, logs)
+            applied = a - before
+            optimizer.commit_direct((applied if dt2 is None else applied * dt2) / scale, logs)
             if observer:
                 observer(optimizer, iteration, g, cost)
         if optimizer.budgets is None:

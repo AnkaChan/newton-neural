@@ -215,6 +215,8 @@ class NeDOReduced(nn.Module):
         history_at_step_start: "clear", "keep_scale" or "carry". Physical warm starts are independent.
     """
 
+    _initial_log_scale = _START
+
     def __init__(
         self,
         embodiments: Sequence[NeuralReducedOptimizer],
@@ -280,7 +282,7 @@ class NeDOReduced(nn.Module):
             start = end
         device = wp.device_to_torch(solver.device)
         self.to(device)
-        self.log = torch.full((solver.mjw_data.nworld, len(self._selection)), _START, device=device)
+        self.log = torch.full((solver.mjw_data.nworld, len(self._selection)), self._initial_log_scale, device=device)
         self._clear_history = True
         for e in self.embodiments:
             e.bind(solver)
@@ -289,9 +291,9 @@ class NeDOReduced(nn.Module):
         """Start the neural history for a new native solve."""
         self._clear_history = self.history_at_step_start != "carry"
         if self.history_at_step_start == "clear":
-            self.log.fill_(_START)
+            self.log.fill_(self._initial_log_scale)
         else:
-            self.log.clamp_(_START - _RADIUS, _START + _RADIUS)
+            self.log.clamp_(self._initial_log_scale - _RADIUS, self._initial_log_scale + _RADIUS)
         for e in self.embodiments:
             e._data.joint_q = qpos[:, e._qstart : e._qstart + e.nq]
             e.initialize(e._data)
@@ -325,9 +327,9 @@ class NeDOReduced(nn.Module):
     def reset(self, world_mask=None) -> None:
         """Reset the shared or local scales and the history of the same worlds on all owners."""
         if world_mask is None or not len(world_mask):
-            self.log.fill_(_START)
+            self.log.fill_(self._initial_log_scale)
         else:
             mask = world_mask if torch.is_tensor(world_mask) else wp.to_torch(world_mask)
-            self.log.masked_fill_(mask[: len(self.log), None].bool(), _START)
+            self.log.masked_fill_(mask[: len(self.log), None].bool(), self._initial_log_scale)
         for e in self.embodiments:
             e.reset(world_mask)

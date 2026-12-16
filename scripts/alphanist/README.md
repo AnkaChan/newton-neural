@@ -308,3 +308,21 @@ counts skipped attempts separately. The target counts only applied parameter upd
 A world with an invalid proposal keeps its prior acceleration, clears its optimizer history
 and stops taking shadow steps until the native rollout resets it. Other worlds keep their
 valid proposals. Inference has no skip, clamp or fallback added by this training change.
+
+### Direct acceleration scales for G2
+
+Run `bash scripts/alphanist/run.sh --acceleration-scale` to test the bundled G2 weights in acceleration
+units. The default still uses displacement units. The optional path predicts absolute log scales
+for linear and angular acceleration, in m/s² and rad/s². It adds direction times scale directly
+to generalized acceleration. It stores the applied acceleration change divided by its predicted scale.
+
+G2 trained at a 5 ms substep. On loading the bundled checkpoint, the optional path adds
+`-2 ln(0.005)` to both scale decoder biases and converts the feedback and reset reference from
+`1e-4` to `4`. The conversion leaves the file unchanged. It preserves the update at 5 ms in exact
+arithmetic. Floating-point differences can accumulate over successive iterations. The native
+physics problem still depends on the timestep.
+
+To train directly in acceleration units, use `--embodied joint --scale-scope embodiment --history carry`
+with `--absolute-scale --previous-scale --acceleration-scale` and the usual training options. Use the same
+flags to replay a new version 9 checkpoint with `--nedo-checkpoint`. Only the bundled G2 weights
+receive the one-time conversion. Explicit checkpoint paths must match the requested units.

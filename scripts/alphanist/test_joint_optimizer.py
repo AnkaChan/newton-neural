@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 import warp as wp
+from embodied import DirectSolver
 from joint_optimizer import SharedJointOptimizer
 from pilot import Trainer
 
@@ -176,3 +177,67 @@ class TestSharedJoint(unittest.TestCase):
                 self.assertEqual(other.log.shape, (2, 2))
                 with self.assertRaises(ValueError):
                     build(trees, ckpt, scale_by="embodiment")
+
+    @torch.no_grad()
+    def test_acceleration_conversion(self):
+        trees = [("free",), ("hinge", "slide")]
+        ckpt = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
+        opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
+        old, _ = build(trees, ckpt, **opts)
+        new, q = build(trees, ckpt, **opts, acceleration_scale=True, convert_g2=True)
+        self.assertEqual(new.weights.metadata["version"], 9)
+        self.assertEqual(new.weights.metadata["scale_units"], "acceleration")
+        torch.testing.assert_close(new.log.exp(), torch.full_like(new.log, 4))
+        gradient = torch.arange(1, 17, dtype=torch.float32).reshape(2, 8)
+        for k in range(3):
+            g = gradient + k
+            d0, l0 = old(g)
+            d1, l1 = new(g)
+            torch.testing.assert_close(new.features, old.features, atol=2e-6, rtol=2e-6)
+            torch.testing.assert_close(d1, d0, atol=2e-6, rtol=2e-5)
+            s0 = l0.exp().index_select(1, old.scale_groups)
+            s1 = l1.exp().index_select(1, new.scale_groups)
+            torch.testing.assert_close(s1, s0 / 0.005**2, atol=1e-8, rtol=2e-5)
+            old.commit_direct(d0, l0)
+            new.commit_direct(d1, l1)
+        new.log.fill_(100)
+        new.initialize(q)
+        torch.testing.assert_close(new.log, torch.full_like(new.log, math.log(4e8)))
+        new.reset(torch.tensor([False, True]))
+        torch.testing.assert_close(new.log[1].exp(), torch.full_like(new.log[1], 4))
+        with self.assertRaises(ValueError):
+            build(trees, ckpt, **opts, acceleration_scale=True)
+
+    @torch.no_grad()
+    def test_acceleration_step_and_training(self):
+        opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True, "acceleration_scale": True}
+        net, _ = build([("hinge", "slide")], **opts)
+        net.weights.direction_head[-1].bias.fill_(math.atanh(0.5))
+        g = torch.ones(2, 2)
+        cost = torch.ones(2, dtype=torch.float64)
+        # No model timestep is available here. Both training and replay must operate in acceleration units.
+        solver = SimpleNamespace(
+            optimizer=net,
+            _cost=wp.from_torch(cost),
+            _acceleration=torch.zeros_like(g),
+            _start=lambda optimizer: None,
+            _objective=lambda: (g, cost),
+            last_residual=g,
+            last_cost=cost,
+            neural_iterations=1,
+            mjw_data=SimpleNamespace(solver_niter=torch.zeros(2, dtype=torch.int32)),
+        )
+        for trainer in (None, Trainer(net.weights, 1)):
+            solver._acceleration.zero_()
+            net.reset()
+            DirectSolver._iterate(solver, net, None, trainer=trainer)
+            torch.testing.assert_close(solver._acceleration, torch.full_like(g, 2))
+            torch.testing.assert_close(net.history[:, :, 0, 1], torch.full_like(g, 0.5))
+        self.assertTrue(trainer.complete)
+        with TemporaryDirectory() as path:
+            checkpoint = Path(path) / "acceleration.pt"
+            trainer.save(checkpoint, solver)
+            loaded, _ = build([("hinge", "slide")], checkpoint, **opts)
+            torch.testing.assert_close(loaded.weights.state_dict(), net.weights.state_dict())
+            with self.assertRaises(ValueError):
+                build([("hinge", "slide")], checkpoint, **opts, convert_g2=True)

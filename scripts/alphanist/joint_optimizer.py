@@ -13,6 +13,9 @@ from torch import nn
 from newton_neural._src.nedo.network import NeDONetwork
 from newton_neural.nedo import NeuralReducedOptimizer
 
+# The bundled G2 displacement weights were trained at a fixed 5 ms substep.
+_G2_TRAINING_DT = 0.005
+_ACCELERATION_REFERENCE = 1e-4 / _G2_TRAINING_DT**2
 _SLOTS = {"free": (0, 1, 2, 3, 4, 5), "ball": (3, 4, 5), "hinge": (3,), "slide": (0,)}
 
 
@@ -29,7 +32,16 @@ class SharedJointOptimizer(DirectOptimizer):
         absolute_scale=False,
         previous_scale=False,
         log_rms=False,
+        acceleration_scale=False,
+        convert_g2=False,
     ):
+        if acceleration_scale and not (absolute_scale and previous_scale and scale_by == "embodiment"):
+            raise ValueError("Acceleration scales require G2 with feedback and per-articulation absolute scales")
+        if convert_g2 and (not acceleration_scale or checkpoint is None):
+            raise ValueError("Conversion requires displacement G2 weights and acceleration scales")
+        self.acceleration_scale = acceleration_scale
+        reference = _ACCELERATION_REFERENCE if acceleration_scale else 1e-4
+        self._initial_log_scale = math.log(reference)
         if scale_by == "world" and (absolute_scale or previous_scale or log_rms):
             raise ValueError("The world baseline uses relative scales without optional inputs")
         if previous_scale and log_rms:
@@ -49,7 +61,8 @@ class SharedJointOptimizer(DirectOptimizer):
                 6,
                 2,
                 history_window=3,
-                initial_rotational_scale=1e-4,
+                initial_scale=reference,
+                initial_rotational_scale=reference,
                 scale_carry_ratio=1e8,
                 scale_response="log_reciprocal",
             )
@@ -57,7 +70,7 @@ class SharedJointOptimizer(DirectOptimizer):
                 nn.init.zeros_(head[-1].weight)
                 nn.init.zeros_(head[-1].bias)
             if absolute_scale:
-                nn.init.constant_(self.weights.scale_head[-1].bias, math.log(1e-4))
+                nn.init.constant_(self.weights.scale_head[-1].bias, self._initial_log_scale)
             if inputs > 48:
                 # Match the baseline trunk at initialization, including the RNG stream.
                 encoder = self.weights.input_encoder[0]
@@ -88,12 +101,19 @@ class SharedJointOptimizer(DirectOptimizer):
                 previous_scale=previous_scale,
                 log_rms=log_rms,
             )
+        if acceleration_scale and not convert_g2:
+            self.weights.metadata.update(version=9, scale_units="acceleration")
         if checkpoint:
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
             expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
             if any(saved.get(k) != v for k, v in expected.items()):
                 raise ValueError("Incompatible shared joint checkpoint")
             self.weights.load_state_dict(saved["network"], strict=True)
+            if convert_g2:
+                # The bias shift is a one-time change of units, independent of the runtime timestep.
+                with torch.no_grad():
+                    self.weights.scale_head[-1].bias.sub_(2 * math.log(_G2_TRAINING_DT))
+                self.weights.metadata.update(version=9, scale_units="acceleration")
 
     def bind(self, solver):
         super().bind(solver)
@@ -156,7 +176,7 @@ class SharedJointOptimizer(DirectOptimizer):
         self.frozen.logical_or_(invalid)
         self.active.logical_and_(~invalid)
         self.history.masked_fill_(invalid[:, None, None, None], 0.0)
-        self.log.masked_fill_(invalid[:, None], math.log(1e-4))
+        self.log.masked_fill_(invalid[:, None], self._initial_log_scale)
 
     def forward(self, gradient):
         self.previous = gradient
@@ -169,7 +189,7 @@ class SharedJointOptimizer(DirectOptimizer):
         if self.previous_scale or self.log_rms:
             if self.previous_scale:
                 # Restore empty slots for trees with only one active physical unit.
-                decades = (self.log.detach() - math.log(1e-4)) / math.log(10)
+                decades = (self.log.detach() - self._initial_log_scale) / math.log(10)
                 units = zeros.index_copy(1, self._selection, decades)
             else:
                 units = torch.where(self.active_units, rms.log10(), 0.0)

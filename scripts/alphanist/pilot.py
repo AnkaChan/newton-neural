@@ -149,15 +149,15 @@ class Trainer:
             optimizer.zero_grad(set_to_none=True)
         with torch.enable_grad():
             direction, logs = opt.optimizer(features)
-            displacement = direction * logs.exp().index_select(1, opt.optimizer.scale_groups)
+            step = direction * logs.exp().index_select(1, opt.optimizer.scale_groups)
         prior = wp.to_torch(opt._cost).clone()
         active = getattr(opt.optimizer, "active", None)
-        delta = displacement.detach() / dt2
+        delta = step.detach() if dt2 is None else step.detach() / dt2
         if active is not None:
             delta = torch.where(active[:, None], delta, 0.0)
         opt._acceleration.add_(delta)
         gradient, cost = opt._objective()
-        # z = h^2 a. For h^2 F(z/h^2), dE/dz is exactly the native acceleration gradient.
+        # Use the native gradient for F(a) or for h² F(z/h²) in displacement coordinates.
         heads = (direction, logs)
         count = len(features)
         if active is not None:
@@ -166,7 +166,7 @@ class Trainer:
             if torch.distributed.is_initialized():
                 # average_gradients takes the mean across ranks, including ranks with fewer active worlds.
                 torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.AVG)
-        responses = torch.autograd.grad(displacement, heads, gradient, retain_graph=True)
+        responses = torch.autograd.grad(step, heads, gradient, retain_graph=True)
         torch.autograd.backward(heads, [nn.functional.normalize(x, dim=1) / count for x in responses])
         if torch.distributed.is_initialized():
             average_gradients(opt.optimizer.weights)
