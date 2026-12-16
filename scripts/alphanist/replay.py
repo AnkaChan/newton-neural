@@ -54,6 +54,7 @@ from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
 from isaaclab_newton.physics.newton_solver import solver_kwargs
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
+from joint_optimizer import SharedJointOptimizer
 from owner_training import check_replicas
 from pilot import PairedAudit, PilotSolver, TargetPerturbation, Trainer, build_optimizer
 from rsl_rl.runners import OnPolicyRunner
@@ -70,20 +71,23 @@ class ReducedSolver(MJWarpSolver):
         if model._has_body_variants:
             kwargs["separate_worlds"] = True
         with torch.random.fork_rng(devices=[model.device.ordinal]):
-            optimizer = (
-                EmbodiedOptimizer(
+            if args.embodied == "joint":
+                trees = [("free",), ("free",), ("hinge",) * 7 + ("slide",) * 2, ("free",), ("free",)]
+                optimizer = SharedJointOptimizer(trees, args.nedo_checkpoint, width=args.latent_size)
+            elif args.embodied:
+                optimizer = EmbodiedOptimizer(
                     args.embodied,
                     args.nedo_checkpoint,
                     latent_size=args.latent_size,
                     history=args.history,
                     log_rms=args.log_rms,
                     absolute_scale=args.absolute_scale,
+                    previous_scale=args.previous_scale,
                 )
-                if args.embodied
-                else build_optimizer(
+            else:
+                optimizer = build_optimizer(
                     args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights
                 )
-            )
             if args.fast_inference:
                 optimizer.inference_precision = args.precision
             native = bool(args.audit_peer or (args.train_updates and args.train_rollout == "native"))
@@ -103,7 +107,7 @@ parser.add_argument("--nedo-checkpoint", type=Path)
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
 parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
 parser.add_argument("--fast-inference", action="store_true", help="Use the fused plain 96-wide deployment path")
-parser.add_argument("--embodied", choices=("plain", "inertia"))
+parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
 parser.add_argument(
     "--audit-peer", type=Path, help="Compare scale scope or root weight sharing on identical native starts"
@@ -114,6 +118,9 @@ parser.add_argument("--train-rollout", choices=["native", "learned"], default="n
 parser.add_argument("--iterations", type=int, default=60)
 parser.add_argument("--precision", choices=["fp32", "tf32", "fp16", "bf16"], default="fp32")
 parser.add_argument("--absolute-scale", action="store_true", help="Predict log scales directly per embodiment")
+parser.add_argument(
+    "--previous-scale", action="store_true", help="Append each owner's incoming linear and angular log scales"
+)
 parser.add_argument("--log-rms", action="store_true", help="Append the current linear and angular log RMS per owner")
 parser.add_argument("--a8-budgets", action="store_true", help="Draw one training budget per world at reset")
 parser.add_argument("--history", choices=["clear", "carry", "keep_scale"], default="clear")
@@ -134,26 +141,25 @@ if workers > 1 and not (args.embodied and args.train_updates):
     parser.error("Use torchrun only for embodied training")
 if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
     parser.error("--latent-size requires --embodied and a positive width")
-if args.absolute_scale and (args.history != "carry" or args.embodied != "plain" or args.log_rms):
-    parser.error("--absolute-scale requires --history carry --embodied plain without --log-rms")
-if args.log_rms and (args.history != "carry" or args.embodied != "plain"):
-    parser.error("--log-rms needs --history carry --embodied plain")
+if (args.absolute_scale or args.log_rms or args.previous_scale) and (
+    args.history != "carry" or args.embodied != "plain"
+):
+    parser.error("Scale and RMS options require --history carry --embodied plain")
 if args.a8_budgets and (
     not args.embodied or args.history != "carry" or not args.train_updates or args.iterations != max(A8_BUDGETS)
 ):
     parser.error("--a8-budgets needs embodied carry training with --iterations 30")
 if args.embodied:
+    joint = args.embodied == "joint"
     if args.latent_size is None:
-        args.latent_size = DEFAULT_LATENT_SIZE
-    if (
-        args.scale_scope != "embodiment"
-        or args.root_weights == "shared"
-        or args.history not in ("clear", "carry")
-        or args.audit_peer
-        or args.solver != "nedo"
-        or args.train_rollout != "native"
-    ):
-        parser.error("Use independent embodied weights, clear or carry history and native training starts")
+        args.latent_size = 192 if joint else DEFAULT_LATENT_SIZE
+    if args.audit_peer or args.solver != "nedo" or args.train_rollout != "native":
+        parser.error("Use native training starts and direct NeDO inference")
+    if joint:
+        if args.scale_scope != "world" or args.root_weights == "separate" or args.history != "carry":
+            parser.error("Shared joints require --scale-scope world --history carry and shared weights")
+    elif args.scale_scope != "embodiment" or args.root_weights == "shared" or args.history not in ("clear", "carry"):
+        parser.error("Use independent embodied weights and clear or carry history")
     ReducedSolver.solver_class = DirectSolver
     args.seed += rank
 if args.fast_inference:
@@ -268,9 +274,9 @@ with launch_simulation(cfg, args):
             if args.embodied:
                 identity.update(
                     **opt.optimizer.weights.metadata,
-                    neural_optimizer_implementation="EmbodiedOptimizer",
+                    neural_optimizer_implementation=type(opt.optimizer).__name__,
                     embodied_source_sha256=hashlib.sha256(
-                        Path(__file__).with_name("embodied.py").read_bytes()
+                        Path(__file__).with_name("joint_optimizer.py" if joint else "embodied.py").read_bytes()
                     ).hexdigest(),
                     workers=workers,
                     global_worlds=args.num_envs * workers,
@@ -339,7 +345,7 @@ with launch_simulation(cfg, args):
                         steps += 1
                         if len(trainer.metrics) == previous:
                             raise RuntimeError("No online updates during a policy action")
-                        if args.embodied and steps == 1:
+                        if args.embodied and not joint and steps == 1:
                             props = opt.optimizer.features[[0, 1, 3, 4], :, 42:52]
                             if not torch.isfinite(props).all() or bool(props.any()) != opt.optimizer.inertia:
                                 raise RuntimeError("Unexpected physical input channels")

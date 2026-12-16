@@ -93,7 +93,7 @@ uv run --no-project -- "$ALPHANIST_LAB/.venv/bin/python" -m torch.distributed.ru
 Derive from `NeuralReducedOptimizer`. Declare the joint types in MuJoCo order. The base class checks
 the tree boundary, normalizes the current and stored gradients by the current local RMS for each unit,
 and soft-clips the inputs. A hinge has no linear group. A slide has no angular group. A free root has
-three coordinates of each kind. Ball joints and floating articulated robots are outside this pilot.
+three coordinates of each kind. The shared joint optimizer also supports ball joints and floating roots.
 
 ```python
 from torch import nn
@@ -182,11 +182,20 @@ uses world axes. Hinge and slide histories stay on their joint axes. Restrict in
 a factor of 1e8 around their initial value of 1e-4. A world reset clears only that world's state.
 MJWarp handles acceleration warm starts separately.
 
-Both carry arms use 128 → 96 → 256 → 96 → 16. The first 64 inputs retain the original layout.
+All carry arms use 128 → 96 → 256 → 96 → 16. The first 64 inputs retain the original layout.
 Input indices 64 and 65 optionally hold the current linear and angular gradient RMS for each
-owner, transformed by `10 * tanh(log10(rms) / 10)`. Zero maps to −10. Both runs start with zero
+owner, transformed by `10 * tanh(log10(rms) / 10)`. Zero maps to −10. All runs start with zero
 weights on all extra inputs. The control leaves those inputs zero. The free owners have no
 inertia inputs. The native objective still includes the full mass matrix.
+
+For the scale ablation, add `--previous-scale` to the carry control for training and evaluation.
+Leave `--log-rms` off. Before each iteration, input indices 66 and 67 hold the owner's incoming
+linear and angular scale features. Each is `10 * tanh(log10(s / s0) / 10)`, computed from the
+stored log scale. The reference `s0` is 1e-4 m or 1e-4 rad. A reset maps both inputs to zero.
+The first iteration reads the bounded scales carried from the previous substep. Each later
+iteration reads the last committed scales. The transform only affects the network input.
+The scale update and the coupled MuJoCo objective stay the same. Checkpoint version 4 records
+this input and requires the same flags on load.
 
 The training budget is drawn per world at reset from `[1, 1, 2, 2, 4, 5, 5, 5, 10, 10, 20, 30]`.
 MJWarp advances the physical state. The neural optimizer carries its own state between consecutive
@@ -207,3 +216,33 @@ This arm keeps the three gradient and normalized displacement pairs across subst
 both the relative head's double-log transform and its addition to the prior log scale. The
 comparison measures the combined change to the scale head. Version 5 checkpoints require
 `--absolute-scale`. The coupled MJWarp objective and direct update rule are unchanged.
+
+### Shared joint optimizer
+
+Use `--embodied joint --latent-size 192 --history carry --scale-scope world` with the direct solver.
+All joints use one network. Each articulation keeps separate state. The AlphaNIST entry point supplies
+its five joint lists. The compiled MuJoCo DOF parents determine edges, including through fixed bodies.
+Each node receives one mean message from itself and its parent and child joints. Each world has its
+own graph. MJWarp computes all contact, inertia and constraint coupling in native coordinates.
+
+Each joint has three linear and three angular slots. A slide uses the first linear slot and a hinge
+uses the first angular slot. Ball joints fill the angular slots. Free joints use all six. Pack the
+current gradient and three pairs of past gradients and normalized updates into 42 channels. Add six
+presence bits. Compute RMS separately per articulation and unit before padding. Gather only active
+output slots. Pool hidden states over joints in a world for a shared pair of relative log scale updates.
+Inactive units have no step. The checkpoint stores no joint count or scene topology.
+
+### Scale feedback experiments
+
+Use the plain carry model for each experiment. Supply the same flags to training and replay.
+
+| Experiment | Additional flags | Scale decoder |
+|---|---|---|
+| Relative with feedback | `--previous-scale` | Predict a relative change |
+| Absolute with feedback | `--absolute-scale --previous-scale` | Predict the next log scale directly |
+| Absolute with gradient magnitude | `--absolute-scale --log-rms` | Predict the next log scale directly |
+
+Feedback reads the last committed scales, including across physical substeps. The relative and absolute
+feedback arms use the same fixed input normalization and carry bound. The absolute decoder never adds
+the previous scale to its output. Version 6 identifies the absolute model with feedback. Version 7
+identifies the joint model. Log RMS remains a separate input option.

@@ -125,12 +125,12 @@ class Trainer:
     def __init__(self, network, updates):
         self.target = updates
         self.metrics = []
-        if hasattr(network, "metadata"):
+        if getattr(network, "metadata", {}).get("embodied") in ("plain", "inertia"):
             self.optimizers = owner_optimizers(network)
         else:
             matrices, other = [], []
             for name, param in network.named_parameters():
-                output = "direction.2." in name or name.startswith("scales.2.")
+                output = "direction.2." in name or name.startswith(("scales.2.", "direction_head.2.", "scale_head.2."))
                 (matrices if param.ndim == 2 and not output else other).append(param)
             self.optimizers = [
                 torch.optim.Muon(matrices, lr=3.5e-5, adjust_lr_fn="match_rms_adamw"),
@@ -173,7 +173,9 @@ class Trainer:
             optimizer.step()
             schedule.step()
         self.active = active
-        self.metrics.append(torch.stack((self.mean(cost - prior), self.mean(gradient.norm(dim=1)), norm)).tolist())
+        self.metrics.append(
+            torch.stack((self.mean(cost - prior), self.mean(gradient.norm(dim=1, dtype=torch.float64)), norm)).tolist()
+        )
         return direction.detach(), logs.detach()
 
     def mean(self, values):
@@ -183,7 +185,9 @@ class Trainer:
 
     def accepted(self, a, before, cost, old_cost, g):
         zero = self.mean((a == before).all(1).float())
-        self.metrics[-1].extend(torch.stack((self.mean(cost - old_cost), self.mean(g.norm(dim=1)), zero)).tolist())
+        self.metrics[-1].extend(
+            torch.stack((self.mean(cost - old_cost), self.mean(g.norm(dim=1, dtype=torch.float64)), zero)).tolist()
+        )
 
     def save(self, path, opt):
         with path.open("xb") as file:

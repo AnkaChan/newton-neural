@@ -3,6 +3,8 @@
 
 """Run frozen AlphaNIST owners in one batch while MJWarp couples all 33 coordinates."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -20,17 +22,23 @@ def _coordinates(owner, local):
     return index, linear, local < tl.where(robot, 9, 6)
 
 
+_LOG_START = tl.constexpr(math.log(1e-4))
+_LOG_TEN = tl.constexpr(math.log(10))
+
+
 @triton.jit
 def _pack(
     Ma,
     Smooth,
     Constraint,
     History,
+    Log,
     Features,
     B: tl.constexpr,
     BLOCK: tl.constexpr,
     WIDTH: tl.constexpr,
     LOG_RMS: tl.constexpr,
+    PREVIOUS_SCALE: tl.constexpr,
 ):
     owner = tl.program_id(1)
     w = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
@@ -63,9 +71,15 @@ def _pack(
         if LOG_RMS:
             magnitude = tl.where(col == 0, (lp * tl.sqrt(l2))[:, None], (ap * tl.sqrt(a2))[:, None])
             extras = 10.0 * libdevice.tanh(libdevice.log10(magnitude) / 10.0)
-            tl.store(row + 64 + col, tl.where(col < 2, extras, 0.0), w < B)
+            extras = tl.where(col < 2, extras, 0.0)
         else:
-            tl.store(row + 64 + col, 0.0, w < B)
+            extras = 0.0
+        if PREVIOUS_SCALE:
+            enabled = (col == 2) | (col == 3)
+            incoming = tl.load(Log + w * 10 + owner * 2 + col - 2, (w < B) & enabled, 0.0)
+            decades = tl.div_rn(incoming - _LOG_START, _LOG_TEN)
+            extras = tl.where(enabled, 10.0 * libdevice.tanh(decades / 10.0), extras)
+        tl.store(row + 64 + col, extras, w < B)
 
 
 @triton.jit
@@ -189,11 +203,13 @@ class FrozenStep:
         _pack[self.grid](
             *self.forces,
             self.net.history,
+            self.net.log,
             self.features,
             self.batch,
             16,
             self.features.shape[-1],
             self.net.log_rms,
+            self.net.previous_scale,
             enable_fp_fusion=False,
         )
 

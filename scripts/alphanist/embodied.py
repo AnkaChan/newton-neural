@@ -104,69 +104,19 @@ class FixedOwner(NeuralReducedOptimizer):
         self.name = name
 
 
-class EmbodiedOptimizer(NeDOReduced):
-    """Gather all tangent features into five rows, then scatter proposals in native DOF order."""
-
-    def __init__(
-        self,
-        mode,
-        checkpoint=None,
-        *,
-        latent_size=DEFAULT_LATENT_SIZE,
-        history="clear",
-        log_rms=False,
-        absolute_scale=False,
-    ):
-        if history not in ("clear", "carry") or (log_rms and (mode != "plain" or history != "carry")):
-            raise ValueError("Log RMS requires plain carry")
-        if absolute_scale and (mode != "plain" or history != "carry" or log_rms):
-            raise ValueError("The absolute scale arm requires plain carry without log RMS")
-        if latent_size < 1:
-            raise ValueError("Expected a positive latent size")
-        with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(394327)
-            super().__init__([FixedOwner(name, latent_size) for name in OWNERS], history_at_step_start=history)
-            del self.scales  # Both independent scales are channels of the batched decoder.
-            self.weights = DenseOwners(
-                mode, latent_size, carry=history == "carry", log_rms=log_rms, absolute_scale=absolute_scale
-            )
-        self.absolute_scale = absolute_scale
-        self.log_rms = log_rms
-        self.budgets = None
-        self.active = None
-        self.inertia = mode == "inertia"
-        if checkpoint:
-            saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-            if any(saved.get(k) != v for k, v in self.weights.metadata.items()):
-                raise ValueError(
-                    "Incompatible owners, inertia, layout, history, log RMS, scale prediction or step rule"
-                )
-            self.weights.load_state_dict(saved["network"], strict=True)
+class DirectOptimizer(NeDOReduced):
+    """Keep accepted steps and synchronized budgets for either batched architecture."""
 
     def bind(self, solver):
         super().bind(solver)
-        device = self.log.device
-        self.groups = self.scale_groups.expand(len(self.log), -1)
-        self.counts = self.scale_groups.bincount(minlength=10).to(self.log.dtype)
-        self.history = self.log.new_zeros(len(self.log), 33, 3, 2)
-        self.features = self.log.new_zeros(5, len(self.log), self.weights.metadata["layout"][0])
-        self.sections = []
-        self.free = []
-        mj = solver.mj_model
-        for i, e in enumerate(self.embodiments):
-            section = slice(e._vstart, e._vstart + e.nv)
-            self.sections.append(section)
-            e.history = self.history[:, section]
-            if e.nv == 6:
-                self.free.append((i, int(mj.jnt_bodyid[mj.dof_jntid[e._vstart]])))
-        if self.inertia:
-            model = solver.mjw_model
-            ids = torch.tensor([body for _, body in self.free], device=device)
-            self.fields = []
-            for name in ("body_mass", "body_ipos", "body_inertia", "body_iquat"):
-                value = wp.to_torch(getattr(model, name))
-                worlds = torch.arange(len(self.log), device=device) % value.shape[0]
-                self.fields.append((value, worlds[:, None], ids))
+        self.history = self.log.new_zeros(len(self.log), solver.mj_model.nv, 3, 2)
+        for e in self.embodiments:
+            e.history = self.history[:, e._vstart : e._vstart + e.nv]
+
+    def initialize(self, qpos):
+        super().initialize(qpos)
+        if self.budgets is not None:
+            self.budget_counts.scatter_add_(0, self.budgets, torch.ones_like(self.budgets))
 
     def sample_budgets(self, seed):
         """Draw one A8 budget per training world and renew it only on a world reset."""
@@ -187,6 +137,88 @@ class EmbodiedOptimizer(NeDOReduced):
                 mask = world_mask if torch.is_tensor(world_mask) else wp.to_torch(world_mask)
                 self.budgets.copy_(torch.where(mask[: len(draws)].bool(), draws, self.budgets))
 
+    def commit_direct(self, applied, logs):
+        h = self.history
+        if self.active is not None:
+            # Keep each world's last valid iterate while other worlds finish their budgets.
+            self.log.copy_(torch.where(self.active[:, None], logs, self.log))
+            pair = torch.stack((self.previous, applied), dim=-1).unsqueeze(2)
+            shifted = torch.cat((pair, h[:, :, :2]), dim=2)
+            h.copy_(torch.where(self.active[:, None, None, None], shifted, h))
+            return
+        self.log.copy_(logs)
+        h[:, :, 2].copy_(h[:, :, 1])
+        h[:, :, 1].copy_(h[:, :, 0])
+        h[:, :, 0, 0].copy_(self.previous)
+        h[:, :, 0, 1].copy_(applied)
+
+
+class EmbodiedOptimizer(DirectOptimizer):
+    """Gather all tangent features into five rows, then scatter proposals in native DOF order."""
+
+    def __init__(
+        self,
+        mode,
+        checkpoint=None,
+        *,
+        latent_size=DEFAULT_LATENT_SIZE,
+        history="clear",
+        log_rms=False,
+        absolute_scale=False,
+        previous_scale=False,
+    ):
+        if history not in ("clear", "carry") or (
+            (absolute_scale or log_rms or previous_scale) and (mode != "plain" or history != "carry")
+        ):
+            raise ValueError("Scale and RMS inputs require plain carry")
+        if latent_size < 1:
+            raise ValueError("Expected a positive latent size")
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(394327)
+            super().__init__([FixedOwner(name, latent_size) for name in OWNERS], history_at_step_start=history)
+            del self.scales  # Both independent scales are channels of the batched decoder.
+            self.weights = DenseOwners(
+                mode, latent_size, carry=history == "carry", log_rms=log_rms, absolute_scale=absolute_scale
+            )
+        self.absolute_scale = absolute_scale
+        self.previous_scale = previous_scale
+        if previous_scale:
+            self.weights.metadata.update(version=6 if absolute_scale else 4, previous_scale=True, scale_carry_ratio=1e8)
+        self.log_rms = log_rms
+        self.budgets = None
+        self.active = None
+        self.inertia = mode == "inertia"
+        if checkpoint:
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            if any(saved.get(k) != v for k, v in self.weights.metadata.items()):
+                raise ValueError(
+                    "Incompatible owners, inertia, layout, history, log RMS, scale prediction or step rule"
+                )
+            self.weights.load_state_dict(saved["network"], strict=True)
+
+    def bind(self, solver):
+        super().bind(solver)
+        device = self.log.device
+        self.groups = self.scale_groups.expand(len(self.log), -1)
+        self.counts = self.scale_groups.bincount(minlength=10).to(self.log.dtype)
+        self.features = self.log.new_zeros(5, len(self.log), self.weights.metadata["layout"][0])
+        self.sections = []
+        self.free = []
+        mj = solver.mj_model
+        for i, e in enumerate(self.embodiments):
+            section = slice(e._vstart, e._vstart + e.nv)
+            self.sections.append(section)
+            if e.nv == 6:
+                self.free.append((i, int(mj.jnt_bodyid[mj.dof_jntid[e._vstart]])))
+        if self.inertia:
+            model = solver.mjw_model
+            ids = torch.tensor([body for _, body in self.free], device=device)
+            self.fields = []
+            for name in ("body_mass", "body_ipos", "body_inertia", "body_iquat"):
+                value = wp.to_torch(getattr(model, name))
+                worlds = torch.arange(len(self.log), device=device) % value.shape[0]
+                self.fields.append((value, worlds[:, None], ids))
+
     def initialize(self, qpos):
         if self.history_at_step_start == "carry":
             # Parent transports both angular channels of each free owner and bounds incoming log scales.
@@ -194,8 +226,6 @@ class EmbodiedOptimizer(NeDOReduced):
         else:
             self.log.fill_(math.log(1e-4))
             self.history.zero_()
-        if self.budgets is not None:
-            self.budget_counts.scatter_add_(0, self.budgets, torch.ones_like(self.budgets))
         if self.inertia:
             physical = inertia_features(*(value[w, b] for value, w, b in self.fields))
             for j, (i, _) in enumerate(self.free):
@@ -212,6 +242,11 @@ class EmbodiedOptimizer(NeDOReduced):
             # One force and one torque RMS per owner. The limit at zero is -10.
             magnitude = 10 * torch.tanh(rms.log10() / 10)
             self.features[:, :, 64:66].copy_(magnitude.view(len(gradient), 5, 2).transpose(0, 1))
+        if self.previous_scale:
+            # Read the incoming scales before this iteration predicts their multipliers.
+            decades = (self.log.detach() - math.log(1e-4)) / math.log(10)
+            feedback = 10 * torch.tanh(decades / 10)
+            self.features[:, :, 66:68].copy_(feedback.view(len(gradient), 5, 2).transpose(0, 1))
         rms = rms.gather(1, self.groups).clamp_min(tiny)
         pairs = torch.stack((self.history[..., 0] / rms.unsqueeze(-1), self.history[..., 1]), -1)
         values = torch.cat(((gradient / rms).unsqueeze(-1), pairs.flatten(2)), 2)
@@ -222,25 +257,10 @@ class EmbodiedOptimizer(NeDOReduced):
         direction = torch.cat([o[:, : e.nv] for o, e in zip(output.unbind(), self.embodiments, strict=True)], 1)
         raw = output[:, :, 9:11].transpose(0, 1).flatten(1)
         if self.absolute_scale:
-            # The stored log is only a diagnostic in this arm. Never accumulate it.
+            # An optional input can see the previous log, but there is no additive recurrence.
             return direction.tanh(), raw
         response = torch.log1p(torch.log1p(torch.where(raw >= 0, raw, -raw)))
         return direction.tanh(), self.log + torch.where(raw >= 0, response, -response)
-
-    def commit_direct(self, applied, logs):
-        h = self.history
-        if self.active is not None:
-            # Keep each world's last valid iterate while other worlds finish their budgets.
-            self.log.copy_(torch.where(self.active[:, None], logs, self.log))
-            pair = torch.stack((self.previous, applied), dim=-1).unsqueeze(2)
-            shifted = torch.cat((pair, h[:, :, :2]), dim=2)
-            h.copy_(torch.where(self.active[:, None, None, None], shifted, h))
-            return
-        self.log.copy_(logs)
-        h[:, :, 2].copy_(h[:, :, 1])
-        h[:, :, 1].copy_(h[:, :, 0])
-        h[:, :, 0, 0].copy_(self.previous)
-        h[:, :, 0, 1].copy_(applied)
 
 
 class DirectSolver(PilotSolver):
