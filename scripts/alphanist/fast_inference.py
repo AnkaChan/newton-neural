@@ -199,6 +199,9 @@ class FrozenStep:
         self.output = self.features.new_empty(5, b, 16)
         self.grid = (triton.cdiv(b, 16), 5)
 
+    def initialize(self, qpos):
+        self.net.initialize(qpos)
+
     def pack(self):
         _pack[self.grid](
             *self.forces,
@@ -268,15 +271,19 @@ class FusedSolver(DirectSolver):
     """Skip intermediate scalar energy reductions for direct steps with no line search."""
 
     frozen = None
+    step_type = FrozenStep
+
+    def _refresh_iteration(self):
+        self._refresh_constraints()
 
     def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
         if trainer is not None or observer is not None:
             raise ValueError("Frozen inference cannot train or run per-iteration audits")
         if self.frozen is None:
-            self.frozen = FrozenStep(self, optimizer, optimizer.inference_precision)
-        self._start(optimizer)
+            self.frozen = self.step_type(self, optimizer, optimizer.inference_precision)
+        self._start(self.frozen)
         for _ in range(self.neural_iterations):
-            self._refresh_constraints()
+            self._refresh_iteration()
             self.frozen.pack()
             self.frozen.network()
             self.frozen.apply()

@@ -120,7 +120,7 @@ parser.add_argument(
 )
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
 parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
-parser.add_argument("--fast-inference", action="store_true", help="Use the fused plain 96-wide deployment path")
+parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
 parser.add_argument(
@@ -222,11 +222,18 @@ if args.embodied:
     ReducedSolver.solver_class = DirectSolver
     args.seed += rank
 if args.fast_inference:
-    if args.embodied != "plain" or args.latent_size != 96 or args.train_updates:
-        parser.error("--fast-inference requires --embodied plain, width 96 and inference only")
-    from fast_inference import FusedSolver
+    plain = args.embodied == "plain" and args.latent_size == 96
+    direct_g2 = use_g2 and args.acceleration_scale is not False and args.latent_size == 192
+    if args.train_updates or not (plain or direct_g2):
+        parser.error("--fast-inference requires the default G2 checkpoint or plain width 96 and inference only")
+    if direct_g2:
+        from g2_inference import FusedG2Solver
 
-    ReducedSolver.solver_class = FusedSolver
+        ReducedSolver.solver_class = FusedG2Solver
+    else:
+        from fast_inference import FusedSolver
+
+        ReducedSolver.solver_class = FusedSolver
 if args.perturb_target_rad and (
     not 0 < args.perturb_target_rad <= 0.001
     or not args.train_updates
@@ -357,10 +364,13 @@ with launch_simulation(cfg, args):
             if args.fast_inference:
                 identity.update(
                     fast_inference=True,
-                    compilation_scope="Triton kernels and batched Torch matmuls",
+                    compilation_scope="Warp and Triton with Torch FP32 fallback"
+                    if joint
+                    else "Triton kernels and batched Torch matmuls",
                     physics_precision="fp32",
                     inference_source_sha256=hashlib.sha256(
                         Path(__file__).with_name("fast_inference.py").read_bytes()
+                        + (Path(__file__).with_name("g2_inference.py").read_bytes() if joint else b"")
                     ).hexdigest(),
                 )
             if args.audit_peer:

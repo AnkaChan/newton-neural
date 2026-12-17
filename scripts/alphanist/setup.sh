@@ -30,4 +30,4 @@ git -C "$lab" lfs pull --include="$nist/assets/**,$nist/checkpoints/**"
 uv sync --locked --directory "$lab" --python 3.12.13
 uv pip install --python "$lab/.venv/bin/python" --no-deps \
     'mujoco-warp @ git+https://github.com/google-deepmind/mujoco_warp.git@18daa9abc88ec2b11c1676e93ab030e2defb9943' -e "$PWD"
-bash "$study/run.sh" --check
+ALPHANIST_LAB="$lab" bash "$study/run.sh" --check

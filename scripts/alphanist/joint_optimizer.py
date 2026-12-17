@@ -173,6 +173,7 @@ class SharedJointOptimizer(DirectOptimizer):
             if parent >= 0:
                 other = int(mj.dof_jntid[parent])
                 edges.extend(((j, other), (other, j)))
+        self.edges = edges
         edges = torch.tensor(sorted(edges, key=lambda e: e[1]), device=device)
         offsets = self.nodes * torch.arange(batch, device=device)
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()

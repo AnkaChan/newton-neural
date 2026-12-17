@@ -40,6 +40,48 @@ history each substep and runs 30 iterations. Add `--check` to validate the selec
 When running `replay.py` directly, NeDO inference without `--nedo-checkpoint` selects G2.
 Use `--iterations` to change the budget. Training and custom checkpoints keep their explicit model settings.
 
+## Time the demo
+
+Use the pinned environment from setup or set `ALPHANIST_LAB` to an existing checkout with the same
+revision, policy and Python environment. Run these commands separately on one GPU.
+
+```bash
+bash scripts/alphanist/run.sh --mjwarp --benchmark
+bash scripts/alphanist/run.sh --benchmark
+bash scripts/alphanist/run.sh --fast-inference --benchmark
+```
+
+The third command uses the same version 10 weights, joint graph, 192-wide network, feedback,
+20 iterations and 5 ms substeps. It uses FP16 for the large matrix products with FP32 accumulation.
+Physics, history, gradient normalization, residual connections and the last layer of each head use FP32.
+The fused solver computes the intermediate sparse forces directly. It runs the native constraint
+evaluation after the last update so that integration sees the final reactions. Rounding can affect
+trajectories. Omit `--fast-inference` to use the original FP32 path. The version 8 displacement
+checkpoint requires the original path.
+
+The JSON field `benchmark.physics_batch_action_median_ms` measures the captured physics graphs for
+one 40 ms policy action across 256 environments. The field `benchmark.rollout_batch_action_median_ms`
+includes policy inference, environment work and resets. The benchmark warms up for 10 actions after
+the 14-second evaluation and measures the next 100. Compilation and graph capture are excluded.
+
+### L40 results
+
+Each run used one NVIDIA L40 with the pinned runtime. The times below are the medians of the five
+per-seed medians. First-episode counts cover seeds 42, 142, 242, 342 and 442. To change the seed,
+run `replay.py` with `--seed` and the same options as `run.sh`.
+
+| Solver | Physics per action | Full rollout per action | Successful first episodes |
+|---|---:|---:|---:|
+| MuJoCo Warp | 8.74 ms | 21.16 ms | 998/1,280 |
+| G2 reference, FP32 | 65.49 ms | 78.73 ms | 962/1,280 |
+| G2 fused, mixed FP16 | 19.31 ms | 32.53 ms | 979/1,280 |
+
+Fused G2 accelerated physics by 3.39× over the reference G2 and took 2.21× as long as MuJoCo Warp.
+These runs measure throughput. The variation in task success does not establish a quality difference.
+A 10× speedup over MuJoCo Warp would require 0.87 ms per batch action. In a separate seed 42 run,
+CUDA events around the learned solve measured 13.80 ms of 19.44 ms, leaving about 5.64 ms for
+collision detection and other work outside the solve.
+
 ## Optimizers
 
 The three optimizer types share the `newton_neural.nedo` API.
@@ -190,7 +232,7 @@ Use `--root-weights separate` to train distinct free-body branches. A paired aud
 or scale scope. Omit `--audit-peer` for learned deployment. Add `--train-updates` and `--train-rollout learned`
 with a checkpoint for online updates during learned rollouts. Loading weights starts a fresh optimizer.
 
-## Frozen GPU inference
+## Frozen GPU inference for the plain model
 
 Use the CUDA replay environment with Triton. The following example uses the replay command above and
 a 96-wide plain checkpoint. Set `plain_checkpoint` to the path of its weights.

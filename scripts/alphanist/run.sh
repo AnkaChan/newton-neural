@@ -6,17 +6,27 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 study="$PWD/scripts/alphanist"
-lab="$study/runtime/IsaacLab"
+lab="${ALPHANIST_LAB:-$study/runtime/IsaacLab}"
 options=()
 plain=false
+solver=nedo
+precision=fp32
+benchmark_steps=0
 for arg in "$@"; do
     case "$arg" in
         --check) options+=(--check-optimizer) ;;
         --plain) plain=true ;;
+        --fast-inference) options+=(--fast-inference); precision=fp16 ;;
+        --benchmark) benchmark_steps=100 ;;
+        --mjwarp) solver=mjwarp ;;
         --acceleration-scale|--displacement-scale) options+=("$arg") ;;
-        *) echo "Usage: bash scripts/alphanist/run.sh [--check] [--plain | --displacement-scale | --acceleration-scale]" >&2; exit 2 ;;
+        *) echo "Usage: bash scripts/alphanist/run.sh [--benchmark] [--mjwarp | [--check] [--fast-inference] [--plain | --displacement-scale | --acceleration-scale]]" >&2; exit 2 ;;
     esac
 done
+if [[ $solver == mjwarp && ( $plain == true || ${#options[@]} != 0 ) ]]; then
+    echo "--mjwarp only accepts --benchmark." >&2
+    exit 2
+fi
 if [[ ! -x "$lab/.venv/bin/python" ]]; then
     echo "Run bash scripts/alphanist/setup.sh first." >&2
     exit 1
@@ -32,8 +42,8 @@ python_cmd=(uv run --no-project -- "$lab/.venv/bin/python")
 "${python_cmd[@]}" "$study/check_runtime.py" --isaaclab "$lab"
 out="$study/results/replay-$(date -u +%Y%m%d-%H%M%S)-$$.json"
 "${python_cmd[@]}" "$study/replay.py" \
-    --isaaclab "$lab" --solver nedo --comparison pipelines --num_envs 256 \
-    --seed 42 --duration-s 14 --benchmark-steps 0 --precision fp32 \
+    --isaaclab "$lab" --solver "$solver" --comparison pipelines --num_envs 256 \
+    --seed 42 --duration-s 14 --benchmark-steps "$benchmark_steps" --precision "$precision" \
     "${options[@]}" --output "$out" \
     presets=newton_mjwarp env.sim.physics.num_substeps=2 visualizer=none
 if [[ -f "$out" ]]; then
