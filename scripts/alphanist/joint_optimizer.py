@@ -28,6 +28,7 @@ class SharedJointOptimizer(BatchedOptimizer):
         checkpoint=None,
         *,
         width=192,
+        mlp_width=None,
         scale_by="world",
         absolute_scale=False,
         previous_scale=False,
@@ -73,6 +74,7 @@ class SharedJointOptimizer(BatchedOptimizer):
                 6,
                 2,
                 history_window=3,
+                mlp_width=mlp_width,
                 initial_scale=initial,
                 initial_rotational_scale=initial,
                 # The shared two-output module requires a numeric ratio. The optimizer handles carry.
@@ -96,7 +98,7 @@ class SharedJointOptimizer(BatchedOptimizer):
         self.weights.metadata = {
             "version": 7,
             "embodied": "joint",
-            "layout": (inputs, width, 4 * width, width, 6),
+            "layout": (inputs, width, self.weights.mlp_width, width, 6),
             "step_history": "carry",
             "scale_carry_ratio": 1e8,
             "log_rms": False,

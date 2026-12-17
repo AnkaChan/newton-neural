@@ -163,23 +163,23 @@ def _pack(Ma, Smooth, Constraint, History, Log, Features):
 
 @triton.jit
 def _linear16(X, W, Bias, Out, M: tl.constexpr, K: tl.constexpr, N: tl.constexpr, ACT: tl.constexpr):
-    # The padded encoder and all inner widths are multiples of 64. Only the
-    # last batch tile can be partial. Keep the product in FP32 through activation.
+    # Widths are multiples of 32. Wrap the last partial tile on reads and
+    # mask its stores. Keep the product in FP32 through activation.
     rows = tl.program_id(0) * 64 + tl.arange(0, 64)
     cols = tl.program_id(1) * 64 + tl.arange(0, 64)
     k = tl.arange(0, 32)
     value = tl.full((64, 64), 0.0, tl.float32)
     for block in range(K // 32):
         x = tl.load(X + (rows[:, None] % M) * K + block * 32 + k[None, :])
-        w = tl.load(W + cols[:, None] * K + block * 32 + k[None, :])
+        w = tl.load(W + (cols[:, None] % N) * K + block * 32 + k[None, :])
         value = tl.dot(x, tl.trans(w), value)
     if ACT != "none":
-        value += tl.load(Bias + cols)[None, :]
+        value += tl.load(Bias + cols % N)[None, :]
         if ACT == "gelu":
             value = 0.5 * value * (1.0 + tl.erf(value * 0.7071067811865476))
         else:
             value = value * tl.sigmoid(value)
-    tl.store(Out + rows[:, None] * N + cols[None, :], value, rows[:, None] < M)
+    tl.store(Out + rows[:, None] * N + cols[None, :], value, (rows[:, None] < M) & (cols[None, :] < N))
 
 
 @triton.jit
@@ -195,55 +195,66 @@ def _activate(X, Bias, SIZE: tl.constexpr, WIDTH: tl.constexpr, GELU: tl.constex
 
 
 @triton.jit
-def _norm(X, Bias, Residual, Gain, Shift, Out, FIRST: tl.constexpr, LAST: tl.constexpr):
+def _norm(
+    X,
+    Bias,
+    Residual,
+    Gain,
+    Shift,
+    Out,
+    FIRST: tl.constexpr,
+    LAST: tl.constexpr,
+    LATENT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0)
-    j = tl.arange(0, 256)
-    mask = j < 192
-    i = row * 192 + j
+    j = tl.arange(0, BLOCK)
+    mask = j < LATENT
+    i = row * LATENT + j
     x = tl.load(X + i, mask, 0.0).to(tl.float32) + tl.load(Bias + j, mask, 0.0)
     if not FIRST:
         x += tl.load(Residual + i, mask, 0.0)
     if not LAST:
         tl.store(Residual + i, x, mask)
-    centered = tl.where(mask, x - tl.sum(x, 0) / 192.0, 0.0)
-    inv = tl.rsqrt(tl.sum(centered * centered, 0) / 192.0 + 1.0e-5)
+    centered = tl.where(mask, x - tl.sum(x, 0) / LATENT, 0.0)
+    inv = tl.rsqrt(tl.sum(centered * centered, 0) / LATENT + 1.0e-5)
     y = (centered * inv) * tl.load(Gain + j, mask, 0.0) + tl.load(Shift + j, mask, 0.0)
     tl.store(Out + i, y, mask)
 
 
 @triton.jit
-def _mean(X, Neighbors, InvDegree, Out, DEGREE: tl.constexpr):
+def _mean(X, Neighbors, InvDegree, Out, DEGREE: tl.constexpr, LATENT: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
-    j = tl.arange(0, 256)
-    total = tl.full((256,), 0.0, tl.float32)
+    j = tl.arange(0, BLOCK)
+    total = tl.full((BLOCK,), 0.0, tl.float32)
     for k in tl.static_range(DEGREE):
         src = tl.load(Neighbors + (row % 13) * DEGREE + k)
-        idx = ((row // 13) * 13 + src) * 192 + j
-        total += tl.load(X + idx, (j < 192) & (src >= 0), 0.0)
-    tl.store(Out + row * 192 + j, total * tl.load(InvDegree + row), j < 192)
+        idx = ((row // 13) * 13 + src) * LATENT + j
+        total += tl.load(X + idx, (j < LATENT) & (src >= 0), 0.0)
+    tl.store(Out + row * LATENT + j, total * tl.load(InvDegree + row), j < LATENT)
 
 
 @triton.jit
-def _pool(X, Out):
+def _pool(X, Out, LATENT: tl.constexpr, BLOCK: tl.constexpr):
     w, owner = tl.program_id(0), tl.program_id(1)
     first = w * 13 + owner + tl.where(owner > 2, 8, 0)
-    j = tl.arange(0, 256)
-    result = tl.load(X + first * 192 + j, j < 192, 0.0).to(tl.float32)
+    j = tl.arange(0, BLOCK)
+    result = tl.load(X + first * LATENT + j, j < LATENT, 0.0).to(tl.float32)
     if owner == 2:
         for i in tl.static_range(1, 9):
-            result += tl.load(X + (first + i) * 192 + j, j < 192, 0.0).to(tl.float32)
+            result += tl.load(X + (first + i) * LATENT + j, j < LATENT, 0.0).to(tl.float32)
         result = result / 9.0
-    tl.store(Out + (w * 5 + owner) * 192 + j, result, j < 192)
+    tl.store(Out + (w * 5 + owner) * LATENT + j, result, j < LATENT)
 
 
 @triton.jit
-def _head(X, Bias, Weight, Shift, Out, WIDTH: tl.constexpr):
+def _head(X, Bias, Weight, Shift, Out, WIDTH: tl.constexpr, LATENT: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
-    j = tl.arange(0, 256)
-    x = tl.load(X + row * 192 + j, j < 192, 0.0).to(tl.float32) + tl.load(Bias + j, j < 192, 0.0)
+    j = tl.arange(0, BLOCK)
+    x = tl.load(X + row * LATENT + j, j < LATENT, 0.0).to(tl.float32) + tl.load(Bias + j, j < LATENT, 0.0)
     x = x * tl.sigmoid(x)
     for k in tl.static_range(WIDTH):
-        y = tl.sum(x * tl.load(Weight + k * 192 + j, j < 192, 0.0), 0)
+        y = tl.sum(x * tl.load(Weight + k * LATENT + j, j < LATENT, 0.0), 0)
         tl.store(Out + row * WIDTH + k, y + tl.load(Shift + k))
 
 
@@ -270,7 +281,7 @@ def _linear(x, weight, out, bias=None, activation="none"):
     m, k = x.shape
     n = out.shape[1]
     if x.dtype == torch.float16:
-        _linear16[(triton.cdiv(m, 64), n // 64)](x, weight, bias, out, m, k, n, activation, num_stages=3)
+        _linear16[(triton.cdiv(m, 64), triton.cdiv(n, 64))](x, weight, bias, out, m, k, n, activation, num_stages=3)
     else:
         torch.mm(x, weight.mT, out=out)
         if bias is not None:
@@ -287,8 +298,11 @@ class FrozenG2:
         self.forces = tuple(wp.to_torch(t) for t in (data.efc.Ma, data.qfrc_smooth, data.qfrc_constraint))
         self.batch = b = len(self.acc)
         p = net.weights
-        if p.metadata["version"] != 10 or p.width != 192 or net.nodes != 13 or net.log.shape != (b, 10):
-            raise ValueError("Expected the AlphaNIST 192-wide direct G2 checkpoint")
+        if p.metadata["version"] != 10 or net.nodes != 13 or net.log.shape != (b, 10):
+            raise ValueError("Expected an AlphaNIST version 10 direct G2 checkpoint")
+        if precision == "fp16" and (p.width % 32 or p.mlp_width % 32):
+            raise ValueError("FP16 requires latent and MLP widths divisible by 32")
+        self.block_width = triton.next_power_of_2(p.width)
         for t in (self.acc, *self.forces):
             if t.shape != (b, 33) or not t.is_contiguous() or t.dtype != torch.float32 or not t.is_cuda:
                 raise ValueError("Expected contiguous CUDA FP32 [world, 33] physics arrays")
@@ -305,12 +319,12 @@ class FrozenG2:
         )
         self.encoder = torch.nn.functional.pad(p.input_encoder[0].weight.detach(), (0, 14)).to(dtype)
         self.matrices = [layer.weight.detach().to(dtype) for layer in layers]
-        self.hidden = self.features.new_empty(b * 13, 192)
+        self.hidden = self.features.new_empty(b * 13, p.width)
         self.normalized = torch.empty_like(self.hidden)
-        self.residual = self.acc.new_empty(b * 13, 192)
+        self.residual = self.acc.new_empty(b * 13, p.width)
         self.neighbor_input = torch.empty_like(self.residual)
-        self.wide = self.features.new_empty(b * 13, 768)
-        self.pooled = self.features.new_empty(b * 5, 192)
+        self.wide = self.features.new_empty(b * 13, p.mlp_width)
+        self.pooled = self.features.new_empty(b * 5, p.width)
         self.direction = self.acc.new_empty(b * 13, 6)
         self.frames = self.acc.new_zeros(b, 4, 4)
         self.frames[:, :, 0] = 1.0
@@ -335,6 +349,7 @@ class FrozenG2:
 
     def network(self):
         p = self.net.weights
+        width, tile = p.width, self.block_width
         block = p.blocks[0]
         encode, project, up, down, direction, scale = self.matrices
         x, y = self.hidden, self.normalized
@@ -349,28 +364,57 @@ class FrozenG2:
             self.neighbor_input,
             True,
             False,
+            width,
+            tile,
             num_warps=1,
         )
         _mean[self.rows](
-            self.neighbor_input, self.neighbors, self.net.inv_degree, y, self.neighbors.shape[1], num_warps=1
+            self.neighbor_input,
+            self.neighbors,
+            self.net.inv_degree,
+            y,
+            self.neighbors.shape[1],
+            width,
+            tile,
+            num_warps=1,
         )
         _linear(y, project, x)
         _norm[self.rows](
-            x, block.projection.bias, self.residual, block.norm2.weight, block.norm2.bias, y, False, False, num_warps=1
+            x,
+            block.projection.bias,
+            self.residual,
+            block.norm2.weight,
+            block.norm2.bias,
+            y,
+            False,
+            False,
+            width,
+            tile,
+            num_warps=1,
         )
         _linear(y, up, self.wide, block.mlp[0].bias, "gelu")
         _linear(self.wide, down, x)
         _norm[self.rows](
-            x, block.mlp[2].bias, self.residual, p.output_norm.weight, p.output_norm.bias, y, False, True, num_warps=1
+            x,
+            block.mlp[2].bias,
+            self.residual,
+            p.output_norm.weight,
+            p.output_norm.bias,
+            y,
+            False,
+            True,
+            width,
+            tile,
+            num_warps=1,
         )
-        _pool[self.grid](y, self.pooled, num_warps=1)
+        _pool[self.grid](y, self.pooled, width, tile, num_warps=1)
         for data, weight, head, output in (
             (y, direction, p.direction_head, self.direction),
             (self.pooled, scale, p.scale_head, self.net.log),
         ):
             _linear(data, weight, x[: len(data)])
             _head[(len(data),)](
-                x, head[0].bias, head[2].weight, head[2].bias, output, head[2].out_features, num_warps=1
+                x, head[0].bias, head[2].weight, head[2].bias, output, head[2].out_features, width, tile, num_warps=1
             )
 
     def apply(self):

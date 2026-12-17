@@ -67,16 +67,20 @@ def replay_optimizer(args):
     """Build the same optimizer for a preflight check and a full replay."""
     if args.embodied == "joint":
         trees = [("free",), ("free",), ("hinge",) * 7 + ("slide",) * 2, ("free",), ("free",)]
-        return SharedJointOptimizer(
+        optimizer = SharedJointOptimizer(
             trees,
             args.nedo_checkpoint,
             width=args.latent_size,
+            mlp_width=args.mlp_width,
             acceleration_scale=args.acceleration_scale,
             scale_by=args.scale_scope,
             absolute_scale=args.absolute_scale,
             previous_scale=args.previous_scale,
             log_rms=args.log_rms,
         )
+        if args.fast_inference and optimizer.weights.metadata["version"] != 10:
+            raise ValueError("Fused G2 inference requires a direct version 10 checkpoint")
+        return optimizer
     if args.embodied:
         return EmbodiedOptimizer(
             args.embodied,
@@ -137,7 +141,8 @@ parser.add_argument(
     "--check-optimizer", action="store_true", help="Check the replay weights and GPU without simulation"
 )
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
-parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
+parser.add_argument("--latent-size", type=int, help="Latent width (default 192 for joint, 96 otherwise)")
+parser.add_argument("--mlp-width", type=int, help="Joint block MLP inner width (default 4 times latent width)")
 parser.add_argument("--line-search", action="store_true", help="Search along each predicted NeDO direction")
 parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
@@ -217,6 +222,8 @@ if args.iterations is None:
     args.iterations = 20 if use_g2 else 60
 if workers > 1 and not (args.embodied and args.train_updates):
     parser.error("Use torchrun only for embodied training")
+if args.mlp_width is not None and (args.mlp_width < 1 or args.embodied != "joint"):
+    parser.error("--mlp-width requires --embodied joint and a positive width")
 if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
     parser.error("--latent-size requires --embodied and a positive width")
 if (args.absolute_scale or args.log_rms or args.previous_scale) and (
@@ -244,10 +251,12 @@ if args.line_search and (args.solver != "nedo" or args.fast_inference or args.a8
 inference_factory = None
 if args.fast_inference:
     plain = args.embodied == "plain" and args.latent_size == 96
-    direct_g2 = use_g2 and args.acceleration_scale is not False and args.latent_size == 192
+    direct_g2 = g2_model and args.acceleration_scale is not False
     if args.train_updates or not (plain or direct_g2):
-        parser.error("--fast-inference requires the default G2 checkpoint or plain width 96 and inference only")
+        parser.error("--fast-inference requires a direct G2 checkpoint or plain width 96 and inference only")
     if direct_g2:
+        if args.precision == "fp16" and (args.latent_size % 32 or (args.mlp_width or 0) % 32):
+            parser.error("Fused FP16 G2 requires latent and MLP widths divisible by 32")
         from g2_inference import FrozenG2 as FrozenStep
     else:
         from fast_inference import FrozenStep

@@ -389,3 +389,23 @@ displacement training or continue from version 8 weights, explicitly add `--disp
 
 The default G2 weights were trained from scratch in acceleration units. The demo loads them
 unchanged. The optional `--acceleration-scale` flag selects the same model as the default.
+
+### Direct G2 width experiments
+
+For shared joints, `--latent-size` sets the width of the encoder, residual stream and head inputs.
+Use `--mlp-width` to change only the inner layer of the graph block. For example,
+`--latent-size 192 --mlp-width 192` keeps the standard latent width and narrows the inner layer
+from 768 to 192. The default inner width is four times the latent width. Use the same two
+widths during training and replay. The checkpoint layout records both widths.
+
+For a custom version 10 checkpoint, set the following replay options. Substitute the weights path
+and the two widths used in training.
+
+```bash
+--nedo-checkpoint "$weights" --embodied joint --latent-size 96 --mlp-width 192 \
+  --history carry --scale-scope embodiment --absolute-scale --previous-scale \
+  --acceleration-scale --iterations 20 --fast-inference --precision fp16
+```
+
+The fused FP16 path requires both widths to be multiples of 32. The 96-wide model has a partial
+64-column output tile. The kernel masks unused columns. The default bundled model remains 192 × 768.

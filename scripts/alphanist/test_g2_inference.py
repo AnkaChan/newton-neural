@@ -17,7 +17,7 @@ if HAS_TRITON:
     from g2_inference import FrozenG2, _sparse_forces
 
 
-def build(batch, precision):
+def build(batch, precision, layout=None):
     import mujoco
 
     trees = [("free",), ("free",), ("hinge",) * 7 + ("slide",) * 2, ("free",), ("free",)]
@@ -27,7 +27,20 @@ def build(batch, precision):
     bodies = free * 2 + link * 7 + finger * 2 + "</body>" * 7 + free * 2
     mj = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{bodies}</worldbody></mujoco>")
     checkpoint = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
-    net = SharedJointOptimizer(trees, checkpoint, scale_by="embodiment", absolute_scale=True, previous_scale=True)
+    width, hidden = layout or (192, 768)
+    net = SharedJointOptimizer(
+        trees,
+        checkpoint if layout is None else None,
+        width=width,
+        mlp_width=hidden,
+        scale_by="embodiment",
+        absolute_scale=True,
+        previous_scale=True,
+    )
+    if layout is not None:
+        # Exercise both heads. Fresh training models initialize their last layers to zero.
+        for head in (net.weights.direction_head, net.weights.scale_head):
+            head[-1].weight.normal_(std=0.03)
     ma, smooth, constraint = torch.randn(3, batch, 33, device="cuda").unbind()
     ma[0] = smooth[0] = constraint[0] = 0
     ma[1, 12:19] *= 1e22
@@ -123,6 +136,25 @@ class TestFrozenG2(unittest.TestCase):
             step.initialize(qpos)
             torch.testing.assert_close(step.net.history, expected)
             step.net.reset(torch.arange(17, device="cuda") % 2 == 0)
+
+    @torch.no_grad()
+    def test_widths(self):
+        wp.init()
+        with torch.random.fork_rng(devices=[0]):
+            torch.cuda.manual_seed(42)
+            for layout in ((192, 384), (192, 192), (128, 192), (96, 192)):
+                for precision, tolerance in (("fp32", 1e-4), ("fp16", 0.003)):
+                    with self.subTest(layout=layout, precision=precision):
+                        step = build(17, precision, layout)
+                        ma, smooth, constraint = step.forces
+                        direction, logs = step.net(ma - smooth - constraint)
+                        step.pack()
+                        step.network()
+                        predicted = step.direction.view(17, 78).index_select(1, step.net.slots).tanh()
+                        torch.testing.assert_close(predicted, direction, rtol=0, atol=tolerance)
+                        torch.testing.assert_close(step.net.log, logs, rtol=0, atol=tolerance)
+            with self.assertRaisesRegex(ValueError, "divisible"):
+                build(17, "fp16", (96, 190))
 
     @torch.no_grad()
     def test_inference(self):
