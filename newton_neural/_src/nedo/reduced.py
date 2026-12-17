@@ -216,6 +216,7 @@ class NeDOReduced(nn.Module):
     """
 
     _initial_log_scale = _START
+    _carry_log_radius: float | None = _RADIUS
 
     def __init__(
         self,
@@ -292,8 +293,9 @@ class NeDOReduced(nn.Module):
         self._clear_history = self.history_at_step_start != "carry"
         if self.history_at_step_start == "clear":
             self.log.fill_(self._initial_log_scale)
-        else:
-            self.log.clamp_(self._initial_log_scale - _RADIUS, self._initial_log_scale + _RADIUS)
+        elif self._carry_log_radius is not None:
+            radius = self._carry_log_radius
+            self.log.clamp_(self._initial_log_scale - radius, self._initial_log_scale + radius)
         for e in self.embodiments:
             e._data.joint_q = qpos[:, e._qstart : e._qstart + e.nq]
             e.initialize(e._data)

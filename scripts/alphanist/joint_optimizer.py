@@ -15,7 +15,7 @@ from newton_neural.nedo import NeuralReducedOptimizer
 
 # The bundled G2 displacement weights were trained at a fixed 5 ms substep.
 _G2_TRAINING_DT = 0.005
-_ACCELERATION_REFERENCE = 4.0  # m/s² or rad/s² for initialization, reset and feedback
+_LEGACY_G2_REFERENCE = 1e-4 / _G2_TRAINING_DT**2
 _SLOTS = {"free": (0, 1, 2, 3, 4, 5), "ball": (3, 4, 5), "hinge": (3,), "slide": (0,)}
 
 
@@ -39,14 +39,21 @@ class SharedJointOptimizer(DirectOptimizer):
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True) if checkpoint else None
         if acceleration_scale is None:
             # Fresh G2 runs train directly in acceleration units. Replay preserves checkpoint units.
-            acceleration_scale = g2 and (saved is None or saved.get("version") == 9)
+            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10))
         if acceleration_scale and not g2:
             raise ValueError("Acceleration scales require G2 with feedback and per-articulation absolute scales")
         if convert_g2 and (not acceleration_scale or checkpoint is None):
             raise ValueError("Conversion requires displacement G2 weights and acceleration scales")
         self.acceleration_scale = acceleration_scale
-        reference = _ACCELERATION_REFERENCE if acceleration_scale else 1e-4
-        self._initial_log_scale = math.log(reference)
+        legacy = convert_g2 or (saved is not None and saved.get("version") == 9)
+        self.direct_log_feedback = acceleration_scale and not legacy
+        if self.direct_log_feedback:
+            self._initial_log_scale = 0.0
+            self._carry_log_radius = None
+            initial = 1.0
+        else:
+            initial = _LEGACY_G2_REFERENCE if acceleration_scale else 1e-4
+            self._initial_log_scale = math.log(initial)
         if scale_by == "world" and (absolute_scale or previous_scale or log_rms):
             raise ValueError("The world baseline uses relative scales without optional inputs")
         if previous_scale and log_rms:
@@ -66,9 +73,10 @@ class SharedJointOptimizer(DirectOptimizer):
                 6,
                 2,
                 history_window=3,
-                initial_scale=reference,
-                initial_rotational_scale=reference,
-                scale_carry_ratio=1e8,
+                initial_scale=initial,
+                initial_rotational_scale=initial,
+                # The shared two-output module requires a numeric ratio. The optimizer handles carry.
+                scale_carry_ratio=math.inf if self.direct_log_feedback else 1e8,
                 scale_response="log_reciprocal",
             )
             for head in (self.weights.direction_head, self.weights.scale_head):
@@ -106,7 +114,15 @@ class SharedJointOptimizer(DirectOptimizer):
                 previous_scale=previous_scale,
                 log_rms=log_rms,
             )
-        if acceleration_scale and not convert_g2:
+        if self.direct_log_feedback:
+            self.weights.metadata.update(
+                version=10,
+                scale_units="acceleration",
+                scale_feedback="10*tanh(ln(s)/10)",
+                initial_log_scale=0.0,
+                scale_carry_ratio=None,
+            )
+        elif acceleration_scale and not convert_g2:
             self.weights.metadata.update(version=9, scale_units="acceleration")
         if saved is not None:
             expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
@@ -193,8 +209,10 @@ class SharedJointOptimizer(DirectOptimizer):
         if self.previous_scale or self.log_rms:
             if self.previous_scale:
                 # Restore empty slots for trees with only one active physical unit.
-                decades = (self.log.detach() - self._initial_log_scale) / math.log(10)
-                units = zeros.index_copy(1, self._selection, decades)
+                previous = self.log.detach()
+                if not self.direct_log_feedback:
+                    previous = (previous - self._initial_log_scale) / math.log(10)
+                units = zeros.index_copy(1, self._selection, previous)
             else:
                 units = torch.where(self.active_units, rms.log10(), 0.0)
             feedback = 10 * torch.tanh(units / 10)

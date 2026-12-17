@@ -279,11 +279,11 @@ Supply the same flags for training and replay.
 | Experiment | Additional flags | Inputs per joint |
 |---|---|---|
 | G1 | None | 48, relative scale update |
-| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped log10 of the previous scales divided by the reference |
+| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped natural log of the previous scales in version 10 |
 | G3 | `--absolute-scale --log-rms` | 50, including soft-clipped log10 of the current gradient RMS |
 
 G2 and G3 predict the absolute natural log of each step scale. New G2 runs use acceleration
-units and start at ln(4). The version 8 displacement experiments use ln(1e-4).
+units and start at zero log scale. The version 8 displacement experiments use ln(1e-4).
 
 ### Scale feedback experiments
 
@@ -319,14 +319,16 @@ from the first update. Use the usual training options with the following model f
 --embodied joint --latent-size 192 --history carry --scale-scope embodiment --absolute-scale --previous-scale
 ```
 
-The scale head starts at ln(4). Each articulation uses 4 as the reference for feedback and reset.
-The network reads the previous scales as inputs. It predicts each new log scale independently of
-any explicit multiplier on the previous scale. The solver adds direction times scale directly to
+The last scale layer starts with zero weights and biases. Reset sets both log scales to zero.
+Each articulation carries its predicted log scales across substeps without a hard clamp.
+The feedback features are `10*tanh(log_scale/10)`. Only the inputs are soft-clipped.
+The shared decoder predicts new log scales and applies `exp` once. The solver adds direction times scale directly to
 generalized acceleration. History stores the applied acceleration change divided by the predicted
 scale. Neither training nor inference divides the update by the timestep squared.
 
-Training saves version 9 checkpoints with `scale_units=acceleration`. Use the same model flags
-and `--nedo-checkpoint` for replay. Replay reads units from the checkpoint. To reproduce version 8
+Training saves version 10 checkpoints with `scale_units=acceleration`. Use the same model flags
+and `--nedo-checkpoint` for replay. Replay reads units from the checkpoint.
+Version 9 retains its original centered base-10 feedback and carry bound for compatibility. To reproduce version 8
 displacement training or continue from version 8 weights, explicitly add `--displacement-scale`.
 
 The bundled G2 demo still replays its original version 8 weights by default. To test those weights

@@ -153,12 +153,12 @@ class TestSharedJoint(unittest.TestCase):
             }
             net, _ = build(trees, **opts)
             g = torch.tensor([[3.0, 4.0, 0.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0]]).repeat(2, 1)
-            reference = 4.0 if previous else 1e-4
+            reference = 1.0 if previous else 1e-4
             net.log.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]).log() + math.log(reference))
             _, logs = net(g)
             torch.testing.assert_close(logs, torch.full_like(logs, math.log(reference)))
             units = [1.0, 2.0, 3.0, 4.0] if previous else [math.sqrt(12.5), 0.0, 1.0, 10.0]
-            a, b, c, d = torch.tensor(units).log10()
+            a, b, c, d = torch.tensor(units).log() if previous else torch.tensor(units).log10()
             expected = 10 * torch.tanh(torch.tensor([[0, a], [0, a], [b, 0], [c, d]]) / 10)
             torch.testing.assert_close(net.features[0, :, 48:], expected)
             self.assertTrue(net.features.isfinite().all())
@@ -214,11 +214,27 @@ class TestSharedJoint(unittest.TestCase):
             build(trees, ckpt, **opts, acceleration_scale=True)
 
     @torch.no_grad()
+    def test_unclamped_g2_history(self):
+        net, q = build([("free",)], scale_by="embodiment", absolute_scale=True, previous_scale=True)
+        values = torch.tensor([[24.0, -24.0], [-32.0, 32.0]])
+        net.log.copy_(values)
+        net.initialize(q)
+        torch.testing.assert_close(net.log, values)
+        net.reset(torch.tensor([False, True]))
+        torch.testing.assert_close(net.log[0], values[0])
+        torch.testing.assert_close(net.log[1], torch.zeros(2))
+
+    @torch.no_grad()
     def test_acceleration_step_and_training(self):
         opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
         net, _ = build([("hinge", "slide")], **opts)
         self.assertTrue(net.acceleration_scale)
-        self.assertEqual(net.weights.metadata["version"], 9)
+        self.assertEqual(net.weights.metadata["version"], 10)
+        self.assertIsNone(net.weights.metadata["scale_carry_ratio"])
+        self.assertEqual(net.log.count_nonzero(), 0)
+        self.assertEqual(net.weights.scale_head[-1].bias.count_nonzero(), 0)
+        self.assertEqual(net.weights.scale_head[-1].weight.count_nonzero(), 0)
+        net.weights.scale_head[-1].bias.copy_(torch.tensor([math.log(2), math.log(3)]))
         self.assertEqual(net.weights.metadata["scale_units"], "acceleration")
         net.weights.direction_head[-1].bias.fill_(math.atanh(0.5))
         g = torch.ones(2, 2)
@@ -239,7 +255,12 @@ class TestSharedJoint(unittest.TestCase):
             solver._acceleration.zero_()
             net.reset()
             DirectSolver._iterate(solver, net, None, trainer=trainer)
-            torch.testing.assert_close(solver._acceleration, torch.full_like(g, 2))
+            # Hinge first (angular), then slide (linear).
+            torch.testing.assert_close(solver._acceleration, torch.tensor([[1.5, 1.0]]).repeat(2, 1))
+            torch.testing.assert_close(net.log, torch.tensor([[math.log(2), math.log(3)]]).repeat(2, 1))
+            net(g)
+            expected = [10 * math.tanh(math.log(v) / 10) for v in (2, 3)]
+            torch.testing.assert_close(net.features[:, :, 48:], torch.tensor(expected).expand(2, 2, 2))
             torch.testing.assert_close(net.history[:, :, 0, 1], torch.full_like(g, 0.5))
         self.assertTrue(trainer.complete)
         with TemporaryDirectory() as path:
