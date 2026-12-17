@@ -68,6 +68,24 @@ class TestSharedJoint(unittest.TestCase):
         self.assertTrue(trainer.complete)
         self.assertTrue(all(s.last_epoch == 1 for s in trainer.schedules))
 
+    def test_block_width(self):
+        opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
+        trees = [("hinge", "slide"), ("free",)]
+        for width, inner in ((192, None), (192, 384), (192, 192), (128, 192), (96, 192)):
+            with self.subTest(width=width, inner=inner):
+                net, _ = build(trees, width=width, mlp_width=inner, **opts)
+                hidden = inner or 4 * width
+                self.assertEqual(net.weights.metadata["layout"], (50, width, hidden, width, 6))
+                self.assertEqual(net.weights.blocks[0].mlp[0].out_features, hidden)
+                self.assertEqual(net.weights.blocks[0].mlp[2].in_features, hidden)
+                copy = type(net.weights)(**net.weights.settings())
+                copy.load_state_dict(net.weights.state_dict())
+                direction, logs = net(torch.ones(2, 8))
+                self.assertEqual(direction.shape, (2, 8))
+                self.assertTrue(torch.isfinite(logs).all())
+        with self.assertRaisesRegex(ValueError, "positive"):
+            build(trees, mlp_width=0, **opts)
+
     def test_scatter_and_mask(self):
         net, _ = build([("free",), ("hinge", "hinge", "slide"), ("ball",)])
         self.assertEqual(net.counts.tolist(), [3, 3, 1, 2, 1, 3])

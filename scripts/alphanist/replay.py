@@ -68,6 +68,7 @@ def replay_optimizer(args):
             trees,
             args.nedo_checkpoint,
             width=args.latent_size,
+            mlp_width=args.mlp_width,
             acceleration_scale=args.acceleration_scale,
             convert_g2=convert_g2,
             scale_by=args.scale_scope,
@@ -120,7 +121,8 @@ parser.add_argument(
     "--check-optimizer", action="store_true", help="Check the replay weights and GPU without simulation"
 )
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
-parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
+parser.add_argument("--latent-size", type=int, help="Latent width (default 192 for joint, 96 otherwise)")
+parser.add_argument("--mlp-width", type=int, help="Shared joint block MLP inner width (default 4 times latent width)")
 parser.add_argument("--fast-inference", action="store_true", help="Use the fused plain 96-wide deployment path")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
@@ -195,6 +197,8 @@ if args.iterations is None:
     args.iterations = 20 if use_g2 else 60
 if workers > 1 and not (args.embodied and args.train_updates):
     parser.error("Use torchrun only for embodied training")
+if args.mlp_width is not None and (args.mlp_width < 1 or args.embodied != "joint"):
+    parser.error("--mlp-width requires --embodied joint and a positive width")
 if args.latent_size is not None and (args.latent_size < 1 or not args.embodied):
     parser.error("--latent-size requires --embodied and a positive width")
 if (args.absolute_scale or args.log_rms or args.previous_scale) and (

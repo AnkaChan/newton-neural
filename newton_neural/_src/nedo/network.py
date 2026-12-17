@@ -73,12 +73,12 @@ class Graph:
 class _MeanBlock(nn.Module):
     """``x += projection(mean of norm1(x) over the neighbours)``; ``x += mlp(norm2(x))``."""
 
-    def __init__(self, width: int):
+    def __init__(self, width: int, mlp_width: int):
         super().__init__()
         self.norm1 = nn.LayerNorm(width)
         self.projection = nn.Linear(width, width)
         self.norm2 = nn.LayerNorm(width)
-        self.mlp = nn.Sequential(nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
+        self.mlp = nn.Sequential(nn.Linear(width, mlp_width), nn.GELU(), nn.Linear(mlp_width, width))
 
 
 class NeDONetwork(nn.Module):
@@ -87,6 +87,7 @@ class NeDONetwork(nn.Module):
     Args:
         input_size: Numbers per node (9 deformable; rigid: 6 + 12 ``history_window``, so 18 for window 1).
         width: Hidden width.
+        mlp_width: Inner width of each block MLP. Defaults to four times the hidden width.
         vector_size: Outputs of the direction head per node (3 or 6).
         scale_size: Outputs of the scale head per group: 1 (one step scale, NeDO deformable) or 2 (one for the
             translation and one for the rotation of a body, NeDO rigid).
@@ -114,6 +115,7 @@ class NeDONetwork(nn.Module):
         initial_rotational_scale: float | None = None,
         scale_carry_ratio: float | None = None,
         scale_response: str = "original",
+        mlp_width: int | None = None,
     ):
         super().__init__()
         if scale_response not in SCALE_RESPONSE:
@@ -132,7 +134,10 @@ class NeDONetwork(nn.Module):
         self.depth = depth
         self.initial_scale = float(initial_scale)
         self.input_encoder = nn.Sequential(nn.Linear(input_size, width), nn.SiLU(), nn.Linear(width, width))
-        self.blocks = nn.ModuleList(_MeanBlock(width) for _ in range(depth))
+        self.mlp_width = 4 * width if mlp_width is None else mlp_width
+        if self.mlp_width < 1:
+            raise ValueError("Block MLP width must be positive")
+        self.blocks = nn.ModuleList(_MeanBlock(width, self.mlp_width) for _ in range(depth))
         self.output_norm = nn.LayerNorm(width)
         self.direction_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, vector_size))
         self.scale_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, scale_size))
@@ -150,6 +155,7 @@ class NeDONetwork(nn.Module):
         return {
             "input_size": self.input_size,
             "width": self.width,
+            **({"mlp_width": self.mlp_width} if self.mlp_width != 4 * self.width else {}),
             "vector_size": self.vector_size,
             "scale_size": self.scale_size,
             "depth": self.depth,

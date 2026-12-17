@@ -338,3 +338,11 @@ checkpoint receives a one-time conversion. It trained at a 5 ms substep, so the 
 `1e-4` to `4`. The conversion leaves the file unchanged. It preserves the update at 5 ms in exact
 arithmetic. Floating-point differences can accumulate over successive iterations. The native
 physics problem still depends on the timestep.
+
+### Direct G2 width experiments
+
+For shared joints, `--latent-size` sets the width of the encoder, residual stream and head inputs.
+Use `--mlp-width` to change only the inner layer of the graph block. For example,
+`--latent-size 192 --mlp-width 192` keeps the standard latent width and narrows the inner layer
+from 768 to 192. The default inner width is four times the latent width. Use the same two
+widths during training and replay. The checkpoint layout records both widths.
