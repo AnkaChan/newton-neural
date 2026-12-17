@@ -1,0 +1,1 @@
+SolverNeDOReduced now applies full predicted steps by default. Pass `line_search=True` to retain the previous line search. The solver implements SolverBase directly and uses a MuJoCo backend for Newton state and contact conversion.

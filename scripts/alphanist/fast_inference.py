@@ -9,7 +9,6 @@ import torch
 import triton
 import triton.language as tl
 import warp as wp
-from embodied import DirectSolver
 from triton.language.extra.cuda import libdevice
 
 
@@ -266,26 +265,8 @@ class FrozenStep:
             enable_fp_fusion=False,
         )
 
-
-class FusedSolver(DirectSolver):
-    """Skip intermediate scalar energy reductions for direct steps with no line search."""
-
-    frozen = None
-    step_type = FrozenStep
-
-    def _refresh_iteration(self):
-        self._refresh_constraints()
-
-    def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
-        if trainer is not None or observer is not None:
-            raise ValueError("Frozen inference cannot train or run per-iteration audits")
-        if self.frozen is None:
-            self.frozen = self.step_type(self, optimizer, optimizer.inference_precision)
-        self._start(self.frozen)
-        for _ in range(self.neural_iterations):
-            self._refresh_iteration()
-            self.frozen.pack()
-            self.frozen.network()
-            self.frozen.apply()
-        self._objective()
-        self.mjw_data.solver_niter.fill_(self.neural_iterations)
+    def step(self, solver):
+        solver._refresh_constraints()
+        self.pack()
+        self.network()
+        self.apply()

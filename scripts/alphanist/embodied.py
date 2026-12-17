@@ -7,7 +7,6 @@ import math
 
 import torch
 import warp as wp
-from pilot import PilotSolver
 from torch import nn
 from torch.nn import functional as F
 
@@ -74,7 +73,7 @@ class DenseOwners(nn.Module):
     def __init__(self, mode, width, *, carry=False, log_rms=False, absolute_scale=False):
         super().__init__()
         layout = (128 if carry else 64, width, 256, width, 16)
-        self.metadata = {"version": 2, "owners": OWNERS, "layout": layout, "embodied": mode, "step_rule": "direct"}
+        self.metadata = {"version": 2, "owners": OWNERS, "layout": layout, "embodied": mode}
         self.encoder = OwnerLinear(64, width)
         if carry:
             self.metadata.update(version=3, step_history="carry", scale_carry_ratio=1e8, log_rms=log_rms)
@@ -104,10 +103,8 @@ class FixedOwner(NeuralReducedOptimizer):
         self.name = name
 
 
-class DirectOptimizer(NeDOReduced):
+class BatchedOptimizer(NeDOReduced):
     """Keep accepted steps and synchronized budgets for either batched architecture."""
-
-    acceleration_scale = False
 
     def bind(self, solver):
         super().bind(solver)
@@ -155,7 +152,7 @@ class DirectOptimizer(NeDOReduced):
         h[:, :, 0, 1].copy_(applied)
 
 
-class EmbodiedOptimizer(DirectOptimizer):
+class EmbodiedOptimizer(BatchedOptimizer):
     """Gather all tangent features into five rows, then scatter proposals in native DOF order."""
 
     def __init__(
@@ -263,55 +260,3 @@ class EmbodiedOptimizer(DirectOptimizer):
             return direction.tanh(), raw
         response = torch.log1p(torch.log1p(torch.where(raw >= 0, raw, -raw)))
         return direction.tanh(), self.log + torch.where(raw >= 0, response, -response)
-
-
-class DirectSolver(PilotSolver):
-    """Use one coupled objective evaluation per learned update after initialization."""
-
-    def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
-        self._start(optimizer)
-        dt2 = None
-        if not optimizer.acceleration_scale:
-            dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
-        a = self._acceleration
-        g, cost = self._objective()
-        limit = self.neural_iterations
-        if optimizer.budgets is not None:
-            # Eager training only. All workers must take the same number of collective steps.
-            maximum = optimizer.budgets.max()
-            if torch.distributed.is_initialized():
-                torch.distributed.all_reduce(maximum, op=torch.distributed.ReduceOp.MAX)
-            limit = min(int(maximum), trainer.target - len(trainer.metrics))
-        for iteration in range(1, limit + 1):
-            before, previous = a.clone(), g.clone()
-            training = trainer is not None and not trainer.complete
-            if optimizer.budgets is not None:
-                optimizer.active = optimizer.budgets >= iteration
-                if getattr(optimizer, "frozen", None) is not None:
-                    optimizer.active.logical_and_(~optimizer.frozen)
-            if training:
-                old = cost.clone()
-                # Trainer.propose has already advanced a and evaluated the new native gradient.
-                proposal, logs = trainer.propose(self, previous, dt2)
-                scale = logs.exp().index_select(1, optimizer.scale_groups)
-                g, cost = self.last_residual, self.last_cost
-                if proposal is None:
-                    # No parameter or scheduler step. Keep valid worlds, restore frozen ones.
-                    a.copy_(torch.where(optimizer.frozen[:, None], before, a))
-                    g, cost = self._objective()
-                else:
-                    trainer.accepted(a, before, cost, old, g)
-            else:
-                direction, logs = optimizer(previous)
-                scale = logs.exp().index_select(1, optimizer.scale_groups)
-                step = direction * scale
-                a.add_(step if dt2 is None else step / dt2)
-                g, cost = self._objective()
-            applied = a - before
-            optimizer.commit_direct((applied if dt2 is None else applied * dt2) / scale, logs)
-            if observer:
-                observer(optimizer, iteration, g, cost)
-        if optimizer.budgets is None:
-            self.mjw_data.solver_niter.fill_(self.neural_iterations)
-        else:
-            wp.to_torch(self.mjw_data.solver_niter).view(-1).copy_(optimizer.budgets.clamp_max(limit))

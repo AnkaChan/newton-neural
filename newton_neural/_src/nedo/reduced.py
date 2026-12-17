@@ -215,6 +215,7 @@ class NeDOReduced(nn.Module):
         history_at_step_start: "clear", "keep_scale" or "carry". Physical warm starts are independent.
     """
 
+    acceleration_scale = False
     _initial_log_scale = _START
     _carry_log_radius: float | None = _RADIUS
 
@@ -321,10 +322,14 @@ class NeDOReduced(nn.Module):
 
     def commit(self, applied: Tensor, logs: Tensor, reject: Tensor) -> None:
         """Keep only accepted steps. Rejected worlds lose their neural history."""
+        self.commit_direct(applied, logs)
+        self.reset(reject)
+
+    def commit_direct(self, applied: Tensor, logs: Tensor) -> None:
+        """Record the realized step when all worlds accept their update."""
         self.log.copy_(logs)
         for e in self.embodiments:
             e.commit(applied[:, e._vstart : e._vstart + e.nv])
-        self.reset(reject)
 
     def reset(self, world_mask=None) -> None:
         """Reset the shared or local scales and the history of the same worlds on all owners."""

@@ -12,7 +12,7 @@ import warp as wp
 from owner_training import average_gradients, owner_optimizers
 from torch import nn
 
-from newton_neural.nedo import NeDOFranka, NeDOFreeBody, NeDOHinge, NeDOReduced, SolverNeDOReduced
+from newton_neural.nedo import NeDOFranka, NeDOFreeBody, NeDOHinge, NeDOReduced
 
 
 def build_optimizer(scope, history, checkpoint=None, *, door=False, root_weights=None):
@@ -54,30 +54,9 @@ def build_optimizer(scope, history, checkpoint=None, *, door=False, root_weights
     return network
 
 
-class PilotSolver(SolverNeDOReduced):
-    """Optionally evaluate shadow iterations. Only the numerical trajectory supplies native training starts."""
-
-    def __init__(self, model, *, native_starts=False, **kwargs):
-        kwargs["use_cuda_graph"] = False  # Isaac Lab owns the outer graph. Training and audits run eagerly.
-        super().__init__(model, **kwargs)
-        self.training_starts = native_starts
-        self.trainer = None
-        self.perturbation = None
-        self.audit = None
-
-    def _solve(self):
-        if self.audit is not None:
-            self.audit.run(self)
-            return
-        if not self.training_starts:
-            self._iterate(self.optimizer, self.rejections, trainer=self.trainer)
-            return
-        if self.trainer is not None and not self.trainer.complete:
-            overflow = wp.clone(self.mjw_data.overflow)
-            with self.perturbation.sample(self) if self.perturbation else nullcontext():
-                self._iterate(self.optimizer, self.rejections, trainer=self.trainer)
-            wp.copy(self.mjw_data.overflow, overflow)
-        self._native.solve(self.mjw_model, self.mjw_data)
+def native_solve(solver):
+    """Advance the numerical trajectory while an experiment prepares its trainer or peer."""
+    solver._native.solve(solver.mjw_model, solver.mjw_data)
 
 
 class TargetPerturbation:
@@ -91,8 +70,8 @@ class TargetPerturbation:
             for i, (j, _) in enumerate(mj.actuator_trnid)
             if j >= 0 and mj.jnt_dofadr[j] == joint and mj.actuator_biasprm[i, 1] < 0
         ]
-        if len(candidates) != 1 or mj.na or not opt.training_starts:
-            raise ValueError("Perturbation requires a unique stateless position drive and native starts")
+        if len(candidates) != 1 or mj.na:
+            raise ValueError("Perturbation requires a unique stateless position drive")
         self.actuator = candidates[0]
         self.bound = bound
         self.generator = torch.Generator(device=opt._acceleration.device).manual_seed(seed)
@@ -122,7 +101,11 @@ class TargetPerturbation:
 class Trainer:
     """One detached physical proposal per update. Differentiate the raw proposal before line search."""
 
-    def __init__(self, network, updates):
+    def __init__(self, network, updates, *, native_starts=True, perturbation=None):
+        if perturbation is not None and not native_starts:
+            raise ValueError("Target perturbation requires native starts")
+        self.native_starts = native_starts
+        self.perturbation = perturbation
         self.target = updates
         self.metrics = []
         self.skipped = 0
@@ -144,6 +127,66 @@ class Trainer:
     def complete(self):
         return len(self.metrics) >= self.target
 
+    def run(self, solver):
+        """Train on a shadow solve or advance the learned trajectory directly."""
+        if not self.native_starts:
+            self._iterate(solver)
+            return
+        if not self.complete:
+            overflow = wp.clone(solver.mjw_data.overflow)
+            try:
+                with self.perturbation.sample(solver) if self.perturbation else nullcontext():
+                    self._iterate(solver)
+                    budgets = getattr(solver.optimizer, "budgets", None)
+                    if budgets is not None:
+                        wp.to_torch(solver.mjw_data.solver_niter).view(-1).copy_(budgets.clamp_max(self.limit))
+            finally:
+                wp.copy(solver.mjw_data.overflow, overflow)
+        native_solve(solver)
+
+    def _iterate(self, solver):
+        optimizer = solver.optimizer
+        solver._start(optimizer)
+        dt2 = solver._displacement_factor(optimizer)
+        solver._objective()
+        limit = self.iteration_limit(solver)
+        for iteration in range(1, limit + 1):
+            if self.complete:
+                solver._advance(optimizer, solver.rejections, dt2)
+                continue
+            self.begin_iteration(optimizer, iteration)
+            a = solver._acceleration
+            before, prior = a.clone(), solver.last_cost.clone()
+            direction, logs = self.propose(solver, solver.last_residual.clone(), dt2)
+            if solver.line_search:
+                # The loss uses the full trial. Start the search at the original acceleration.
+                a.copy_(before)
+                solver._objective()
+                solver._apply(optimizer, solver.rejections, dt2, direction, logs)
+            else:
+                scale = logs.exp().index_select(1, optimizer.scale_groups)
+                solver._commit_direct(optimizer, dt2, before, scale, logs)
+            if direction is not None:
+                self.accepted(a, before, solver.last_cost, prior, solver.last_residual)
+        solver.mjw_data.solver_niter.fill_(limit)
+
+    def iteration_limit(self, solver):
+        budgets = getattr(solver.optimizer, "budgets", None)
+        if budgets is None:
+            return solver.neural_iterations
+        # All workers must take the same number of collective steps.
+        maximum = budgets.max()
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(maximum, op=torch.distributed.ReduceOp.MAX)
+        self.limit = min(int(maximum), self.target - len(self.metrics))
+        return self.limit
+
+    def begin_iteration(self, optimizer, iteration):
+        if getattr(optimizer, "budgets", None) is not None:
+            optimizer.active = optimizer.budgets >= iteration
+            if getattr(optimizer, "frozen", None) is not None:
+                optimizer.active.logical_and_(~optimizer.frozen)
+
     def propose(self, opt, features, dt2):
         for optimizer in self.optimizers:
             optimizer.zero_grad(set_to_none=True)
@@ -155,6 +198,8 @@ class Trainer:
         delta = step.detach() if dt2 is None else step.detach() / dt2
         if active is not None:
             delta = torch.where(active[:, None], delta, 0.0)
+        if self.joint and active is not None:
+            before = opt._acceleration.clone()
         opt._acceleration.add_(delta)
         gradient, cost = opt._objective()
         # Use the native gradient for F(a) or for h² F(z/h²) in displacement coordinates.
@@ -203,6 +248,8 @@ class Trainer:
                         flush=True,
                     )
                 opt.optimizer.freeze_invalid(invalid)
+                opt._acceleration.copy_(torch.where(opt.optimizer.frozen[:, None], before, opt._acceleration))
+                opt._objective()
                 return None, logs.detach()
         else:
             norm = nn.utils.clip_grad_norm_(opt.optimizer.weights.parameters(), float("inf"), error_if_nonfinite=True)
@@ -234,6 +281,7 @@ class Trainer:
                     **getattr(opt.optimizer.weights, "metadata", {}),
                     "root_weights": opt.optimizer.weights.root_weights,
                     "scope": opt.optimizer.scale_by,
+                    "step_rule": "line_search" if opt.line_search else "direct",
                     "network": opt.optimizer.weights.state_dict(),
                     "updates": len(self.metrics),
                 },
@@ -329,7 +377,12 @@ class PairedAudit:
                 )
 
         for candidate, counts in ((network, opt.rejections), (self.peer, self.peer_rejections)):
-            opt._iterate(candidate, counts, observer=observe)
+            opt._start(candidate)
+            dt2 = opt._displacement_factor(candidate)
+            observe(candidate, 0, *opt._objective())
+            for k in range(1, opt.neural_iterations + 1):
+                opt._advance(candidate, counts, dt2)
+                observe(candidate, k, opt.last_residual, opt.last_cost)
             wp.copy(d.overflow, overflow)
         opt._native.solve(opt.mjw_model, d)
         # Compare freshly evaluated reactions at all accelerations. MJWarp can reconstruct

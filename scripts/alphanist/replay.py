@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 # Give each simulator one GPU. Keep torchrun's distributed environment out of the frozen RSL policy.
@@ -47,7 +48,7 @@ for package in sorted((LAB / "source").iterdir()):
 
 import gymnasium as gym
 from benchmark import measure
-from embodied import A8_BUDGETS, DEFAULT_LATENT_SIZE, DirectSolver, EmbodiedOptimizer
+from embodied import A8_BUDGETS, DEFAULT_LATENT_SIZE, EmbodiedOptimizer
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.utils import configclass, to_dict
 from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
@@ -56,8 +57,10 @@ from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
 from joint_optimizer import SharedJointOptimizer
 from owner_training import check_replicas
-from pilot import PairedAudit, PilotSolver, TargetPerturbation, Trainer, build_optimizer
+from pilot import PairedAudit, TargetPerturbation, Trainer, build_optimizer, native_solve
 from rsl_rl.runners import OnPolicyRunner
+
+from newton_neural.nedo import SolverNeDOReduced
 
 
 def replay_optimizer(args):
@@ -87,8 +90,15 @@ def replay_optimizer(args):
     return build_optimizer(args.scale_scope, args.history, args.nedo_checkpoint, root_weights=args.root_weights)
 
 
-class ReducedSolver(MJWarpSolver):
-    solver_class = PilotSolver
+class ReducedSolverAdapter(MJWarpSolver):
+    """Use Isaac Lab's MJWarp attribute registration and options for the composed backend."""
+
+    def reset(self, state, world_mask):
+        """Reset neural history and import masked worlds when MJWarp skips state imports."""
+        self.native.reset(state, world_mask=world_mask, flags=0)
+        backend = self.native._backend
+        if backend.update_data_interval != 1:
+            backend._update_mjc_data(backend.mjw_data, backend.model, state, world_mask=world_mask)
 
     def build(self, model, mode, env_template):
         if mode != wp.DeterministicMode.NOT_GUARANTEED:
@@ -99,15 +109,23 @@ class ReducedSolver(MJWarpSolver):
             kwargs["separate_worlds"] = True
         with torch.random.fork_rng(devices=[model.device.ordinal]):
             optimizer = replay_optimizer(args)
-            if args.fast_inference:
-                optimizer.inference_precision = args.precision
-            native = bool(args.audit_peer or (args.train_updates and args.train_rollout == "native"))
-            return self.solver_class(model, optimizer=optimizer, native_starts=native, **kwargs)
+            kwargs["use_cuda_graph"] = False  # Isaac Lab owns the outer graph.
+            solver = SolverNeDOReduced(
+                model,
+                optimizer=optimizer,
+                neural_iterations=self.cfg.neural_iterations,
+                line_search=args.line_search,
+                inference_factory=inference_factory,
+                **kwargs,
+            )
+            if args.audit_peer or (args.train_updates and args.train_rollout == "native"):
+                solver._experiment = native_solve
+            return solver
 
 
 @configclass
 class NeuralObjectiveCfg(MJWarpSolverCfg):
-    class_type = ReducedSolver
+    class_type = ReducedSolverAdapter
     neural_iterations: int = 10
 
 
@@ -120,6 +138,7 @@ parser.add_argument(
 )
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
 parser.add_argument("--latent-size", type=int, help="Width of each fixed owner latent vector (default 96)")
+parser.add_argument("--line-search", action="store_true", help="Search along each predicted NeDO direction")
 parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
 parser.add_argument("--root-weights", choices=("shared", "separate"))
@@ -213,27 +232,26 @@ if args.embodied:
     if args.latent_size is None:
         args.latent_size = 192 if joint else DEFAULT_LATENT_SIZE
     if args.audit_peer or args.solver != "nedo" or args.train_rollout != "native":
-        parser.error("Use native training starts and direct NeDO inference")
+        parser.error("Use native training starts and NeDO inference")
     if joint:
         if args.root_weights == "separate" or args.history != "carry":
             parser.error("Shared joints require --history carry and shared weights")
     elif args.scale_scope != "embodiment" or args.root_weights == "shared" or args.history not in ("clear", "carry"):
         parser.error("Use independent embodied weights and clear or carry history")
-    ReducedSolver.solver_class = DirectSolver
     args.seed += rank
+if args.line_search and (args.solver != "nedo" or args.fast_inference or args.a8_budgets):
+    parser.error("--line-search requires NeDO without fused inference or randomized training budgets")
+inference_factory = None
 if args.fast_inference:
     plain = args.embodied == "plain" and args.latent_size == 96
     direct_g2 = use_g2 and args.acceleration_scale is not False and args.latent_size == 192
     if args.train_updates or not (plain or direct_g2):
         parser.error("--fast-inference requires the default G2 checkpoint or plain width 96 and inference only")
     if direct_g2:
-        from g2_inference import FusedG2Solver
-
-        ReducedSolver.solver_class = FusedG2Solver
+        from g2_inference import FrozenG2 as FrozenStep
     else:
-        from fast_inference import FusedSolver
-
-        ReducedSolver.solver_class = FusedSolver
+        from fast_inference import FrozenStep
+    inference_factory = partial(FrozenStep, precision=args.precision)
 if args.perturb_target_rad and (
     not 0 < args.perturb_target_rad <= 0.001
     or not args.train_updates
@@ -333,8 +351,9 @@ with launch_simulation(cfg, args):
         }
         if args.solver == "nedo":
             opt = backend.solver
-            assert isinstance(opt, PilotSolver)
+            assert isinstance(opt, SolverNeDOReduced)
             identity.update(
+                line_search=opt.line_search,
                 scale_scope=args.scale_scope,
                 root_weights=opt.optimizer.weights.root_weights,
                 neural_optimizer_implementation="newton_neural.nedo.NeDOReduced",
@@ -361,6 +380,7 @@ with launch_simulation(cfg, args):
                     global_worlds=args.num_envs * workers,
                     rollout_seeds=list(range(args.seed - rank, args.seed - rank + workers)),
                 )
+            identity["step_rule"] = "line_search" if opt.line_search else "direct"
             if args.fast_inference:
                 identity.update(
                     fast_inference=True,
@@ -377,7 +397,8 @@ with launch_simulation(cfg, args):
                 other = torch.load(args.audit_peer, map_location="cpu", weights_only=True)["scope"]
                 peer = build_optimizer(other, args.history, args.audit_peer)
                 peer.bind(opt)
-                opt.audit = PairedAudit(peer)
+                audit = PairedAudit(peer)
+                opt._experiment = audit.run
                 actions = round(args.duration_s / raw.step_dt)
                 if actions < 1:
                     parser.error("Audit requires at least one policy action")
@@ -392,11 +413,11 @@ with launch_simulation(cfg, args):
                     peer_root_weights=peer.weights.root_weights,
                     peer_sha256=hashlib.sha256(args.audit_peer.read_bytes()).hexdigest(),
                     policy_actions=actions,
-                    statistics=opt.audit.summary(),
-                    first_step_max_relative_error=opt.audit.parity,
+                    statistics=audit.summary(),
+                    first_step_max_relative_error=audit.parity,
                     rejections={
-                        opt.audit.label(opt.optimizer): opt.rejections.sum().item(),
-                        opt.audit.label(peer): opt.audit.peer_rejections.sum().item(),
+                        audit.label(opt.optimizer): opt.rejections.sum().item(),
+                        audit.label(peer): audit.peer_rejections.sum().item(),
                     },
                 )
                 args.output.write_text(json.dumps(identity, indent=2, default=str, allow_nan=False))
@@ -410,10 +431,16 @@ with launch_simulation(cfg, args):
                 if args.a8_budgets:
                     opt.optimizer.sample_budgets(args.seed + 100000)
                     identity["training_budgets"] = A8_BUDGETS
-                trainer = Trainer(opt.optimizer.weights, args.train_updates)
-                opt.trainer = trainer
-                if args.perturb_target_rad:
-                    opt.perturbation = TargetPerturbation(opt, args.perturb_target_rad, args.seed)
+                perturbation = (
+                    TargetPerturbation(opt, args.perturb_target_rad, args.seed) if args.perturb_target_rad else None
+                )
+                trainer = Trainer(
+                    opt.optimizer.weights,
+                    args.train_updates,
+                    native_starts=args.train_rollout == "native",
+                    perturbation=perturbation,
+                )
+                opt._experiment = trainer.run
                 obs = env.get_observations()
                 steps = 0
                 with torch.no_grad():
@@ -451,14 +478,14 @@ with launch_simulation(cfg, args):
                     check_replicas(opt.optimizer.weights)
                     all_metrics = torch.tensor(trainer.metrics, dtype=torch.float64, device="cuda")
                     torch.distributed.all_reduce(all_metrics, op=torch.distributed.ReduceOp.AVG)
-                    changed = torch.tensor(opt.perturbation.changed if opt.perturbation else 0, device="cuda")
+                    changed = torch.tensor(perturbation.changed if perturbation else 0, device="cuda")
                     torch.distributed.all_reduce(changed)
                     torch.distributed.destroy_process_group()
                     if rank:
                         sys.exit(0)
                     trainer.metrics = all_metrics.tolist()
-                    if opt.perturbation:
-                        opt.perturbation.changed = int(changed)
+                    if perturbation:
+                        perturbation.changed = int(changed)
                     identity["replicas_verified"] = True
                 path = args.output.with_suffix(".pt")
                 trainer.save(path, opt)
@@ -469,7 +496,7 @@ with launch_simulation(cfg, args):
                     network_seed=394327,
                     policy_actions=steps,
                     perturb_target_rad=args.perturb_target_rad,
-                    perturbed_starts=opt.perturbation.changed if opt.perturbation else 0,
+                    perturbed_starts=perturbation.changed if perturbation else 0,
                     metric_columns=[
                         "mean_raw_cost_change",
                         "mean_raw_gradient_norm",

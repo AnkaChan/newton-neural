@@ -19,8 +19,8 @@ for arg in "$@"; do
         --fast-inference) options+=(--fast-inference); precision=fp16 ;;
         --benchmark) benchmark_steps=100 ;;
         --mjwarp) solver=mjwarp ;;
-        --acceleration-scale|--displacement-scale) options+=("$arg") ;;
-        *) echo "Usage: bash scripts/alphanist/run.sh [--benchmark] [--mjwarp | [--check] [--fast-inference] [--plain | --displacement-scale | --acceleration-scale]]" >&2; exit 2 ;;
+        --line-search|--acceleration-scale|--displacement-scale) options+=("$arg") ;;
+        *) echo "Usage: bash scripts/alphanist/run.sh [--benchmark] [--mjwarp | [--check] [--fast-inference | --line-search] [--plain | --displacement-scale | --acceleration-scale]]" >&2; exit 2 ;;
     esac
 done
 if [[ $solver == mjwarp && ( $plain == true || ${#options[@]} != 0 ) ]]; then

@@ -54,7 +54,7 @@ bash scripts/alphanist/run.sh --fast-inference --benchmark
 The third command uses the same version 10 weights, joint graph, 192-wide network, feedback,
 20 iterations and 5 ms substeps. It uses FP16 for the large matrix products with FP32 accumulation.
 Physics, history, gradient normalization, residual connections and the last layer of each head use FP32.
-The fused solver computes the intermediate sparse forces directly. It runs the native constraint
+The fused path computes the intermediate sparse forces directly. It runs the native constraint
 evaluation after the last update so that integration sees the final reactions. Rounding can affect
 trajectories. Omit `--fast-inference` to use the original FP32 path. The version 8 displacement
 checkpoint requires the original path.
@@ -115,6 +115,15 @@ solver = SolverNeDOReduced(model, optimizer=optimizer, neural_iterations=10)
 ```
 
 Here `model` is the Newton model and `trained_state_dict` is a matching NeDOReduced state dictionary.
+The solver applies the full predicted step by default. Pass `line_search=True` at construction or use
+`--line-search` in the demo, replay or door script to search along each direction. The fused path
+and randomized training budgets require direct updates. The checkpoint records the training rule.
+The solver option controls the rule at replay time.
+
+`SolverNeDOReduced` implements Newton's `SolverBase` interface. It owns a MuJoCo backend for contact
+conversion, state transfer and observables. Standard and fused inference use the same solver.
+`Trainer` and `PairedAudit` in `pilot.py` run training and comparisons outside the inference loop.
+
 Fresh direction heads start at zero. Use `pilot.build_optimizer` for the original version-one pilot files.
 It preserves the inactive network branches for training across scenes. The version-one pilot checkpoints are local research
 artifacts and are excluded from the package. Short pilot checkpoints still give large table reactions.
@@ -141,7 +150,7 @@ Use `--embodied plain` or `--embodied inertia` for direct learned steps. Each of
 independent weights, two log scales and three local history pairs. Batch the five dense networks with
 the same matrix shapes, 64 → W → 256 → W → 16. The decoder uses the first 6 or 9 channels for direction
 and channels 9 and 10 for linear and angular scale changes. Ignore the remaining outputs. The learned
-path takes the full step during training and deployment. It never searches or rolls back. The numerical
+path in this experiment takes the full step during training and deployment. The numerical
 solver still supplies training starts with its original Newton and line search caps.
 
 Both arms keep all physical inertia in MJWarp. The control leaves free-root channels 42 through 51 at
@@ -197,9 +206,10 @@ class SlidingCarriage(NeuralReducedOptimizer):
 
 The features have shape `[world, DOF, 7]`. Return node embeddings of shape `[world, node, width]` and bounded
 directions of shape `[world, DOF]`. Keep contact coupling in the solver. It converts the proposed displacement
-to acceleration by dividing by the squared timestep. In the original pilot, one native line search chooses a multiplier for the whole
-world. Only the applied displacement enters history. A cost increase or nonfinite trial restores the previous
-acceleration, refreshes the reactions and clears that world's history. The deployed solver has no numerical fallback.
+to acceleration by dividing by the squared timestep. Only the applied displacement enters history. With `line_search=True`,
+one native line search chooses a multiplier for the whole world. In this mode a cost increase or nonfinite
+trial restores the previous acceleration, refreshes the reactions and clears that world's history.
+The deployed solver has no numerical fallback.
 
 ## Run the pilot
 
@@ -217,9 +227,9 @@ python_cmd=(uv run --no-project --python "$lab/.venv/bin/python" python)
 "${python_cmd[@]}" "$study/check_runtime.py" --isaaclab "$lab"
 replay=("${python_cmd[@]}" "$study/replay.py" --isaaclab "$lab" --comparison pipelines
     --num_envs 256 --benchmark-steps 0 presets=newton_mjwarp env.sim.physics.num_substeps=2 visualizer=none)
-"${replay[@]}" --solver nedo --iterations 10 --seed 43 --train-updates 800 --output "$out/local.json"
-"${replay[@]}" --solver nedo --iterations 10 --seed 43 --scale-scope world --train-updates 800 --output "$out/world.json"
-"${replay[@]}" --solver nedo --iterations 10 --duration-s 0.4 --nedo-checkpoint "$out/local.pt" \
+"${replay[@]}" --solver nedo --line-search --iterations 10 --seed 43 --train-updates 800 --output "$out/local.json"
+"${replay[@]}" --solver nedo --line-search --iterations 10 --seed 43 --scale-scope world --train-updates 800 --output "$out/world.json"
+"${replay[@]}" --solver nedo --line-search --iterations 10 --duration-s 0.4 --nedo-checkpoint "$out/local.pt" \
     --audit-peer "$out/world.pt" --output "$out/paired.json"
 "${python_cmd[@]}" "$study/door.py" --isaaclab "$lab" --lever 0.75 --output "$out/door.json"
 ```

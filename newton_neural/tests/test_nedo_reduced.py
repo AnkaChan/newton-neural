@@ -120,7 +120,9 @@ def test_step(test, device):
     pipeline.collide(state, contacts)
     control = model.control()
     body = NeDOFreeBody(width=16)
-    engine = SolverNeDOReduced(model, optimizer=NeDOReduced([body]), neural_iterations=1, ls_iterations=50)
+    engine = SolverNeDOReduced(
+        model, optimizer=NeDOReduced([body]), neural_iterations=1, line_search=True, ls_iterations=50
+    )
 
     def step():
         engine.step(state, out, control, contacts, 0.005)
@@ -169,7 +171,15 @@ def test_cross_tree_reaction(test, device):
     owners = [NeDOFreeBody(width=16), NeDOFreeBody(width=16)]
     engine = SolverNeDOReduced(model, optimizer=NeDOReduced(owners), neural_iterations=1)
     with torch.no_grad(), engine._torch_on_warp_stream():
-        engine.step(state, model.state(), model.control(), contacts, 0.005)
+        test.assertFalse(engine.line_search)
+        test.assertNotIsInstance(engine, newton.solvers.SolverMuJoCo)
+        owners[0].network.direction[-1].bias[0] = 0.5
+        with patch.object(engine, "_search", side_effect=AssertionError):
+            engine.step(state, model.state(), model.control(), contacts, 0.005)
+        # A direct step accepts even a direction that pushes further into contact.
+        expected = torch.full_like(engine._acceleration[:, 0], 0.5).tanh()
+        torch.testing.assert_close(owners[0].history[:, 0, 0, 1], expected)
+        test.assertEqual(engine.rejections.count_nonzero(), 0)
         test.assertGreater(engine.mjw_data.nefc.numpy().min(), 0)
         reaction = wp.to_torch(engine.mjw_data.qfrc_constraint)
         before = reaction.clone()

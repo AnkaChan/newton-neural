@@ -11,7 +11,9 @@ from pathlib import Path
 import newton
 import numpy as np
 import warp as wp
-from pilot import PilotSolver, Trainer, build_optimizer
+from pilot import Trainer, build_optimizer
+
+from newton_neural.nedo import SolverNeDOReduced
 
 START = [0.0, -0.4, 0.0, -2.0, 0.0, 1.6, 0.8, 0.005, 0.005]
 DT = 0.005
@@ -118,11 +120,12 @@ def run(args):
     factory = newton.solvers.SolverMuJoCo
     options = {}
     if args.train_updates or args.nedo_checkpoint:
-        factory = PilotSolver
+        factory = SolverNeDOReduced
         options = {
             "optimizer": build_optimizer(args.scale_scope, "clear", args.nedo_checkpoint, door=True),
-            "native_starts": bool(args.train_updates),
+            "use_cuda_graph": False,
             "neural_iterations": args.iterations,
+            "line_search": args.line_search,
         }
     engine = factory(
         model,
@@ -140,7 +143,8 @@ def run(args):
     if engine.mjw_model.nv != 10:
         raise ValueError("Expected the nine Franka coordinates and one door hinge")
     if args.train_updates:
-        engine.trainer = Trainer(engine.optimizer.weights, args.train_updates)
+        trainer = Trainer(engine.optimizer.weights, args.train_updates)
+        engine._experiment = trainer.run
     trace = []
     for i in range(steps):
         t = i * DT
@@ -174,7 +178,7 @@ def run(args):
             }
         )
     if args.train_updates:
-        engine.trainer.save(args.output.with_suffix(".pt"), engine)
+        trainer.save(args.output.with_suffix(".pt"), engine)
     return trace
 
 
@@ -186,10 +190,13 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--lever", type=float, choices=(0.25, 0.5, 0.75), default=0.5)
     parser.add_argument("--nedo-checkpoint", type=Path)
+    parser.add_argument("--line-search", action="store_true", help="Search along each NeDO direction")
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--train-updates", type=int, default=0)
     parser.add_argument("--scale-scope", choices=("world", "embodiment"), default="embodiment")
     args = parser.parse_args()
+    if args.line_search and not (args.train_updates or args.nedo_checkpoint):
+        parser.error("--line-search requires NeDO training or a NeDO checkpoint")
     if min(args.worlds, args.steps, args.iterations) < 1 or not 0 <= args.train_updates <= args.steps * args.iterations:
         parser.error("Choose positive counts and a training budget within the trace")
     if (

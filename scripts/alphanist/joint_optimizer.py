@@ -7,7 +7,7 @@ import math
 
 import torch
 import warp as wp
-from embodied import DirectOptimizer
+from embodied import BatchedOptimizer
 from torch import nn
 
 from newton_neural._src.nedo.network import NeDONetwork
@@ -19,7 +19,7 @@ _LEGACY_G2_REFERENCE = 1e-4 / _G2_TRAINING_DT**2
 _SLOTS = {"free": (0, 1, 2, 3, 4, 5), "ball": (3, 4, 5), "hinge": (3,), "slide": (0,)}
 
 
-class SharedJointOptimizer(DirectOptimizer):
+class SharedJointOptimizer(BatchedOptimizer):
     """Keep state per tree and share all trainable parameters across joints and worlds."""
 
     def __init__(
@@ -97,7 +97,6 @@ class SharedJointOptimizer(DirectOptimizer):
             "version": 7,
             "embodied": "joint",
             "layout": (inputs, width, 4 * width, width, 6),
-            "step_rule": "direct",
             "step_history": "carry",
             "scale_carry_ratio": 1e8,
             "log_rms": False,

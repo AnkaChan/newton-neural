@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 import warp as wp
-from fast_inference import FusedSolver, _coordinates
+from fast_inference import _coordinates
 from triton.language.extra.cuda import libdevice
 
 
@@ -386,14 +386,11 @@ class FrozenG2:
             enable_fp_fusion=False,
         )
 
-
-class FusedG2Solver(FusedSolver):
-    """Use the same direct iteration loop with the shared joint network and pyramidal rows."""
-
-    step_type = FrozenG2
-
-    def _refresh_iteration(self):
-        if self.mjw_model.is_sparse:
-            refresh_sparse(self)
+    def step(self, solver):
+        if solver.mjw_model.is_sparse:
+            refresh_sparse(solver)
         else:
-            self._refresh_constraints()
+            solver._refresh_constraints()
+        self.pack()
+        self.network()
+        self.apply()

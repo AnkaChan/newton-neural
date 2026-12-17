@@ -8,7 +8,7 @@ import contextlib
 import newton
 import torch
 import warp as wp
-from newton.solvers import SolverMuJoCo
+from newton.solvers import SolverBase, SolverMuJoCo
 
 from ..core.graph import GraphedWork
 from ..nedo.reduced import NeDOReduced
@@ -71,21 +71,35 @@ def _objective_value_gradient(
         cost[world] = total
 
 
-class SolverNeDOReduced(SolverMuJoCo):
+class SolverNeDOReduced(SolverBase):
     """Solve the MJWarp acceleration objective with one reduced optimizer per moving tree.
 
     Pass an explicit trained optimizer. Fresh direction heads give zero displacement.
     Uses CUDA, implicitfast and pyramidal rows. All trees share the physical warm start, constraint evaluation
-    and one native line search per world. The solver uses private MJWarp interfaces. The caller can capture the
+    and the step size selected for their world. By default the solver applies the full predicted step.
+    It uses private Newton and MJWarp interfaces. The caller can capture the
     step after warm-up. No numerical fallback runs during deployment.
 
     Args:
         model: Rigid Newton model with identical joint layouts across worlds.
         optimizer: Ordered collection of per-tree optimizers.
         neural_iterations: Fixed number of learned directions per substep.
+        line_search: Run one native line search per world for each learned direction.
+        inference_factory: Optional factory for fused direct updates. Called with the solver and bound
+            optimizer on the Warp stream. The returned object implements initialize(qpos) and step(solver).
         use_cuda_graph: Cache the learned iterations after warm-up. External capture also works when disabled.
         **kwargs: Options for Newton's SolverMuJoCo.
     """
+
+    use_mujoco_cpu = False
+    ObservableKind = SolverMuJoCo.ObservableKind
+    Observables = SolverMuJoCo.Observables
+    SUPPORTED_OBSERVABLES = SolverMuJoCo.SUPPORTED_OBSERVABLES
+
+    @classmethod
+    def register_custom_attributes(cls, builder):
+        """Register the MuJoCo attributes consumed by the physics backend."""
+        SolverMuJoCo.register_custom_attributes(builder)
 
     def __init__(
         self,
@@ -93,6 +107,8 @@ class SolverNeDOReduced(SolverMuJoCo):
         *,
         optimizer: NeDOReduced,
         neural_iterations: int = 10,
+        line_search: bool = False,
+        inference_factory=None,
         use_cuda_graph: bool = True,
         **kwargs,
     ) -> None:
@@ -104,14 +120,20 @@ class SolverNeDOReduced(SolverMuJoCo):
             raise ValueError("SolverNeDOReduced requires rigid bodies on CUDA")
         if neural_iterations < 1:
             raise ValueError("neural_iterations must be positive")
+        if line_search and inference_factory is not None:
+            raise ValueError("Frozen inference requires direct updates")
         kwargs.setdefault("integrator", "implicitfast")
         kwargs.setdefault("cone", "pyramidal")
         kwargs.setdefault("solver", "newton")
         kwargs.setdefault("use_mujoco_contacts", False)
-        super().__init__(model, **kwargs)
-        m, d = self.mjw_model, self.mjw_data
-        if self.use_mujoco_cpu or self._use_speculative_contacts:
+        super().__init__(model)
+        self._backend = SolverMuJoCo(model, **kwargs)
+        if self._backend.use_mujoco_cpu or self._backend._use_speculative_contacts:
             raise ValueError("Reduced NeDO requires ordinary MJWarp contacts")
+        self.mj_model = self._backend.mj_model
+        self.mjw_model = self._backend.mjw_model
+        self.mjw_data = self._backend.mjw_data
+        m, d = self.mjw_model, self.mjw_data
         if (
             m.opt.integrator != types.IntegratorType.IMPLICITFAST
             or m.opt.cone != types.ConeType.PYRAMIDAL
@@ -120,10 +142,17 @@ class SolverNeDOReduced(SolverMuJoCo):
             raise ValueError("Reduced NeDO requires implicitfast, pyramidal friction and Newton rows")
         if m.opt.enableflags or m.opt.noslip_iterations or m.nsensor or m.callback.control:
             raise ValueError("Enabled optional flags, sensors, callbacks and noslip are unsupported")
+        # Newton owns contact conversion, state import/export and observables. Its
+        # private MJWarp step is the only integration hook on this backend instance.
+        if not hasattr(self._backend, "_mujoco_warp_step"):
+            raise RuntimeError("Newton does not expose the MJWarp step required by reduced NeDO")
+        self._backend._mujoco_warp_step = self._mujoco_warp_step
+        self.line_search = line_search
         self.neural_iterations = neural_iterations
         self.use_cuda_graph = use_cuda_graph
         self._work = GraphedWork(self._solve, self.device, use_cuda_graph=use_cuda_graph)
         self.optimizer = optimizer
+        self._experiment = None
         self._native = solver
         self._forward = forward
         self._smooth = smooth
@@ -143,6 +172,8 @@ class SolverNeDOReduced(SolverMuJoCo):
                 self._context = solver._create_solver_context(m, d)
                 self._init_dof = solver._solve_init_dof(warm, m.is_sparse)
             optimizer.bind(self)
+            with torch.no_grad():
+                self._inference = inference_factory(self, optimizer) if inference_factory is not None else None
 
     @contextlib.contextmanager
     def _torch_on_warp_stream(self):
@@ -159,13 +190,29 @@ class SolverNeDOReduced(SolverMuJoCo):
             if fence:
                 caller.wait_stream(stream)
 
+    def observables(self, kinds, *, contacts=None, requires_grad=None):
+        """Allocate outputs on the backend that populates them during step."""
+        return self._backend.observables(kinds, contacts=contacts, requires_grad=requires_grad)
+
+    def notify_model_changed(self, flags):
+        """Synchronize model edits with MJWarp."""
+        self._backend.notify_model_changed(flags)
+
+    def update_contacts(self, contacts, state=None):
+        """Export contact forces from the latest solve."""
+        self._backend.update_contacts(contacts, state)
+
+    def get_max_contact_count(self):
+        """Return the size required for contact storage."""
+        return self._backend.get_max_contact_count()
+
     def step(self, state_in, state_out, control, contacts, dt, *, observables=None):
         with torch.no_grad(), self._torch_on_warp_stream():
-            super().step(state_in, state_out, control, contacts, dt, observables=observables)
+            self._backend.step(state_in, state_out, control, contacts, dt, observables=observables)
 
     def reset(self, state, world_mask=None, flags=None):
         with torch.no_grad(), self._torch_on_warp_stream():
-            super().reset(state, world_mask, flags)
+            self._backend.reset(state, world_mask, flags)
             self.optimizer.reset(world_mask)
 
     def _mujoco_warp_step(self):
@@ -174,7 +221,10 @@ class SolverNeDOReduced(SolverMuJoCo):
         self._forward.fwd_velocity(m, d)
         self._forward.fwd_actuation(m, d)
         self._forward.fwd_acceleration(m, d, factorize=True)
-        self._work.run()
+        if self._experiment is None:
+            self._work.run()
+        else:
+            self._experiment(self)
         if m.opt.run_rne_postconstraint:
             self._smooth.rne_postconstraint(m, d)
         self._forward.implicit(m, d)
@@ -251,39 +301,57 @@ class SolverNeDOReduced(SolverMuJoCo):
         return wp.to_torch(ctx.alpha)
 
     def _solve(self):
-        self._iterate(self.optimizer, self.rejections)
-
-    def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
-        self._start(optimizer)
-        dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
-        a = self._acceleration
-        g, cost = self._objective()
-        if observer:
-            observer(optimizer, 0, g, cost)
-        for iteration in range(1, self.neural_iterations + 1):
-            before = a.clone()
-            previous = g.clone()
-            old_cost = cost.clone()
-            training = trainer is not None and not trainer.complete
-            if training:
-                direction, logs = trainer.propose(self, previous, dt2)
-                a.copy_(before)
-                self._objective()
-            else:
-                direction, logs = optimizer(previous)
-            scale = logs.exp().index_select(1, optimizer.scale_groups)
-            p = direction * scale / dt2
-            bad = ~torch.isfinite(p.square().sum(-1)) | (scale <= 0).any(-1)
-            alpha = self._search(p.masked_fill(bad[:, None], 0.0))
-            g, cost = self._objective()
-            reject = bad | (cost > old_cost) | ~torch.isfinite(cost) | ~torch.isfinite(alpha)
-            a.copy_(torch.where(reject[:, None], before, a))
-            rejections.add_(reject)
-            optimizer.commit((a - before) * dt2 / scale, logs, reject)
-            # Restore reactions and row states after rollback, before integration or another proposal.
-            g, cost = self._objective()
-            if training:
-                trainer.accepted(a, before, cost, old_cost, g)
-            if observer:
-                observer(optimizer, iteration, g, cost)
+        frozen = self._inference
+        if frozen is not None:
+            self._start(frozen)
+            for _ in range(self.neural_iterations):
+                frozen.step(self)
+            # Fused steps refresh forces internally. Only the final state needs a scalar cost.
+            self._objective()
+        else:
+            self._start(self.optimizer)
+            dt2 = self._displacement_factor(self.optimizer)
+            self._objective()
+            for _ in range(self.neural_iterations):
+                self._advance(self.optimizer, self.rejections, dt2)
         self.mjw_data.solver_niter.fill_(self.neural_iterations)
+
+    def _displacement_factor(self, optimizer):
+        if optimizer.acceleration_scale:
+            return None
+        return wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
+
+    def _advance(self, optimizer, rejections, dt2):
+        # A search evaluates a trial before committing history and overwrites the residual buffer.
+        direction, logs = optimizer(self.last_residual.clone() if self.line_search else self.last_residual)
+        self._apply(optimizer, rejections, dt2, direction, logs)
+
+    def _apply(self, optimizer, rejections, dt2, direction, logs):
+        before = self._acceleration.clone()
+        scale = logs.exp().index_select(1, optimizer.scale_groups)
+        step = direction * scale
+        if dt2 is not None:
+            step = step / dt2
+        if not self.line_search:
+            self._acceleration.add_(step)
+            self._commit_direct(optimizer, dt2, before, scale, logs)
+            self._objective()
+            return
+
+        old_cost = self.last_cost.clone()
+        bad = ~torch.isfinite(step.square().sum(-1)) | (scale <= 0).any(-1)
+        alpha = self._search(step.masked_fill(bad[:, None], 0.0))
+        _, cost = self._objective()
+        reject = bad | (cost > old_cost) | ~torch.isfinite(cost) | ~torch.isfinite(alpha)
+        a = self._acceleration
+        a.copy_(torch.where(reject[:, None], before, a))
+        rejections.add_(reject)
+        applied = a - before
+        optimizer.commit((applied if dt2 is None else applied * dt2) / scale, logs, reject)
+        # Restore reactions and row states after rollback, before integration or another proposal.
+        self._objective()
+
+    def _commit_direct(self, optimizer, dt2, before, scale, logs):
+        # Record the realized change, including rounding in acceleration coordinates.
+        applied = self._acceleration - before
+        optimizer.commit_direct((applied if dt2 is None else applied * dt2) / scale, logs)

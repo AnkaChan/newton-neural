@@ -13,9 +13,10 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 import warp as wp
-from embodied import DirectSolver
 from joint_optimizer import SharedJointOptimizer
 from pilot import Trainer
+
+from newton_neural.nedo import SolverNeDOReduced
 
 
 def build(trees, checkpoint=None, **options):
@@ -250,7 +251,11 @@ class TestSharedJoint(unittest.TestCase):
         g = torch.ones(2, 2)
         cost = torch.ones(2, dtype=torch.float64)
         # No model timestep is available here. Both training and replay must operate in acceleration units.
-        solver = SimpleNamespace(
+        solver = object.__new__(SolverNeDOReduced)
+        vars(solver).update(
+            rejections=None,
+            line_search=False,
+            _inference=None,
             optimizer=net,
             _cost=wp.from_torch(cost),
             _acceleration=torch.zeros_like(g),
@@ -264,7 +269,10 @@ class TestSharedJoint(unittest.TestCase):
         for trainer in (None, Trainer(net.weights, 1)):
             solver._acceleration.zero_()
             net.reset()
-            DirectSolver._iterate(solver, net, None, trainer=trainer)
+            if trainer is None:
+                solver._solve()
+            else:
+                trainer._iterate(solver)
             # Hinge first (angular), then slide (linear).
             torch.testing.assert_close(solver._acceleration, torch.tensor([[1.5, 1.0]]).repeat(2, 1))
             torch.testing.assert_close(net.log, torch.tensor([[math.log(2), math.log(3)]]).repeat(2, 1))
