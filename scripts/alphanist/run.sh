@@ -13,8 +13,8 @@ for arg in "$@"; do
     case "$arg" in
         --check) options+=(--check-optimizer) ;;
         --plain) plain=true ;;
-        --acceleration-scale) options+=(--acceleration-scale) ;;
-        *) echo "Usage: bash scripts/alphanist/run.sh [--check] [--plain | --acceleration-scale]" >&2; exit 2 ;;
+        --acceleration-scale|--displacement-scale) options+=("$arg") ;;
+        *) echo "Usage: bash scripts/alphanist/run.sh [--check] [--plain | --displacement-scale | --acceleration-scale]" >&2; exit 2 ;;
     esac
 done
 if [[ ! -x "$lab/.venv/bin/python" ]]; then

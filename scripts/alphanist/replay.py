@@ -69,7 +69,6 @@ def replay_optimizer(args):
             args.nedo_checkpoint,
             width=args.latent_size,
             acceleration_scale=args.acceleration_scale,
-            convert_g2=convert_g2,
             scale_by=args.scale_scope,
             absolute_scale=args.absolute_scale,
             previous_scale=args.previous_scale,
@@ -144,7 +143,7 @@ units.add_argument(
     dest="acceleration_scale",
     action="store_false",
     default=None,
-    help="Reproduce legacy G2 training",
+    help="Use the original G2 displacement model for training or replay",
 )
 parser.add_argument("--absolute-scale", action="store_true", help="Predict log scales directly per embodiment")
 parser.add_argument(
@@ -175,8 +174,13 @@ if use_g2:
         or args.scale_scope != "embodiment"
     ):
         parser.error("Use --nedo-checkpoint for models other than the shared joint G2 demo.")
-    args.nedo_checkpoint = ROOT / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
-    g2_sha256 = "5ecbf139c4a7e0e70d237a9b655db65f79c9b65d9dbcc5aac9706f9a71981510"
+    weights = ROOT / "newton_neural/_src/nedo/weights"
+    if args.acceleration_scale is False:
+        args.nedo_checkpoint = weights / "alphanist_g2_v8_500k.pt"
+        g2_sha256 = "5ecbf139c4a7e0e70d237a9b655db65f79c9b65d9dbcc5aac9706f9a71981510"
+    else:
+        args.nedo_checkpoint = weights / "alphanist_g2_500k.pt"
+        g2_sha256 = "e2505b50f2577142f7edb0b27684075bd88d88551a02f532ddbf8393226fc374"
     if hashlib.sha256(args.nedo_checkpoint.read_bytes()).hexdigest() != g2_sha256:
         parser.error("The bundled G2 checkpoint failed its SHA-256 check")
     args.embodied = "joint"
@@ -188,7 +192,6 @@ if args.acceleration_scale is not None and not g2_model:
 if g2_model and args.train_updates and args.acceleration_scale is None:
     # Require acceleration units even when starting from a checkpoint.
     args.acceleration_scale = True
-convert_g2 = use_g2 and bool(args.acceleration_scale)
 if args.history is None:
     args.history = "clear"
 if args.iterations is None:
@@ -252,6 +255,9 @@ if args.check_optimizer:
     if not torch.cuda.is_available():
         raise SystemExit("The replay needs a CUDA GPU. Check the NVIDIA driver.")
     print(f"Loaded {args.nedo_checkpoint.name} with {type(net).__name__} at {args.iterations} iterations")
+    if isinstance(net, SharedJointOptimizer):
+        units = net.weights.metadata.get("scale_units", "displacement")
+        print(f"Joint checkpoint v{net.weights.metadata['version']} with {units} scales")
     print("GPU", torch.cuda.get_device_name(0))
     sys.exit(0)
 cfg, agent_cfg = resolve_task_config(args.task, "rsl_rl_cfg_entry_point", play_mode=True, overrides=overrides)
@@ -335,7 +341,7 @@ with launch_simulation(cfg, args):
                 if args.nedo_checkpoint
                 else None,
                 numerical_solver_fallback=False,
-                converted_g2=convert_g2,
+                converted_g2=False,
             )
             if args.embodied:
                 identity.update(

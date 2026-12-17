@@ -13,7 +13,7 @@
 
 ## Try the AlphaNIST reduced NeDO demo
 
-The demo uses the bundled G2 checkpoint by default. It runs 20 learned iterations per physical substep.
+The default G2 checkpoint predicts acceleration scales directly. It runs 20 learned iterations per physical substep.
 Use Linux with a CUDA 13 compatible NVIDIA driver, Git, Git LFS and uv.
 Setup downloads Isaac Lab, the scene and the robot policy. No training or OSMO account is needed.
 

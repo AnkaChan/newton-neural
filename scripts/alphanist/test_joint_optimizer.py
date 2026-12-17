@@ -180,9 +180,19 @@ class TestSharedJoint(unittest.TestCase):
                     build(trees, ckpt, scale_by="embodiment")
 
     @torch.no_grad()
+    def test_bundled_direct_weights(self):
+        path = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
+        net, _ = build([("free",)], path, scale_by="embodiment", absolute_scale=True, previous_scale=True)
+        self.assertEqual(net.weights.metadata["version"], 10)
+        self.assertTrue(net.direct_log_feedback)
+        self.assertTrue(net.acceleration_scale)
+        self.assertEqual(net.log.count_nonzero(), 0)
+        self.assertEqual(torch.load(path, map_location="cpu", weights_only=True)["updates"], 500000)
+
+    @torch.no_grad()
     def test_acceleration_conversion(self):
         trees = [("free",), ("hinge", "slide")]
-        ckpt = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
+        ckpt = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_v8_500k.pt"
         opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
         old, _ = build(trees, ckpt, **opts)
         self.assertFalse(old.acceleration_scale)

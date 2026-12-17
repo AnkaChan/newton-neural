@@ -17,21 +17,25 @@ Setup downloads the pinned public Isaac Lab checkout, the NIST assets and the ro
 To check the runtime, GPU and optimizer checkpoint without starting physics, run
 `bash scripts/alphanist/run.sh --check`.
 
-The default replay uses the [G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_500k.pt)
+The default replay uses the [version 10 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_500k.pt)
 trained for 500,000 updates. It runs 256 environments for 14 simulated seconds, with 20 iterations
 per physical substep. All joints share a 192-wide network. Each articulation has its own linear and
-angular step scales. The network reads the previous scales and predicts absolute log scales.
+angular step scales. The network reads the previous log scales and predicts absolute log acceleration scales.
 It carries history across substeps and applies direct updates without line search.
 
 Setup and replay verify the checkpoint SHA-256 before loading it. The robot policy is a separate
 file downloaded by setup. The first replay can take extra time to compile GPU kernels.
 Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
-`first_episode_successes` with `first_episode_completed`. G2 recorded **196 of 256** successful first
-episodes with seed 42 and **198 of 256** with seed 142. The simulation is nondeterministic.
+`first_episode_successes` with `first_episode_completed`. At 20 iterations and 5 ms per substep, the default
+checkpoint recorded **989 of 1,280** successful first episodes (77.27%) across five evaluation seeds
+(42, 142, 242, 342 and 442). The demo uses seed 42. The simulation is nondeterministic.
+
+To replay the [original G2 weights](../../newton_neural/_src/nedo/weights/alphanist_g2_v8_500k.pt)
+at the same iteration budget, run `bash scripts/alphanist/run.sh --displacement-scale`.
 
 To replay the previous [plain 96-wide checkpoint](../../newton_neural/_src/nedo/weights/alphanist_plain_96_500k.pt),
 run `bash scripts/alphanist/run.sh --plain`. It uses separate weights for five embodiments, clears
-history each substep and runs 30 iterations. Add `--check` to validate either model without simulation.
+history each substep and runs 30 iterations. Add `--check` to validate the selected model without simulation.
 
 When running `replay.py` directly, NeDO inference without `--nedo-checkpoint` selects G2.
 Use `--iterations` to change the budget. Training and custom checkpoints keep their explicit model settings.
@@ -331,10 +335,5 @@ and `--nedo-checkpoint` for replay. Replay reads units from the checkpoint.
 Version 9 retains its original centered base-10 feedback and carry bound for compatibility. To reproduce version 8
 displacement training or continue from version 8 weights, explicitly add `--displacement-scale`.
 
-The bundled G2 demo still replays its original version 8 weights by default. To test those weights
-in acceleration units, run `bash scripts/alphanist/run.sh --acceleration-scale`. Only this bundled
-checkpoint receives a one-time conversion. It trained at a 5 ms substep, so the loader adds
-`-2 ln(0.005)` to both scale decoder biases and converts the feedback and reset reference from
-`1e-4` to `4`. The conversion leaves the file unchanged. It preserves the update at 5 ms in exact
-arithmetic. Floating-point differences can accumulate over successive iterations. The native
-physics problem still depends on the timestep.
+The default G2 weights were trained from scratch in acceleration units. The demo loads them
+unchanged. The optional `--acceleration-scale` flag selects the same model as the default.

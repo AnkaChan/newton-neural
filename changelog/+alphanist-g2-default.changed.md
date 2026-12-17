@@ -1,1 +1,1 @@
-Use the bundled G2 shared joint checkpoint and 20 iterations by default for the AlphaNIST demo. Select the previous model with `--plain`.
+The AlphaNIST demo now defaults to the 500K G2 checkpoint trained in acceleration units. Use `--displacement-scale` for the original G2 or `--plain` for the plain model.
