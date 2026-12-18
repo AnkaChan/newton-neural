@@ -407,6 +407,37 @@ worker count and `updates` to get the fraction of local batches with multiple ac
 The count in `perturbed_starts` includes the full captured window even when the last window ends early.
 The demo checkpoint and inference loop are independent of this training option.
 
+### Add synthetic scenes to each mixed update
+
+Add `--synthetic-worlds 64` to the mixed training command above and choose a fresh output file.
+With 256 AlphaNIST worlds per GPU, each update then draws 80% of its worlds from AlphaNIST and
+20% from a synthetic scene when all worlds are active. The default is zero synthetic worlds.
+
+| Scene | Reduced DOFs | Randomized at each reset |
+|---|---:|---|
+| Pusher | 8 | Initial hinge angle and extension, drive targets, block position and lateral velocity |
+| Impact | 22 | Drop position and velocity, ball and hinge velocities, sphere velocity |
+
+The pusher uses a driven hinge and slide to move a loose block. The impact scene drops a
+floating three-link chain with a ball joint and a limited hinge onto a box near a moving sphere.
+The synthetic chain uses 0.004 kg·m² of armature inertia and 0.06 N·m·s/rad of passive damping on
+its ball and hinge joints. The original undamped chain developed unstable angular velocities in
+native impact rollouts at 5 ms. Both scenes use Newton collision detection, the native MJWarp
+objective and the AlphaNIST substep duration. The two scene families alternate every 12-substep window, starting with the pusher.
+Each keeps its own trajectory while the other runs. Each resets after 96 of its own substeps.
+A run of 190 updates covers both families once if all updates succeed.
+
+The scene layouts use distinct forward and backward passes with the same G2 parameters. The trainer
+divides the combined gradient sum by the total active world count across workers. It performs one
+weight update per mixed batch. Each scene keeps its own contacts, history, scales and iteration
+schedule. An invalid proposal in either source triggers the shared skip and recovery rule below.
+
+The run manifest reports `global_training_worlds` including the synthetic batch. The top-level
+iteration counts, cost changes, physical gradient norms and zero fractions describe AlphaNIST.
+The parameter gradient norm covers both sources. See `synthetic_scenes` for the active samples per
+iteration and native constraint counts for each family. Constraint counts cover all captured substeps,
+including the full final window. The extra scenes require GPU memory and simulation time.
+
 ### Shared joint training recovery
 
 During mixed-budget shadow training, all workers skip the optimizer and scheduler update

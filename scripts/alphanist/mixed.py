@@ -99,6 +99,8 @@ class MixedTrainer(Trainer):
         self.counts = torch.zeros(max(A8_BUDGETS) + 1, dtype=torch.long, device=device)
         self.samples = torch.zeros_like(self.counts)
         self.mixed = self.counts.new_zeros(())
+        self.scenes = ()
+        self.windows = 0
 
     def _iterate(self, solver):
         self.window.capture(self.buffered)
@@ -107,13 +109,26 @@ class MixedTrainer(Trainer):
             return
         self.buffered = 0
         window_start = len(self.metrics)
-        for frame, stage, budget in zip(*schedule(self.worlds, self.generator), strict=True):
+        scene = None
+        companion = None
+        if self.scenes:
+            scene = self.scenes[self.windows % len(self.scenes)]
+            scene.collect(self.synthetic_dt)
+            companion = scene.window.shadow
+            frames, stages, _ = schedule(scene.worlds, scene.schedule_generator)
+        self.windows += 1
+        ticks = zip(*schedule(self.worlds, self.generator), strict=True)
+        for tick, (frame, stage, budget) in enumerate(ticks):
             starting = stage == 1
             self.counts.scatter_add_(0, budget, starting.long())
             self.window.load(frame, starting)
             previous = len(self.metrics)
-            self.train_iteration(self.window.shadow, None)
+            if scene is not None:
+                scene.window.load(frames[tick], stages[tick] == 1)
+            self.train_iteration(self.window.shadow, None, companion)
             if len(self.metrics) > previous:
+                if scene is not None:
+                    scene.samples.scatter_add_(0, stages[tick], companion.optimizer.active.long())
                 active = solver.optimizer.active
                 self.samples.scatter_add_(0, stage, active.long())
                 self.mixed += (
@@ -129,9 +144,12 @@ class MixedTrainer(Trainer):
         if torch.distributed.is_initialized():
             torch.distributed.all_reduce(counts)
         budgets, samples, mixed = counts.split([len(self.counts), len(self.samples), 1])
-        return {
+        results = {
             "training_schedule": "mixed_per_substep",
             "training_budget_counts": budgets.tolist(),
             "active_samples_by_iteration": samples.tolist(),
             "mixed_rank_updates": mixed.item(),
         }
+        if self.scenes:
+            results["synthetic_scenes"] = {scene.name: scene.statistics() for scene in self.scenes}
+        return results

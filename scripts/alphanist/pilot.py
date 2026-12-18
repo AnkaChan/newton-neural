@@ -5,7 +5,7 @@
 
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import torch
 import warp as wp
@@ -98,6 +98,26 @@ class TargetPerturbation:
             torch.testing.assert_close(wp.to_torch(d.qfrc_smooth), smooth_force)
 
 
+@dataclass
+class Proposal:
+    """Hold one native trial until every contributing world and worker has voted."""
+
+    solver: object
+    direction: torch.Tensor
+    logs: torch.Tensor
+    gradient: torch.Tensor
+    change: torch.Tensor
+    before: torch.Tensor | None
+    invalid: torch.Tensor | None
+    diagnostics: tuple
+
+    def freeze_invalid(self):
+        opt = self.solver
+        opt.optimizer.freeze_invalid(self.invalid)
+        opt._acceleration.copy_(torch.where(opt.optimizer.frozen[:, None], self.before, opt._acceleration))
+        opt._objective()
+
+
 class Trainer:
     """One detached physical proposal per update. Differentiate the raw proposal before line search."""
 
@@ -158,12 +178,12 @@ class Trainer:
             self.train_iteration(solver, dt2)
         solver.mjw_data.solver_niter.fill_(limit)
 
-    def train_iteration(self, solver, dt2):
+    def train_iteration(self, solver, dt2, companion=None):
         """Train on one proposal and commit the realized step to each active world."""
         optimizer = solver.optimizer
         a = solver._acceleration
         before, prior = a.clone(), solver.last_cost.clone()
-        direction, logs = self.propose(solver, solver.last_residual.clone(), dt2)
+        direction, logs = self.propose(solver, solver.last_residual.clone(), dt2, companion)
         if solver.line_search:
             # The loss uses the full trial. Start the search at the original acceleration.
             a.copy_(before)
@@ -192,9 +212,9 @@ class Trainer:
             if getattr(optimizer, "frozen", None) is not None:
                 optimizer.active.logical_and_(~optimizer.frozen)
 
-    def propose(self, opt, features, dt2):
-        for optimizer in self.optimizers:
-            optimizer.zero_grad(set_to_none=True)
+    def _backward_proposal(self, opt, features, dt2, count):
+        """Accumulate this layout's normalized head gradients with a shared world denominator."""
+        before = None
         with torch.enable_grad():
             direction, logs = opt.optimizer(features)
             step = direction * logs.exp().index_select(1, opt.optimizer.scale_groups)
@@ -209,20 +229,12 @@ class Trainer:
         gradient, cost = opt._objective()
         # Use the native gradient for F(a) or for h² F(z/h²) in displacement coordinates.
         heads = (direction, logs)
-        count = len(features)
         if active is not None:
             gradient = torch.where(active[:, None], gradient, 0.0)
-            count = active.float().sum()
-            if torch.distributed.is_initialized():
-                # average_gradients takes the mean across ranks, including ranks with fewer active worlds.
-                torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.AVG)
         responses = torch.autograd.grad(step, heads, gradient, retain_graph=True)
         torch.autograd.backward(heads, [nn.functional.normalize(x, dim=1) / count for x in responses])
-        if torch.distributed.is_initialized():
-            average_gradients(opt.optimizer.weights)
+        invalid = None
         if self.joint and active is not None:
-            # Gradients are already averaged. Vote on local proposal failures as well.
-            norm = nn.utils.get_total_norm([p.grad for p in opt.optimizer.weights.parameters()])
             scale = logs.detach().exp()
             invalid = active & ~(
                 torch.isfinite(gradient).all(1)
@@ -233,6 +245,40 @@ class Trainer:
                 & torch.isfinite(responses[0]).all(1)
                 & torch.isfinite(responses[1]).all(1)
             )
+        return Proposal(
+            opt,
+            direction.detach(),
+            logs.detach(),
+            gradient,
+            cost - prior,
+            before,
+            invalid,
+            (features, delta, gradient, *responses),
+        )
+
+    def propose(self, opt, features, dt2, companion=None):
+        for optimizer in self.optimizers:
+            optimizer.zero_grad(set_to_none=True)
+        active = getattr(opt.optimizer, "active", None)
+        count = len(features)
+        if active is not None:
+            count = active.float().sum()
+            if companion is not None:
+                count += companion.optimizer.active.float().sum()
+            if torch.distributed.is_initialized():
+                # average_gradients takes the mean across ranks, including ranks with fewer active worlds.
+                torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.AVG)
+        primary = self._backward_proposal(opt, features, dt2, count)
+        trials = [primary]
+        if companion is not None:
+            trials.append(self._backward_proposal(companion, companion.last_residual.clone(), None, count))
+        if torch.distributed.is_initialized():
+            average_gradients(opt.optimizer.weights)
+        if self.joint and active is not None:
+            norm = nn.utils.get_total_norm([p.grad for p in opt.optimizer.weights.parameters()])
+            invalid = primary.invalid
+            if companion is not None:
+                invalid = torch.cat((invalid, trials[1].invalid))
             skip = invalid.any() | ~norm.isfinite() | (count == 0)
             if torch.distributed.is_initialized():
                 torch.distributed.all_reduce(skip, op=torch.distributed.ReduceOp.MAX)
@@ -249,23 +295,34 @@ class Trainer:
                         "parameter norm",
                         norm.item(),
                         "nonfinite inputs, steps, gradients, head derivatives",
-                        *(int((~x.isfinite()).sum()) for x in (features, delta, gradient, *responses)),
+                        *(int((~x.isfinite()).sum()) for trial in trials for x in trial.diagnostics),
                         flush=True,
                     )
-                opt.optimizer.freeze_invalid(invalid)
-                opt._acceleration.copy_(torch.where(opt.optimizer.frozen[:, None], before, opt._acceleration))
-                opt._objective()
-                return None, logs.detach()
+                for trial in trials:
+                    trial.freeze_invalid()
+                if companion is not None:
+                    self._commit_companion(trials[1])
+                return None, primary.logs
         else:
             norm = nn.utils.clip_grad_norm_(opt.optimizer.weights.parameters(), float("inf"), error_if_nonfinite=True)
         for optimizer, schedule in zip(self.optimizers, self.schedules, strict=True):
             optimizer.step()
             schedule.step()
+        if companion is not None:
+            self._commit_companion(trials[1])
         self.active = active
         self.metrics.append(
-            torch.stack((self.mean(cost - prior), self.mean(gradient.norm(dim=1, dtype=torch.float64)), norm)).tolist()
+            torch.stack(
+                (self.mean(primary.change), self.mean(primary.gradient.norm(dim=1, dtype=torch.float64)), norm)
+            ).tolist()
         )
-        return direction.detach(), logs.detach()
+        return primary.direction, primary.logs
+
+    @staticmethod
+    def _commit_companion(trial):
+        solver = trial.solver
+        scale = trial.logs.exp().index_select(1, solver.optimizer.scale_groups)
+        solver._commit_direct(solver.optimizer, None, trial.before, scale, trial.logs)
 
     def mean(self, values):
         if self.active is None:
