@@ -200,13 +200,24 @@ class TestSharedJoint(unittest.TestCase):
 
     @torch.no_grad()
     def test_bundled_direct_weights(self):
-        path = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
-        net, _ = build([("free",)], path, scale_by="embodiment", absolute_scale=True, previous_scale=True)
-        self.assertEqual(net.weights.metadata["version"], 10)
-        self.assertTrue(net.direct_log_feedback)
-        self.assertTrue(net.acceleration_scale)
-        self.assertEqual(net.log.count_nonzero(), 0)
-        self.assertEqual(torch.load(path, map_location="cpu", weights_only=True)["updates"], 500000)
+        weights = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights"
+        for name, width, hidden in (("alphanist_g2_128x192_500k.pt", 128, 192), ("alphanist_g2_500k.pt", 192, 768)):
+            with self.subTest(checkpoint=name):
+                path = weights / name
+                net, _ = build(
+                    [("free",)],
+                    path,
+                    width=width,
+                    mlp_width=hidden,
+                    scale_by="embodiment",
+                    absolute_scale=True,
+                    previous_scale=True,
+                )
+                self.assertEqual(net.weights.metadata["version"], 10)
+                self.assertTrue(net.direct_log_feedback)
+                self.assertTrue(net.acceleration_scale)
+                self.assertEqual(net.log.count_nonzero(), 0)
+                self.assertEqual(torch.load(path, map_location="cpu", weights_only=True)["updates"], 500000)
 
     @torch.no_grad()
     def test_acceleration_conversion(self):

@@ -141,8 +141,16 @@ parser.add_argument(
     "--check-optimizer", action="store_true", help="Check the replay weights and GPU without simulation"
 )
 parser.add_argument("--scale-scope", choices=["world", "embodiment"], default="embodiment")
-parser.add_argument("--latent-size", type=int, help="Latent width (default 192 for joint, 96 otherwise)")
-parser.add_argument("--mlp-width", type=int, help="Joint block MLP inner width (default 4 times latent width)")
+parser.add_argument(
+    "--latent-size",
+    type=int,
+    help="Latent width (128 for the direct G2 demo, 192 for other joint models, 96 otherwise)",
+)
+parser.add_argument(
+    "--mlp-width",
+    type=int,
+    help="Joint block MLP inner width (192 for the direct G2 demo, otherwise 4 times latent width)",
+)
 parser.add_argument("--line-search", action="store_true", help="Search along each predicted NeDO direction")
 parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
@@ -203,8 +211,11 @@ if use_g2:
         args.nedo_checkpoint = weights / "alphanist_g2_v8_500k.pt"
         g2_sha256 = "5ecbf139c4a7e0e70d237a9b655db65f79c9b65d9dbcc5aac9706f9a71981510"
     else:
-        args.nedo_checkpoint = weights / "alphanist_g2_500k.pt"
-        g2_sha256 = "e2505b50f2577142f7edb0b27684075bd88d88551a02f532ddbf8393226fc374"
+        args.nedo_checkpoint = weights / "alphanist_g2_128x192_500k.pt"
+        g2_sha256 = "50d4a90ca7b1e3decaed12cd23193cfbee3ce16b4d27368d270573e891283c54"
+        if args.latent_size not in (None, 128) or args.mlp_width not in (None, 192):
+            parser.error("The bundled direct G2 uses 128x192. Specify --nedo-checkpoint for other widths.")
+        args.latent_size, args.mlp_width = 128, 192
     if hashlib.sha256(args.nedo_checkpoint.read_bytes()).hexdigest() != g2_sha256:
         parser.error("The bundled G2 checkpoint failed its SHA-256 check")
     args.embodied = "joint"

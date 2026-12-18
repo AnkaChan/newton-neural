@@ -1,1 +1,1 @@
-The AlphaNIST demo now defaults to the 500K G2 checkpoint trained in acceleration units. Use `--displacement-scale` for the original G2 or `--plain` for the plain model.
+The AlphaNIST demo now defaults to the 500K G2 checkpoint with 128 latent features, a 192-wide MLP and 20 direct iterations per substep. The previous 192 × 768 checkpoint remains available. Use `--displacement-scale` for the original G2 or `--plain` for the plain model.

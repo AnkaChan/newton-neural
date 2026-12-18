@@ -26,8 +26,8 @@ def build(batch, precision, layout=None):
     finger = '<body><joint type="slide"/><geom type="sphere" size=".05"/></body>'
     bodies = free * 2 + link * 7 + finger * 2 + "</body>" * 7 + free * 2
     mj = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{bodies}</worldbody></mujoco>")
-    checkpoint = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
-    width, hidden = layout or (192, 768)
+    checkpoint = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt"
+    width, hidden = layout or (128, 192)
     net = SharedJointOptimizer(
         trees,
         checkpoint if layout is None else None,
@@ -142,7 +142,7 @@ class TestFrozenG2(unittest.TestCase):
         wp.init()
         with torch.random.fork_rng(devices=[0]):
             torch.cuda.manual_seed(42)
-            for layout in ((192, 384), (192, 192), (128, 192), (96, 192)):
+            for layout in ((192, 768), (192, 384), (192, 192), (128, 192), (96, 192)):
                 for precision, tolerance in (("fp32", 1e-4), ("fp16", 0.003)):
                     with self.subTest(layout=layout, precision=precision):
                         step = build(17, precision, layout)

@@ -17,18 +17,28 @@ Setup downloads the pinned public Isaac Lab checkout, the NIST assets and the ro
 To check the runtime, GPU and optimizer checkpoint without starting physics, run
 `bash scripts/alphanist/run.sh --check`.
 
-The default replay uses the [version 10 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_500k.pt)
+The default replay uses the [128 × 192 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt)
 trained for 500,000 updates. It runs 256 environments for 14 simulated seconds, with 20 iterations
-per physical substep. All joints share a 192-wide network. Each articulation has its own linear and
-angular step scales. The network reads the previous log scales and predicts absolute log acceleration scales.
+per physical substep. All joints share a version 10 network with 128 latent features and a 192-wide
+MLP hidden layer. Each articulation has its own linear and angular step scales.
+The network reads the previous log scales and predicts absolute log acceleration scales.
 It carries history across substeps and applies direct updates without line search.
 
 Setup and replay verify the checkpoint SHA-256 before loading it. The robot policy is a separate
 file downloaded by setup. The first replay can take extra time to compile GPU kernels.
 Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
-`first_episode_successes` with `first_episode_completed`. At 20 iterations and 5 ms per substep, the default
-checkpoint recorded **989 of 1,280** successful first episodes (77.27%) across five evaluation seeds
+`first_episode_successes` with `first_episode_completed`. At 20 iterations and 5 ms per substep, the FP32
+width study recorded **988 of 1,280** successful first episodes (77.19%) across five evaluation seeds
 (42, 142, 242, 342 and 442). The demo uses seed 42. The simulation is nondeterministic.
+
+The [previous 192 × 768 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_500k.pt)
+is still available. To use it with `replay.py`, add these options from the repository root.
+
+```bash
+--nedo-checkpoint "$PWD/newton_neural/_src/nedo/weights/alphanist_g2_500k.pt" \
+  --embodied joint --latent-size 192 --mlp-width 768 --history carry --scale-scope embodiment \
+  --absolute-scale --previous-scale --acceleration-scale --iterations 20
+```
 
 To replay the [original G2 weights](../../newton_neural/_src/nedo/weights/alphanist_g2_v8_500k.pt)
 at the same iteration budget, run `bash scripts/alphanist/run.sh --displacement-scale`.
@@ -51,7 +61,7 @@ bash scripts/alphanist/run.sh --benchmark
 bash scripts/alphanist/run.sh --fast-inference --benchmark
 ```
 
-The third command uses the same version 10 weights, joint graph, 192-wide network, feedback,
+The third command uses the same version 10 weights, joint graph, 128 × 192 network, feedback,
 20 iterations and 5 ms substeps. It uses FP16 for the large matrix products with FP32 accumulation.
 Physics, history, gradient normalization, residual connections and the last layer of each head use FP32.
 The fused path computes the intermediate sparse forces directly. It runs the native constraint
@@ -64,7 +74,13 @@ one 40 ms policy action across 256 environments. The field `benchmark.rollout_ba
 includes policy inference, environment work and resets. The benchmark warms up for 10 actions after
 the 14-second evaluation and measures the next 100. Compilation and graph capture are excluded.
 
-### L40 results
+### L40 results for the 128 × 192 demo
+
+At 20 iterations, the seed 42 benchmark measured 15.62 ms for physics and 28.01 ms for a full
+batch action with fused inference. The corresponding FP32 times were 50.41 ms and 63.20 ms.
+The fused five-seed sweep recorded 979 successful first episodes out of 1,280.
+
+### Earlier L40 results for the 192 × 768 checkpoint
 
 Each run used one NVIDIA L40 with the pinned runtime. The times below are the medians of the five
 per-seed medians. First-episode counts cover seeds 42, 142, 242, 342 and 442. To change the seed,
@@ -369,10 +385,10 @@ valid proposals. Inference has no skip, clamp or fallback added by this training
 ### Direct acceleration scales for G2
 
 New G2 training runs predict absolute linear and angular acceleration scales in m/s² and rad/s²
-from the first update. Use the usual training options with the following model flags.
+from the first update. Use these model flags to train the demo architecture.
 
 ```bash
---embodied joint --latent-size 192 --history carry --scale-scope embodiment --absolute-scale --previous-scale
+--embodied joint --latent-size 128 --mlp-width 192 --history carry --scale-scope embodiment --absolute-scale --previous-scale
 ```
 
 The last scale layer starts with zero weights and biases. Reset sets both log scales to zero.
@@ -395,8 +411,8 @@ unchanged. The optional `--acceleration-scale` flag selects the same model as th
 For shared joints, `--latent-size` sets the width of the encoder, residual stream and head inputs.
 Use `--mlp-width` to change only the inner layer of the graph block. For example,
 `--latent-size 192 --mlp-width 192` keeps the standard latent width and narrows the inner layer
-from 768 to 192. The default inner width is four times the latent width. Use the same two
-widths during training and replay. The checkpoint layout records both widths.
+from 768 to 192. For training and custom checkpoints, omitting `--mlp-width` selects four times the latent
+width. Use the same two widths during training and replay. The checkpoint layout records both widths.
 
 For a custom version 10 checkpoint, set the following replay options. Substitute the weights path
 and the two widths used in training.
@@ -408,4 +424,4 @@ and the two widths used in training.
 ```
 
 The fused FP16 path requires both widths to be multiples of 32. The 96-wide model has a partial
-64-column output tile. The kernel masks unused columns. The default bundled model remains 192 × 768.
+64-column output tile. The kernel masks unused columns. The bundled direct G2 uses 128 × 192.
