@@ -56,6 +56,7 @@ from isaaclab_newton.physics.newton_solver import solver_kwargs
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
 from joint_optimizer import SharedJointOptimizer
+from mixed import MixedTrainer
 from owner_training import check_replicas
 from pilot import PairedAudit, TargetPerturbation, Trainer, build_optimizer, native_solve
 from rsl_rl.runners import OnPolicyRunner
@@ -182,7 +183,11 @@ parser.add_argument(
     "--previous-scale", action="store_true", help="Append each owner's incoming linear and angular log scales"
 )
 parser.add_argument("--log-rms", action="store_true", help="Append the current linear and angular log RMS per owner")
-parser.add_argument("--a8-budgets", action="store_true", help="Draw one training budget per world at reset")
+budgets = parser.add_mutually_exclusive_group()
+budgets.add_argument(
+    "--mixed-iterations", action="store_true", help="Shuffle A8 budgets per world over 12 native substeps"
+)
+budgets.add_argument("--a8-budgets", action="store_true", help="Draw one training budget per world at reset")
 parser.add_argument("--history", choices=["clear", "carry", "keep_scale"])
 parser.add_argument("--duration-s", type=float, default=14)
 parser.add_argument("--task", default="IsaacContrib-Factory-Variant-Franka")
@@ -241,6 +246,15 @@ if (args.absolute_scale or args.log_rms or args.previous_scale) and (
     args.history != "carry" or args.embodied not in ("plain", "joint")
 ):
     parser.error("Scale and RMS options require carry history with plain or joint weights")
+if args.mixed_iterations and (
+    not g2_model
+    or not args.acceleration_scale
+    or args.train_rollout != "native"
+    or args.line_search
+    or not args.train_updates
+    or args.iterations != max(A8_BUDGETS)
+):
+    parser.error("--mixed-iterations requires native G2 acceleration training with --iterations 30 and no line search")
 if args.a8_budgets and (
     not args.embodied or args.history != "carry" or not args.train_updates or args.iterations != max(A8_BUDGETS)
 ):
@@ -454,12 +468,19 @@ with launch_simulation(cfg, args):
                 perturbation = (
                     TargetPerturbation(opt, args.perturb_target_rad, args.seed) if args.perturb_target_rad else None
                 )
-                trainer = Trainer(
+                trainer_type = MixedTrainer if args.mixed_iterations else Trainer
+                trainer = trainer_type(
                     opt.optimizer.weights,
                     args.train_updates,
                     native_starts=args.train_rollout == "native",
                     perturbation=perturbation,
                 )
+                if args.mixed_iterations:
+                    trainer.setup(opt, args.seed + 100000)
+                    identity["mixed_source_sha256"] = hashlib.sha256(
+                        Path(__file__).with_name("mixed.py").read_bytes()
+                    ).hexdigest()
+                    identity["training_budgets"] = A8_BUDGETS
                 opt._experiment = trainer.run
                 obs = env.get_observations()
                 steps = 0
@@ -469,10 +490,13 @@ with launch_simulation(cfg, args):
                         if not torch.isfinite(actions).all():
                             raise RuntimeError("Training policy returned a nonfinite action")
                         previous = len(trainer.metrics)
+                        buffered = trainer.buffered if args.mixed_iterations else 0
                         obs, _, dones, _ = env.step(actions)
                         policy.reset(dones)
                         steps += 1
                         if len(trainer.metrics) == previous:
+                            if args.mixed_iterations and trainer.buffered > buffered:
+                                continue
                             raise RuntimeError("No online updates during a policy action")
                         if args.embodied and not joint and steps == 1:
                             props = opt.optimizer.features[[0, 1, 3, 4], :, 42:52]
@@ -489,6 +513,8 @@ with launch_simulation(cfg, args):
                                 trainer.metrics[-1],
                                 flush=True,
                             )
+                if args.mixed_iterations:
+                    identity.update(trainer.statistics())
                 if args.a8_budgets:
                     counts = opt.optimizer.budget_counts
                     if workers > 1:

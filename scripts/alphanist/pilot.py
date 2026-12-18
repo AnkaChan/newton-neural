@@ -155,20 +155,25 @@ class Trainer:
                 solver._advance(optimizer, solver.rejections, dt2)
                 continue
             self.begin_iteration(optimizer, iteration)
-            a = solver._acceleration
-            before, prior = a.clone(), solver.last_cost.clone()
-            direction, logs = self.propose(solver, solver.last_residual.clone(), dt2)
-            if solver.line_search:
-                # The loss uses the full trial. Start the search at the original acceleration.
-                a.copy_(before)
-                solver._objective()
-                solver._apply(optimizer, solver.rejections, dt2, direction, logs)
-            else:
-                scale = logs.exp().index_select(1, optimizer.scale_groups)
-                solver._commit_direct(optimizer, dt2, before, scale, logs)
-            if direction is not None:
-                self.accepted(a, before, solver.last_cost, prior, solver.last_residual)
+            self.train_iteration(solver, dt2)
         solver.mjw_data.solver_niter.fill_(limit)
+
+    def train_iteration(self, solver, dt2):
+        """Train on one proposal and commit the realized step to each active world."""
+        optimizer = solver.optimizer
+        a = solver._acceleration
+        before, prior = a.clone(), solver.last_cost.clone()
+        direction, logs = self.propose(solver, solver.last_residual.clone(), dt2)
+        if solver.line_search:
+            # The loss uses the full trial. Start the search at the original acceleration.
+            a.copy_(before)
+            solver._objective()
+            solver._apply(optimizer, solver.rejections, dt2, direction, logs)
+        else:
+            scale = logs.exp().index_select(1, optimizer.scale_groups)
+            solver._commit_direct(optimizer, dt2, before, scale, logs)
+        if direction is not None:
+            self.accepted(a, before, solver.last_cost, prior, solver.last_residual)
 
     def iteration_limit(self, solver):
         budgets = getattr(solver.optimizer, "budgets", None)

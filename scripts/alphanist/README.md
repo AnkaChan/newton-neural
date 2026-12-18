@@ -372,6 +372,41 @@ feedback arms use the same fixed input normalization and carry bound. The absolu
 the previous scale to its output. Version 6 identifies the absolute model with feedback. Version 7
 identifies the world-scale joint model. Log RMS remains a separate input option.
 
+### Mix solver iterations within a training update
+
+For direct G2 v10 training, use `--mixed-iterations` in place of `--a8-budgets`.
+For example, this short run processes two full windows with 256 worlds per GPU.
+
+```bash
+lab="$PWD/scripts/alphanist/runtime/IsaacLab"
+PYTHONPATH="$PWD:$PWD/scripts/alphanist" uv run --no-project -- "$lab/.venv/bin/python" \
+    scripts/alphanist/replay.py --isaaclab "$lab" --solver nedo --comparison pipelines \
+    --num_envs 256 --seed 43 --embodied joint --latent-size 128 --mlp-width 192 \
+    --scale-scope embodiment --history carry --absolute-scale --previous-scale --acceleration-scale \
+    --iterations 30 --mixed-iterations --train-rollout native --train-updates 190 \
+    --perturb-target-rad 0.001 --benchmark-steps 0 --output scripts/alphanist/results/mixed.json \
+    presets=newton_mjwarp env.sim.physics.num_substeps=2 visualizer=none
+```
+
+The native policy rollout advances all worlds together. The trainer buffers 12 consecutive MJWarp
+problems per world on the GPU. Each world takes its own permutation of the budgets
+`1, 1, 2, 2, 4, 5, 5, 5, 10, 10, 20, 30`. A world starts its next problem as soon as it finishes
+its current budget. Each window has 95 proposed updates. The first update starts all worlds at
+iteration 1. Later updates can combine several iteration indices. Training stops at the requested
+number of accepted weight updates, even partway through a window.
+
+Each world keeps its physical order, warm starts, previous scales and step history. Episode resets
+take effect at the corresponding buffered substep. This requires extra GPU memory for the assembled
+problems, including the constraint Jacobians. It changes the budget draw from once per episode to
+once per substep and changes the relative weight of early and late iterations in the loss.
+Compare both active sample counts and wall time at a fixed update count.
+
+In the JSON output, `active_samples_by_iteration[k]` counts active worlds at iteration `k` across
+all accepted updates and ranks. Index zero is unused. Divide `mixed_rank_updates` by the product of
+worker count and `updates` to get the fraction of local batches with multiple active iteration indices.
+The count in `perturbed_starts` includes the full captured window even when the last window ends early.
+The demo checkpoint and inference loop are independent of this training option.
+
 ### Shared joint training recovery
 
 During mixed-budget shadow training, all workers skip the optimizer and scheduler update

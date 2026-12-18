@@ -91,6 +91,7 @@ class SharedJointOptimizer(BatchedOptimizer):
                 encoder = self.weights.input_encoder[0]
                 encoder.weight = nn.Parameter(nn.functional.pad(encoder.weight.detach(), (0, inputs - 48)))
                 encoder.in_features = self.weights.input_size = inputs
+        self.pending_resets = None
         self.frozen = None
         self.budgets = None
         self.active = None
@@ -185,6 +186,16 @@ class SharedJointOptimizer(BatchedOptimizer):
         super().sample_budgets(seed)
 
     def reset(self, world_mask=None):
+        if self.pending_resets is None:
+            self.reset_now(world_mask)
+        elif world_mask is None or not len(world_mask):
+            self.pending_resets.fill_(True)
+        else:
+            mask = world_mask if torch.is_tensor(world_mask) else wp.to_torch(world_mask)
+            self.pending_resets.logical_or_(mask[: len(self.log)].bool())
+
+    def reset_now(self, world_mask):
+        """Apply an episode reset when the trainer reaches the corresponding physical substep."""
         super().reset(world_mask)
         if self.frozen is not None:
             if world_mask is None or not len(world_mask):
