@@ -211,8 +211,8 @@ if use_g2:
         args.nedo_checkpoint = weights / "alphanist_g2_v8_500k.pt"
         g2_sha256 = "5ecbf139c4a7e0e70d237a9b655db65f79c9b65d9dbcc5aac9706f9a71981510"
     else:
-        args.nedo_checkpoint = weights / "alphanist_g2_128x192_500k.pt"
-        g2_sha256 = "50d4a90ca7b1e3decaed12cd23193cfbee3ce16b4d27368d270573e891283c54"
+        args.nedo_checkpoint = weights / "alphanist_g2_128x192_expanded_500k.pt"
+        g2_sha256 = "61595abdc2abca1e2f51860843a12ee0e10817e2216ee26eece7bf0a5163c6f9"
         if args.latent_size not in (None, 128) or args.mlp_width not in (None, 192):
             parser.error("The bundled direct G2 uses 128x192. Specify --nedo-checkpoint for other widths.")
         args.latent_size, args.mlp_width = 128, 192

@@ -26,7 +26,9 @@ def build(batch, precision, layout=None):
     finger = '<body><joint type="slide"/><geom type="sphere" size=".05"/></body>'
     bodies = free * 2 + link * 7 + finger * 2 + "</body>" * 7 + free * 2
     mj = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{bodies}</worldbody></mujoco>")
-    checkpoint = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt"
+    checkpoint = (
+        Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_128x192_expanded_500k.pt"
+    )
     width, hidden = layout or (128, 192)
     net = SharedJointOptimizer(
         trees,

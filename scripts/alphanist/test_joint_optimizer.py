@@ -201,7 +201,11 @@ class TestSharedJoint(unittest.TestCase):
     @torch.no_grad()
     def test_bundled_direct_weights(self):
         weights = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights"
-        for name, width, hidden in (("alphanist_g2_128x192_500k.pt", 128, 192), ("alphanist_g2_500k.pt", 192, 768)):
+        for name, width, hidden in (
+            ("alphanist_g2_128x192_expanded_500k.pt", 128, 192),
+            ("alphanist_g2_128x192_500k.pt", 128, 192),
+            ("alphanist_g2_500k.pt", 192, 768),
+        ):
             with self.subTest(checkpoint=name):
                 path = weights / name
                 net, _ = build(

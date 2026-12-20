@@ -17,8 +17,11 @@ Setup downloads the pinned public Isaac Lab checkout, the NIST assets and the ro
 To check the runtime, GPU and optimizer checkpoint without starting physics, run
 `bash scripts/alphanist/run.sh --check`.
 
-The default replay uses the [128 × 192 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt)
-trained for 500,000 updates. It runs 256 environments for 14 simulated seconds, with 20 iterations
+The default replay uses the [128 × 192 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_expanded_500k.pt)
+trained for 500,000 updates on the expanded dataset. Training combined AlphaNIST with Newton
+asset scenes, insertion tasks and synthetic scenes.
+
+The demo runs 256 environments for 14 simulated seconds, with 20 iterations
 per physical substep. All joints share a version 10 network with 128 latent features and a 192-wide
 MLP hidden layer. Each articulation has its own linear and angular step scales.
 The network reads the previous log scales and predicts absolute log acceleration scales.
@@ -28,8 +31,18 @@ Setup and replay verify the checkpoint SHA-256 before loading it. The robot poli
 file downloaded by setup. The first replay can take extra time to compile GPU kernels.
 Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
 `first_episode_successes` with `first_episode_completed`. At 20 iterations and 5 ms per substep, the FP32
-width study recorded **988 of 1,280** successful first episodes (77.19%) across five evaluation seeds
+evaluation of the expanded checkpoint recorded **968 of 1,280** successful first episodes (75.63%) across five seeds
 (42, 142, 242, 342 and 442). The demo uses seed 42. The simulation is nondeterministic.
+
+The [original 128 × 192 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt)
+recorded 988 of 1,280 successful first episodes (77.19%) in the earlier FP32 width study.
+To reproduce that configuration, add these options to `replay.py` from the repository root.
+
+```bash
+--nedo-checkpoint "$PWD/newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt" \
+  --embodied joint --latent-size 128 --mlp-width 192 --history carry --scale-scope embodiment \
+  --absolute-scale --previous-scale --acceleration-scale --iterations 20
+```
 
 The [previous 192 × 768 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_500k.pt)
 is still available. To use it with `replay.py`, add these options from the repository root.
@@ -74,7 +87,7 @@ one 40 ms policy action across 256 environments. The field `benchmark.rollout_ba
 includes policy inference, environment work and resets. The benchmark warms up for 10 actions after
 the 14-second evaluation and measures the next 100. Compilation and graph capture are excluded.
 
-### L40 results for the 128 × 192 demo
+### Earlier L40 results for the original 128 × 192 checkpoint
 
 At 20 iterations, the seed 42 benchmark measured 15.62 ms for physics and 28.01 ms for a full
 batch action with fused inference. The corresponding FP32 times were 50.41 ms and 63.20 ms.
