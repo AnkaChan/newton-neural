@@ -99,6 +99,7 @@ class MixedTrainer(Trainer):
         self.counts = torch.zeros(max(A8_BUDGETS) + 1, dtype=torch.long, device=device)
         self.samples = torch.zeros_like(self.counts)
         self.mixed = self.counts.new_zeros(())
+        self.assets = None
         self.scenes = ()
         self.windows = 0
 
@@ -112,7 +113,12 @@ class MixedTrainer(Trainer):
         scene = None
         companion = None
         if self.scenes:
-            scene = self.scenes[self.windows % len(self.scenes)]
+            if self.assets is None:
+                scene = self.scenes[self.windows % len(self.scenes)]
+            elif self.windows % 4 == 0:
+                scene = self.scenes[(self.windows // 4) % len(self.scenes)]
+            else:
+                scene = self.assets.select(self.windows)
             scene.collect(self.synthetic_dt)
             companion = scene.window.shadow
             frames, stages, _ = schedule(scene.worlds, scene.schedule_generator)
@@ -152,4 +158,6 @@ class MixedTrainer(Trainer):
         }
         if self.scenes:
             results["synthetic_scenes"] = {scene.name: scene.statistics() for scene in self.scenes}
+        if self.assets is not None:
+            results["asset_scenes"] = self.assets.statistics()
         return results

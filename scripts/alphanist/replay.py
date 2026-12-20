@@ -186,6 +186,9 @@ parser.add_argument("--log-rms", action="store_true", help="Append the current l
 parser.add_argument(
     "--synthetic-worlds", type=int, default=0, help="Extra synthetic worlds per mixed update on each GPU"
 )
+parser.add_argument(
+    "--asset-bank", type=Path, help="Rotate Newton and HammerInsertion sequences into the synthetic batch"
+)
 budgets = parser.add_mutually_exclusive_group()
 budgets.add_argument(
     "--mixed-iterations", action="store_true", help="Shuffle A8 budgets per world over 12 native substeps"
@@ -249,6 +252,8 @@ if (args.absolute_scale or args.log_rms or args.previous_scale) and (
     args.history != "carry" or args.embodied not in ("plain", "joint")
 ):
     parser.error("Scale and RMS options require carry history with plain or joint weights")
+if args.asset_bank and not 1 <= args.synthetic_worlds <= 128:
+    parser.error("--asset-bank requires 1 to 128 synthetic worlds and --mixed-iterations")
 if args.synthetic_worlds < 0 or (args.synthetic_worlds and not args.mixed_iterations):
     parser.error("--synthetic-worlds requires a nonnegative world count and --mixed-iterations")
 if args.mixed_iterations and (
@@ -501,6 +506,24 @@ with launch_simulation(cfg, args):
                         Path(__file__).with_name("synthetic.py").read_bytes()
                     ).hexdigest()
                     identity["global_training_worlds"] = (args.num_envs + args.synthetic_worlds) * workers
+                if args.asset_bank:
+                    from asset_replay import AssetPool
+
+                    trainer.assets = AssetPool(
+                        args.asset_bank,
+                        args.synthetic_worlds,
+                        opt.optimizer.weights,
+                        args.seed + 600000,
+                        opt.device,
+                        rank,
+                        workers,
+                    )
+                    identity["asset_manifest_sha256"] = hashlib.sha256(
+                        (args.asset_bank / "manifest.json").read_bytes()
+                    ).hexdigest()
+                    identity["asset_source_sha256"] = hashlib.sha256(
+                        Path(__file__).with_name("asset_replay.py").read_bytes()
+                    ).hexdigest()
                 opt._experiment = trainer.run
                 obs = env.get_observations()
                 steps = 0

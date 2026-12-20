@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Test the asset schedule and the packing of variable-length native constraints."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import torch
+import warp as wp
+from asset_replay import AssetPool, RecordedWindow
+from mixed import NativeWindow
+
+
+class TestAssetReplay(unittest.TestCase):
+    def test_schedule(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            names = [str(i) for i in range(67)]
+            manifest = {"length": 12, "timestep": 0.005, "files": dict.fromkeys([*names, "hammer"], "bad")}
+            (directory / "manifest.json").write_text(json.dumps(manifest))
+            pools = [AssetPool(directory, 128, None, i, wp.get_device("cpu"), i, 8) for i in range(8)]
+            for t in range(0, 136, 4):
+                self.assertEqual({p.select(t + 1).name for p in pools}, {"hammer"})
+                self.assertEqual(len({p.select(t + 2).name for p in pools}), 8)
+            for p in pools:
+                self.assertEqual({p.select(i).name for i in range(136) if i % 4 >= 2}, set(names))
+            (directory / "hammer.npz").write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "Unexpected training data"):
+                pools[0].select(1).collect(0.005)
+
+    def test_rows(self):
+        wp.init()
+        counts = np.tile(np.array([2, 0, 1], np.int32), 8)
+        arrays = {"nefc": counts, "ne": counts * 0, "nf": counts * 0}
+        for key in ("M", "qpos", "qacc_warmstart", "qacc_smooth", "qfrc_smooth"):
+            arrays[key] = np.zeros((24, 1), np.float32)
+        d = SimpleNamespace(nworld=2, efc=SimpleNamespace())
+        for key, value in arrays.items():
+            setattr(d, key, wp.from_torch(torch.zeros_like(torch.from_numpy(value[:2]))))
+        for key in ("type", "D", "aref", "frictionloss", "J"):
+            arrays[key] = np.arange(24, dtype=np.float32)
+            if key == "J":
+                arrays[key] = arrays[key][:, None]
+            setattr(d.efc, key, wp.zeros((2, 2, 1) if key == "J" else (2, 2), device="cpu"))
+        problem = SimpleNamespace(
+            mjw_data=d, mjw_model=SimpleNamespace(is_sparse=False), _acceleration=torch.empty(2, 1)
+        )
+        window = RecordedWindow(problem, arrays, np.array([1, 0]))
+        with patch.object(NativeWindow, "load"):
+            window.load(torch.tensor([0, 2]), torch.ones(2, dtype=torch.bool))
+        torch.testing.assert_close(wp.to_torch(d.efc.J)[:, :, 0], torch.tensor([[12.0, 13.0], [2.0, 0.0]]))
+        self.assertTrue(window.resets[0].all() and not window.resets[1:].any())

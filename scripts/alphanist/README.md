@@ -491,3 +491,19 @@ and the two widths used in training.
 
 The fused FP16 path requires both widths to be multiples of 32. The 96-wide model has a partial
 64-column output tile. The kernel masks unused columns. The bundled direct G2 uses 128 × 192.
+
+### Additional rigid scenes in mixed training
+
+Use `--mixed-iterations --synthetic-worlds 128 --asset-bank /path/to/bank` with direct G2 training.
+Keep the data directory outside the checkout. Use a trusted bank with a verified manifest.
+Each worker pairs every live AlphaNIST world batch with one supplemental batch. Four successive
+windows use a live synthetic scene, HammerInsertion, and two Newton layouts. The live scenes alternate
+between pushing and impacts. Each worker cycles through the whole Newton catalog with a rank offset.
+Workers share one network. Each scene has its own mass matrices, constraints and optimizer history.
+
+Each NPZ holds contiguous 12-substep clips, one topology XML string and the packed MuJoCo inputs.
+The manifest records the SHA-256 of each NPZ, window length and timestep. The XML supplies joint and
+mass storage indices only. The training objective reads the recorded inertia, smooth forces, warm start
+and pyramidal rows. CPU MuJoCo generated those inputs with synthetic controls. Contact generation can
+differ from a live Newton rollout. A clip resets history at its first frame and keeps it across substeps.
+The network never sees the recorded solution as a target. Reports include per-layout sample counts.
