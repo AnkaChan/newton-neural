@@ -189,6 +189,7 @@ parser.add_argument(
 parser.add_argument(
     "--asset-bank", type=Path, help="Rotate Newton and HammerInsertion sequences into the synthetic batch"
 )
+parser.add_argument("--interaction-mix", action="store_true", help="Use 30 percent coupled interaction samples")
 budgets = parser.add_mutually_exclusive_group()
 budgets.add_argument(
     "--mixed-iterations", action="store_true", help="Shuffle A8 budgets per world over 12 native substeps"
@@ -252,6 +253,8 @@ if (args.absolute_scale or args.log_rms or args.previous_scale) and (
     args.history != "carry" or args.embodied not in ("plain", "joint")
 ):
     parser.error("Scale and RMS options require carry history with plain or joint weights")
+if args.interaction_mix and (not args.asset_bank or args.synthetic_worlds != args.num_envs):
+    parser.error("--interaction-mix requires an asset bank and equal policy and supplemental batch sizes")
 if args.asset_bank and not 1 <= args.synthetic_worlds <= 128:
     parser.error("--asset-bank requires 1 to 128 synthetic worlds and --mixed-iterations")
 if args.synthetic_worlds < 0 or (args.synthetic_worlds and not args.mixed_iterations):
@@ -517,7 +520,17 @@ with launch_simulation(cfg, args):
                         opt.device,
                         rank,
                         workers,
+                        interaction_mix=args.interaction_mix,
                     )
+                    if args.interaction_mix:
+                        identity["interaction_layouts"] = trainer.assets.interactions
+                        if rank == 0:
+                            print(
+                                "Interaction mix",
+                                len(trainer.assets.interactions),
+                                "layouts, 30% of samples",
+                                flush=True,
+                            )
                     identity["asset_manifest_sha256"] = hashlib.sha256(
                         (args.asset_bank / "manifest.json").read_bytes()
                     ).hexdigest()

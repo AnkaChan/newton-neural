@@ -118,13 +118,19 @@ class RecordedWindow(NativeWindow):
 class AssetPool:
     """Select different Newton models per worker and keep the hammer task on its own schedule."""
 
-    def __init__(self, directory, worlds, network, seed, device, rank, workers):
+    def __init__(self, directory, worlds, network, seed, device, rank, workers, *, interaction_mix=False):
         self.directory = directory
         self.manifest = json.loads((directory / "manifest.json").read_text())
         self.keys = sorted(self.manifest["files"])
         self.newton = [key for key in self.keys if key != "hammer"]
         if not self.newton or "hammer" not in self.keys or self.manifest["length"] != len(A8_BUDGETS):
             raise ValueError("The training bank must include Newton, HammerInsertion and full windows")
+        self.interactions = []
+        if interaction_mix:
+            self.interactions = sorted(set(self.manifest.get("interaction_layouts", [])))
+            if not self.interactions or not set(self.interactions) < set(self.newton):
+                raise ValueError("The manifest must name a nonempty subset of Newton layouts for interactions")
+            self.newton = sorted(set(self.newton) - set(self.interactions))
         self.worlds = worlds
         self.network = network
         self.device = device
@@ -138,6 +144,28 @@ class AssetPool:
         self.visits = torch.zeros(len(self.keys), dtype=torch.long, device=self.hist.device)
         self.window = None
 
+    def select_scene(self, index, live):
+        """Keep live collision checks collective, and stagger recorded sources across ranks."""
+        period = 10 if self.interactions else 4
+        cycle, offset = divmod(index, period)
+        if offset == 0:
+            return live[cycle % len(live)]
+        if not self.interactions:
+            return self.select(index)
+        # One live window and nine recorded windows. Each worker visits all nine slots once.
+        slot = (offset - 1 - self.rank) % 9
+        group, within = divmod(slot, 3)
+        if within < 2:
+            layouts = self.interactions
+            ordinal = cycle * 6 + group * 2 + within
+        elif group < 2:
+            layouts = self.newton
+            ordinal = cycle * 2 + group
+        else:
+            return self._use("hammer")
+        start = (len(layouts) * self.rank) // self.workers
+        return self._use(layouts[(ordinal + start) % len(layouts)])
+
     def select(self, index):
         # Offset each rank around the catalog. Each rank visits every layout.
         if index % 4 == 1:
@@ -145,7 +173,11 @@ class AssetPool:
         else:
             cycle = 2 * (index // 4) + int(index % 4 == 3)
             self.name = self.newton[(cycle + (len(self.newton) * self.rank) // self.workers) % len(self.newton)]
-        self.samples = self.hist[self.keys.index(self.name)]
+        return self._use(self.name)
+
+    def _use(self, name):
+        self.name = name
+        self.samples = self.hist[self.keys.index(name)]
         return self
 
     def collect(self, dt):

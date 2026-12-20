@@ -115,10 +115,8 @@ class MixedTrainer(Trainer):
         if self.scenes:
             if self.assets is None:
                 scene = self.scenes[self.windows % len(self.scenes)]
-            elif self.windows % 4 == 0:
-                scene = self.scenes[(self.windows // 4) % len(self.scenes)]
             else:
-                scene = self.assets.select(self.windows)
+                scene = self.assets.select_scene(self.windows, self.scenes)
             scene.collect(self.synthetic_dt)
             companion = scene.window.shadow
             frames, stages, _ = schedule(scene.worlds, scene.schedule_generator)

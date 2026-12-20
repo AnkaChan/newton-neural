@@ -34,6 +34,40 @@ class TestAssetReplay(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected training data"):
                 pools[0].select(1).collect(0.005)
 
+    def test_interaction_mix(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            newton = {f"base{i}" for i in range(67)}
+            coupled = {f"pair{i}" for i in range(20)}
+            manifest = {
+                "length": 12,
+                "files": dict.fromkeys(sorted(newton | coupled | {"hammer"})),
+                "interaction_layouts": sorted(coupled),
+            }
+            (directory / "manifest.json").write_text(json.dumps(manifest))
+            pools = [
+                AssetPool(directory, 128, None, i, wp.get_device("cpu"), i, 8, interaction_mix=True) for i in range(8)
+            ]
+            visits = [[] for _ in pools]
+            for t in range(680):
+                names = []
+                for pool, log in zip(pools, visits, strict=True):
+                    scene = pool.select_scene(t, ["pusher", "impact"])
+                    names.append(pool.name if scene is pool else scene)
+                    log.append(names[-1])
+                if t % 10 == 0:
+                    self.assertEqual(len(set(names)), 1)
+                else:
+                    self.assertFalse({"impact", "pusher"}.intersection(names))
+                    self.assertEqual(len(names), len(set(names)))
+            for log in visits:
+                self.assertEqual(set(log), newton | coupled | {"hammer", "pusher", "impact"})
+                self.assertEqual(sum(name in coupled for name in log), 408)
+                self.assertEqual(sum(name in newton for name in log), 136)
+                self.assertEqual(log.count("hammer"), 68)
+                self.assertEqual(log.count("pusher"), 34)
+                self.assertEqual(log.count("impact"), 34)
+
     def test_rows(self):
         wp.init()
         counts = np.tile(np.array([2, 0, 1], np.int32), 8)

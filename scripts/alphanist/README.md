@@ -507,3 +507,14 @@ mass storage indices only. The training objective reads the recorded inertia, sm
 and pyramidal rows. CPU MuJoCo generated those inputs with synthetic controls. Contact generation can
 differ from a live Newton rollout. A clip resets history at its first frame and keeps it across substeps.
 The network never sees the recorded solution as a target. Reports include per-layout sample counts.
+
+### Coupled interaction sampling
+
+Use `--interaction-mix` with `--mixed-iterations --asset-bank PATH --num_envs 128 --synthetic-worlds 128`.
+The manifest must list the coupled layout names in `interaction_layouts`. The catalog also includes
+the original Newton layouts and HammerInsertion. An equal number of policy and supplemental worlds
+gives AlphaNIST 50% of the scheduled samples. For each ten supplemental windows, six use coupled
+interactions, two use other Newton assets, one uses HammerInsertion and one alternates between
+pushing and impacts. That gives interactions 30% of the total. The final window can be partial.
+All ranks enter live collision checks together. The recorded windows rotate across ranks so the eight
+workers sample different layouts. Reports include the selected names and active counts for each layout.
