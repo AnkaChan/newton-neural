@@ -518,3 +518,20 @@ interactions, two use other Newton assets, one uses HammerInsertion and one alte
 pushing and impacts. That gives interactions 30% of the total. The final window can be partial.
 All ranks enter live collision checks together. The recorded windows rotate across ranks so the eight
 workers sample different layouts. Reports include the selected names and active counts for each layout.
+
+### Sender decoder experiment
+
+Add `--sender-decoder` to direct G2 training to transform each joint's encoded features once
+before the direction branch averages messages. A shared linear, SiLU, linear network keeps
+the latent width throughout. It has no positional or receiver inputs. Self edges also use
+the transformed messages. The receiver residual keeps its original encoding.
+
+The scale branch averages the unmodified joint features through the original graph block.
+Both branches use the same block parameters and output normalization. The sender adds
+33,024 parameters at width 128 and a second evaluation of the block. The shared layers
+start with the same weights as in the control run. Training can change the scale predictions
+through the shared parameters.
+
+Pass a version 11 checkpoint to `--nedo-checkpoint` with the original joint model options to
+replay it. The loader detects the sender module from the checkpoint. Use the reference
+inference path for both arms. Fused G2 inference supports version 10 only.

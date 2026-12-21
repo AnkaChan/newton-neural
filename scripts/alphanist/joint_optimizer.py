@@ -35,12 +35,13 @@ class SharedJointOptimizer(BatchedOptimizer):
         log_rms=False,
         acceleration_scale=None,
         convert_g2=False,
+        sender_decoder=None,
     ):
         g2 = absolute_scale and previous_scale and scale_by == "embodiment"
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True) if checkpoint else None
         if acceleration_scale is None:
             # Fresh G2 runs train directly in acceleration units. Replay preserves checkpoint units.
-            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10))
+            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10, 11))
         if acceleration_scale and not g2:
             raise ValueError("Acceleration scales require G2 with feedback and per-articulation absolute scales")
         if convert_g2 and (not acceleration_scale or checkpoint is None):
@@ -48,6 +49,10 @@ class SharedJointOptimizer(BatchedOptimizer):
         self.acceleration_scale = acceleration_scale
         legacy = convert_g2 or (saved is not None and saved.get("version") == 9)
         self.direct_log_feedback = acceleration_scale and not legacy
+        if sender_decoder is None:
+            sender_decoder = saved is not None and saved.get("version") == 11
+        if sender_decoder and not self.direct_log_feedback:
+            raise ValueError("The sender decoder requires direct acceleration G2")
         if self.direct_log_feedback:
             self._initial_log_scale = 0.0
             self._carry_log_radius = None
@@ -91,6 +96,9 @@ class SharedJointOptimizer(BatchedOptimizer):
                 encoder = self.weights.input_encoder[0]
                 encoder.weight = nn.Parameter(nn.functional.pad(encoder.weight.detach(), (0, inputs - 48)))
                 encoder.in_features = self.weights.input_size = inputs
+            if sender_decoder:
+                # Allocate last to keep all shared tensors identical at initialization.
+                self.weights.sender_decoder = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width))
         self.pending_resets = None
         self.frozen = None
         self.budgets = None
@@ -126,6 +134,8 @@ class SharedJointOptimizer(BatchedOptimizer):
             )
         elif acceleration_scale and not convert_g2:
             self.weights.metadata.update(version=9, scale_units="acceleration")
+        if sender_decoder:
+            self.weights.metadata.update(version=11, sender_decoder=True)
         if saved is not None:
             expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
             if any(saved.get(k) != v for k, v in expected.items()):
@@ -211,6 +221,15 @@ class SharedJointOptimizer(BatchedOptimizer):
         self.history.masked_fill_(invalid[:, None, None, None], 0.0)
         self.log.masked_fill_(invalid[:, None], self._initial_log_scale)
 
+    def _sender_branch(self, encoded, messages):
+        """Use the same G2 block for each branch. The receiver always keeps its original residual."""
+        net = self.weights
+        (block,) = net.blocks
+        values = block.norm1(messages)
+        mean = torch.zeros_like(encoded).index_add_(0, self.target, values[self.source]) * self.inv_degree
+        hidden = encoded + block.projection(mean).float()
+        return net.output_norm(hidden + block.mlp(block.norm2(hidden)).float())
+
     def forward(self, gradient):
         self.previous = gradient
         batch = len(gradient)
@@ -238,9 +257,16 @@ class SharedJointOptimizer(BatchedOptimizer):
             self.padded.view(batch, self.nodes, 6, 7).transpose(2, 3)
         )
         net = self.weights
-        hidden = net.trunk(self.features.flatten(0, 1), self.source, self.target, self.inv_degree)
-        direction = net.direction_head(hidden).view(batch, -1).index_select(1, self.slots).tanh()
-        nodes = hidden.view(batch, self.nodes, -1)
+        features = self.features.flatten(0, 1)
+        # Native and replayed training worlds all share this network, including the optional sender.
+        if hasattr(net, "sender_decoder"):
+            encoded = net.input_encoder(features).float()
+            direction_hidden = self._sender_branch(encoded, net.sender_decoder(encoded))
+            scale_hidden = self._sender_branch(encoded, encoded)
+        else:
+            scale_hidden = direction_hidden = net.trunk(features, self.source, self.target, self.inv_degree)
+        direction = net.direction_head(direction_hidden).view(batch, -1).index_select(1, self.slots).tanh()
+        nodes = scale_hidden.view(batch, self.nodes, -1)
         if self.scale_by == "embodiment":
             pooled = torch.bmm(self.pool.expand(batch, -1, -1), nodes)
             raw = net.scale_head(pooled).flatten(1).index_select(1, self._selection)

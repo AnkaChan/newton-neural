@@ -73,6 +73,7 @@ def replay_optimizer(args):
             args.nedo_checkpoint,
             width=args.latent_size,
             mlp_width=args.mlp_width,
+            sender_decoder=args.sender_decoder,
             acceleration_scale=args.acceleration_scale,
             scale_by=args.scale_scope,
             absolute_scale=args.absolute_scale,
@@ -151,6 +152,12 @@ parser.add_argument(
     "--mlp-width",
     type=int,
     help="Joint block MLP inner width (192 for the direct G2 demo, otherwise 4 times latent width)",
+)
+parser.add_argument(
+    "--sender-decoder",
+    action="store_true",
+    default=None,
+    help="Transform outgoing joint messages for G2 direction only",
 )
 parser.add_argument("--line-search", action="store_true", help="Search along each predicted NeDO direction")
 parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
@@ -253,6 +260,12 @@ if (args.absolute_scale or args.log_rms or args.previous_scale) and (
     args.history != "carry" or args.embodied not in ("plain", "joint")
 ):
     parser.error("Scale and RMS options require carry history with plain or joint weights")
+if args.sender_decoder and (
+    args.solver != "nedo" or not g2_model or use_g2 or args.fast_inference or args.acceleration_scale is False
+):
+    parser.error(
+        "--sender-decoder requires direct G2 training or an explicit sender checkpoint without fused inference"
+    )
 if args.interaction_mix and (not args.asset_bank or args.synthetic_worlds != args.num_envs):
     parser.error("--interaction-mix requires an asset bank and equal policy and supplemental batch sizes")
 if args.asset_bank and not 1 <= args.synthetic_worlds <= 128:
