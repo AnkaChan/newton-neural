@@ -12,8 +12,8 @@ The current position path reads one force evaluation for bodies and particles (`
 The reduced path iterates on generalized acceleration before integrating once (`solver_nedo_reduced.py:218-230, 303-339`).
 Both can share an optimizer lifecycle while retaining their numerical rules.
 
-At construction, infer the rigid formulation from `rigid_optimizer` (Anka, 2026-12-21, chat).
-The optimizer states which formulation it expects. The solver evaluates the physics and integrates the state.
+Use the class of `rigid_optimizer` to choose maximal or reduced coordinates (Anka, 2026-12-21, chat).
+The solver evaluates the physics and integrates the state.
 Keep the original weights, features, physical residuals and integration rules (Anka, 2026-12-21, chat).
 Allocate only the required buffers and bind the active optimizers.
 Keep each instance's history independent, even when weights match.
@@ -39,7 +39,7 @@ SolverNeDO(
     *,                                                      # keyword only
     iterations: int = 10,                                   # neural iterations per step
     particle_optimizer: NeuralDynamicsOptimizer | None = None,  # packaged deformable when needed
-    rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # selects formulation, defaults to NeDORigid when needed
+    rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # defaults to NeDORigid when needed
     precision: Precision | str | None = None,                # native path default
     compile: bool | None = None,                             # native path default
 )
@@ -62,22 +62,18 @@ Keep checkpoints and optimizer state out of the parent Newton model.
 
 ## 1.4 Input types
 
-**Optimizer declaration** (Anka, 2026-12-21, chat). Each optimizer class declares `formulation`.
-`SolverNeDO` reads this label before `bind` to select the buffers and calculations.
-The label has no methods. There is no separate physics interface or factory.
-This lets custom optimizers use either convention without a solver-side list of concrete network classes.
+Use `isinstance` so subclasses follow their parent’s calculation (Anka, 2026-12-21, chat).
+All three solver-facing classes inherit `NeuralDynamicsOptimizer` directly or indirectly.
 
-| Member | dtype, shape | Reference path | Meaning |
-| --- | --- | --- | --- |
-| `NeDORigid.formulation` | `Formulation.MAXIMAL`, scalar | `solver_nedo.py:576-611` | Maximal body pose updates. |
-| `NeDOReduced.formulation` | `Formulation.REDUCED`, scalar | `solver_nedo_reduced.py:74-86` | Native generalized acceleration updates. |
-| `NeDODeformable.formulation` | `Formulation.DEFORMABLE`, scalar | `solver_nedo.py:645-669` | Particle position updates. |
+| Argument | Optimizer class | Calculation |
+| --- | --- | --- |
+| `rigid_optimizer` | `NeDORigid` | Maximal body pose updates (`nedo/rigid.py:64`, `solver_nedo.py:576-611`). |
+| `rigid_optimizer` | `NeDOReduced` | Generalized acceleration updates (`solver_nedo_reduced.py:74-86`). |
+| `particle_optimizer` | `NeDODeformable` | Particle position updates (`nedo/deformable.py:117`, `solver_nedo.py:645-669`). |
 
-Validate supplied objects against `NeuralDynamicsOptimizer` and their slots.
-Reject incompatible declarations and unsupported model combinations before stepping.
-For existing custom optimizers that predate this declaration, propose retaining the original slot semantics
-(`nedo/optimizer.py:82-93`). An undeclared rigid optimizer then means maximal.
-Never silently substitute another formulation for an explicit reduced declaration.
+Here `NeDOReduced` denotes the proposed solver-facing class for the generalized network.
+The reference class currently inherits `nn.Module` (`reduced.py:209-216`).
+Validate each optimizer against its argument and reject incompatible combinations before binding.
 
 The reduced reference rejects particles and assumes matching layouts across worlds
 (`solver_nedo_reduced.py:83-86, 119-120`). Check the model before binding.
@@ -126,8 +122,9 @@ __init__(model, ...):
     if model has particles and particle_optimizer is None:
         particle_optimizer = NeDODeformable()
     validate optimizer slots and model compatibility
-    self._reduced = rigid_optimizer is not None and rigid_optimizer.formulation == Formulation.REDUCED
-    if self._reduced:
+    self.rigid_optimizer = rigid_optimizer
+    self.particle_optimizer = particle_optimizer
+    if isinstance(rigid_optimizer, NeDOReduced):
         set up SolverMuJoCo with self._mujoco_warp_step
     else:
         allocate buffers for active bodies and particles
@@ -135,7 +132,7 @@ __init__(model, ...):
         optimizer.bind(self)
 
 step(state_in, state_out, control, contacts, dt, *, observables=None):
-    if self._reduced:
+    if isinstance(self.rigid_optimizer, NeDOReduced):
         self._backend.step(state_in, state_out, control, contacts, dt, observables=observables)
         return
     predict body poses and particle positions
@@ -163,12 +160,10 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
 | Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
-| Optimizer argument | closed | Anka, 2026-12-21, chat. The supplied `rigid_optimizer` determines the formulation. | Constructor compatibility. |
-| Formulation selection | closed | Anka, 2026-12-21, chat. Branch directly in SolverNeDO using the optimizer class attribute. | Substitute a custom subclass. |
-| Custom optimizers | Design decision | Allow legacy slot defaults for undeclared optimizers or require an explicit formulation on every custom class. | Existing custom optimizer replay. |
+| Optimizer argument | closed | Anka, 2026-12-21, chat. Use one `rigid_optimizer` argument for both rigid modes. | Constructor compatibility. |
+| Class selection | closed | Anka, 2026-12-21, chat. Check the optimizer class with `isinstance`. | Replay with subclasses. |
+| Custom optimizers | Design decision | Preserve legacy behavior by argument or reject unrecognized classes. | Existing custom optimizer replay. |
 
 ## 1.8 Open questions for the reviewer
 
-1. Should custom optimizers without a formulation declaration keep their original slot behavior?
-
-Closed in review (2026-12-21). Anka chose one rigid optimizer argument with automatic formulation selection.
+1. Should a custom optimizer derived directly from `NeuralDynamicsOptimizer` keep its existing behavior by argument, or should the solver reject it if it belongs to none of the three classes?
