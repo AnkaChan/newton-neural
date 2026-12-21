@@ -4,7 +4,7 @@
 - Read the [source review](inputs/solver-review.md) for the comparison and [rebuild plan](plan.md) for delivery and tests.
 - References use `newton-neural` at `a0099d8`, reduced files at `480fceb` and Newton 1.8.0. The review links the sources.
 - Pseudo code shows control flow. A name marked (new) belongs to this proposal.
-- Chapter 1 drafted 2026-12-21. All decisions are open. No solver code changed.
+- Chapter 1 drafted 2026-12-21. Anka confirmed the solver name and optimizer base class. The remaining choices are proposals. No solver code changed.
 
 ## 1.1 Intent
 
@@ -12,7 +12,9 @@ Newton passes two states, controls, contacts and a time step to one solver (`sol
 Maximal rigid and deformable NeDO already read the same forces before either update takes effect (`solver_nedo.py:576-611`).
 Reduced NeDO reads a common acceleration residual across whole trees (`reduced.py:264-284, 304-321`).
 
-Build a new `SolverNeDO` on `SolverBase` with its own iteration loop.
+Use one solver named `SolverNeDO` for maximal rigid, reduced rigid and deformable dynamics.
+Every optimizer inherits from `NeuralDynamicsOptimizer` (Anka, 2026-12-21, chat).
+The proposed implementation derives the solver from `SolverBase` and gives it one iteration loop.
 Choose the coordinates of each enabled joint when constructing the solver.
 Compile that choice into independent body poses, reduced joint coordinates and particle positions.
 Materialize one scene, evaluate its loads once, and let every optimizer read that same scene.
@@ -25,6 +27,7 @@ Apply their proposals together and record only the motion that took effect.
 | Step owner | VBD calls the phases (`solver_nedo.py:368-371`). MJWarp integrates the reduced result (`solver_nedo_reduced.py:218-230`). | One Newton step owns prediction, detection, iteration, acceptance and export. |
 | Coordinates | Body penalties (`nedo/kernels.py:262-275`) or whole native trees (`reduced.py:264-284`). | Select each joint independently, including adjacent joints in one articulation. |
 | Objective | Pose and particle forces (`nedo/optimizer.py:26-54`) or an acceleration residual (`solver_nedo_reduced.py:43-46`). | Use the implicit position residual for all blocks. Pull body loads back to the independent coordinates. |
+| Optimizer base | Rigid and deformable optimizers inherit through `LearnedOptimizer` (`nedo/rigid.py:64`, `nedo/deformable.py:117`, `nedo/learned.py:46`). Each reduced tree inherits the base, but its container derives from `nn.Module` (`reduced.py:65-69, 209-215`). | All optimizers share the base. If the solver accepts a collection as an optimizer, the collection must also inherit it. |
 | Networks | Two solver slots (`solver_nedo.py:286-290`) and a native tree collection (`reduced.py:264-284`). | Bind one optimizer per nonempty coordinate family. Each keeps its own graph, scale and history rules. |
 | Commit | Bodies and particles commit separately (`solver_nedo.py:613-669`). Reduced search can roll back (`solver_nedo_reduced.py:341-352`). | Validate a coupled trial before any history changes. Reject by world and restore the accepted scene. |
 
@@ -54,6 +57,9 @@ A scalar applies to all enabled joints. In a map, an omitted ID means maximal.
 Use IDs from the finalized model. Replicated worlds can select different modes.
 Copy and validate the selection once before allocating or capturing work.
 
+Require each supplied optimizer to be an instance of `NeuralDynamicsOptimizer`.
+The example keeps the existing type check (`solver_nedo.py:323-327`).
+Whether a reduced optimizer covers one tree or several remains open.
 Bind only nonempty groups, following `solver_nedo.py:314-328`.
 An incompatible optimizer or missing required weights is a construction error.
 The explicit optimizer rule also applies to a mixed root graph without compatible packaged weights.
@@ -125,7 +131,7 @@ Stop at prescribed boundaries. A movable root receives the whole subtree load.
 This implements the transpose of FK without a dense Jacobian.
 Evaluate reduced drives, limits and actuation directly in joint space once. Include body inertia once per physical link.
 A reduced optimizer receives the negative of its load if it requests a positive gradient.
-Block views expose only their own rows. The first-iteration flag selects the configured history policy
+Each block pairs a read-only view of its rows with a `NeuralDynamicsOptimizer`. Its view tracks the accepted scene. The first-iteration flag selects the configured history policy
 (`nedo/learned.py:268-274`). Each block stages any changes to its history until commit.
 
 Read reduced joint slices and independent body poses as authoritative at step start.
@@ -149,14 +155,14 @@ _build_plan(model, joint_coordinates):                           # new, sim/mode
 step(state_in, state_out, control, contacts, dt, *, observables=None):  # solver_nedo.py:331
     scene = _begin_step(state_in, state_out, control, contacts, dt)    # gather, detect and predict
     for block in blocks:
-        block.initialize(scene)                                 # seed the step view
+        block.optimizer.initialize(block.data)                  # seed the step view
     for k in range(iterations):
         _refresh_contacts_if_due(scene, k)                      # use accepted geometry
         _evaluate_loads(scene)                                  # clear buffers and count each interaction once
         for j in reversed(order):
             _project_and_transfer(j, scene)                     # joint load and parent wrench
         for block in blocks:
-            proposal[block] = block.iterate(scene, clear_history = (k == 0))
+            proposal[block] = block.optimizer.iterate(block.data, clear_history = (k == 0))
         for world in worlds:
             fraction = 1
             accepted[world] = False
@@ -174,8 +180,8 @@ step(state_in, state_out, control, contacts, dt, *, observables=None):  # solver
             else:
                 applied[world] = 0                              # keep accepted state
         for block in blocks:
-            block.commit(applied[block])                        # encode actual change
-            block.reset(rejected world mask)                    # clear history where accepted is false
+            block.optimizer.commit(applied[block])              # encode actual change
+            block.optimizer.reset(rejected world mask)          # clear history where accepted is false
     _finish_step(scene, state_out, observables)                  # velocities, FK and final contact loads
 ```
 

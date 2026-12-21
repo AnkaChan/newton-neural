@@ -6,7 +6,7 @@ Record answers in [decisions.md](decisions.md). These are proposed implementatio
 
 ## Target
 
-Build a new solver under `newton_neural/_src` on a clean branch based on `ankac/nedo-solver`.
+Build one solver named `SolverNeDO` under `newton_neural/_src` on a clean branch based on `ankac/nedo-solver`.
 Keep the existing solvers runnable as independent references. Do not fork either step loop into the replacement.
 The first end-to-end demonstration is a driven arm with a reduced shoulder, maximal elbow and reduced wrist touching pinned cloth.
 The same model must also run with all three joints maximal, all three reduced, or any of the other six assignments.
@@ -21,8 +21,9 @@ A caller changes one constructor argument. No geometry, controls or articulation
 | `nedo/optimizers/` | Body, joint and particle encoders, weight checks, scale groups and history | Global state writes |
 | `solvers/solver_nedo_unified.py` | Newton entry point, schedule, acceptance, reset and capture | Per-network feature rules |
 
+All three optimizer families must inherit from `NeuralDynamicsOptimizer`.
 Keep the implementation private while comparing it with the references.
-At cutover, export the agreed `SolverNeDO` from `newton_neural/nedo.py`.
+At cutover, export only one NeDO solver, `SolverNeDO`, from `newton_neural/nedo.py`.
 Follow the package layers in `pyproject.toml:181-196`. Pass block views down to the optimizers.
 Do not require an optimizer to import its solver or access a private backend context.
 
@@ -89,6 +90,8 @@ Compare requested and applied changes after quaternion normalization. Verify tha
 
 ### 4. Bind and train the three optimizers
 
+Test the common interface with a minimal custom subclass in each optimizer slot.
+Reject an unrelated module even if it implements a method named `iterate`.
 Reproduce the two position optimizers on their original graphs first.
 For a mixed graph, make independent roots the movable body nodes. Map maximal endpoints to their reduced component roots for feature exchange.
 Keep same-component constraints in physics even when they add no graph edge. Use the actual endpoint geometry for all loads.
@@ -115,4 +118,4 @@ Keep a pure reference path for debugging. Specialize inference only after generi
 Cover the current detector options, external rigid motion, distance constraints, attachments, observables and model refresh
 (`test_nedo.py:1357-1459, 1488-1531, 1701-1737`, `solver_nedo.py:1055-1082`).
 Publish the API example and compatibility table with a changelog fragment.
-Bring the reviewed work back to `ankac/nedo-solver` through a separate PR. Keep the prior entry point available for rollback until cutover is accepted.
+Bring the reviewed work back to `ankac/nedo-solver` through a separate PR. Keep the pinned revisions available for rollback.
