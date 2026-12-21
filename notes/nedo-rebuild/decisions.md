@@ -18,7 +18,8 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S6 | Require an explicit or inherited `formulation` class attribute. Reject a missing flag at solver construction. | agreed |
 | S8 | Reduced `iterate` returns `Δqacc`. The optimizer scales proposals and normalizes the realized change in `commit(applied)`. | agreed |
 | S9 | All optimizers use `NeDOStateData`. Add optional reduced fields and leave unused views empty. | agreed |
-| S10 | Should `SolverNeDO` inherit from `SolverBase` or `SolverVBD`? | pending |
+| S10 | Keep `SolverVBD` inheritance for maximal and deformable stepping. Give reduced mode separate initialization and lifecycle handling. | agreed |
+| S11 | Which custom attributes should the builder register before solver construction? | pending |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
@@ -31,6 +32,8 @@ The class flag replaces checks against concrete optimizer classes. The spelling 
 2026-12-21, Anka, chat. “A” closes S8. Keep the network outputs and weights intact. The solver owns application, search and rollback.
 
 2026-12-21, Anka, chat. “ok” is recorded as option A for S9. The reduced field names in the design are proposals.
+
+2026-12-21, Anka, chat. “B” closes S10 and supersedes the earlier D1b proposal. Keep one public solver and reuse the VBD step sequence for position updates.
 
 ## Deferred research
 
@@ -60,7 +63,7 @@ The current scope above supersedes its per-joint decisions.
 | --- | --- | --- | --- |
 | D1 | One solver named `SolverNeDO` for all three families | Chapter 1.1 | agreed |
 | D1a | Every optimizer inherits from `NeuralDynamicsOptimizer` | Chapter 1.2 and 1.3 | agreed |
-| D1b | Derive the new solver from `SolverBase` and share the iteration loop | Chapter 1.1 and 1.6 | pending |
+| D1b | Derive the new solver from `SolverBase` and share the iteration loop | Chapter 1.1 and 1.6 | superseded by S10 |
 | D2 | Choose coordinates at solver construction for now | Chapter 1.3 | agreed |
 | D2b | Name the constructor argument `joint_coordinates_type` | Chapter 1.3 | agreed |
 | D2a | Accept a string, dictionary or array | Chapter 1.3, F1 | agreed |

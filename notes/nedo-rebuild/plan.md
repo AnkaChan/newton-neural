@@ -14,9 +14,12 @@ Establish replay tolerances and warm timing on the original configurations. No t
 
 ## 2. Implement both calculations in SolverNeDO
 
-Implement one class under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
+Implement `SolverNeDO(SolverVBD)` under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
 Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
-Share validation, optimizer lifecycle, state notifications, reset and diagnostics.
+Retain VBD initialization and step scheduling for maximal and particle solves. Keep NeDO force and update overrides.
+For reduced solves, initialize common Newton state directly and create only the MuJoCo backend.
+Route reset, model refresh, observables and contact export through the active implementation.
+Guard inherited methods that read VBD-only state. Share validation and the optimizer lifecycle.
 Extend `NeDOStateData` with optional reduced views. Retain the scalar step size and existing body and particle fields.
 Keep the existing force and acceleration calculations separate. No common physics interface or factory.
 Adapt the generalized joint network to `NeuralDynamicsOptimizer` using its original feature packing, scales and history.
@@ -37,7 +40,10 @@ Test a free joint where position and velocity widths differ. Compare the native 
 Compare reduced proposals, realized changes, log scales and next-iteration histories against the reference for each supported scale convention.
 Test a shortened step, a rounded zero change, an invalid scale and a batch with both accepted and rejected worlds.
 Verify that search preserves the original residual for history and resets only rejected worlds.
-Check the constructor, masks, reset, model refresh, control, observables and contact export for each path.
+Compare VBD phase order and contact export against the original maximal and particle solvers.
+Construct a reduced solver on a supported uncolored rigid model. Check that it never runs VBD initialization or stepping.
+Exercise collision schedule queries, reset, model refresh, control, observables and contact export on both paths.
+Verify that unsupported VBD-only operations in reduced mode give a clear error.
 
 ## 3. Check independent state and history
 

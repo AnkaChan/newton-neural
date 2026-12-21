@@ -22,7 +22,7 @@ Keep each instance's history independent, even when weights match.
 
 | | Today (file:line) | New |
 | --- | --- | --- |
-| Public solver | Maximal inherits VBD (`solver_nedo.py:50`). Reduced wraps MuJoCo (`solver_nedo_reduced.py:74-81, 129-149`). | One `SolverNeDO`. The proposed base class is `SolverBase` (see section 1.8). |
+| Public solver | Maximal inherits VBD (`solver_nedo.py:50`). Reduced wraps MuJoCo (`solver_nedo_reduced.py:74-81, 129-149`). | One `SolverNeDO(SolverVBD)`. Reuse the VBD step for maximal and deformable solves. Initialize reduced solves independently. |
 | Maximal | Bodies and particles read the same force pass (`solver_nedo.py:576-611`). | Retain rigid-only, deformable-only and joint rigid-deformable scenes on this path. |
 | Reduced | Native acceleration solve on CUDA with complete moving trees (`solver_nedo_reduced.py:117-142`, `reduced.py:264-284`). | Preserve that contract. Use only the generalized reduced network. |
 | Optimizers | Two learned subclasses and a reduced container derived from `nn.Module` (`nedo/learned.py:46`, `reduced.py:209-216`). | Every solver-facing optimizer inherits `NeuralDynamicsOptimizer`. Adapt the existing shared network inside the reduced subclass. |
@@ -159,7 +159,7 @@ Keep the physical acceleration warm start separate from the network history
 ## 1.6 Pseudo code
 
 ```
-class SolverNeDO(SolverBase)  # proposed base class
+class SolverNeDO(SolverVBD)
 
 __init__(model, ...):
     if solver integrates bodies and rigid_optimizer is None:
@@ -175,9 +175,14 @@ __init__(model, ...):
     self.particle_optimizer = particle_optimizer
     self._backend = None
     if rigid_optimizer is not None and rigid_optimizer.formulation == "reduced":
-        self._backend = SolverMuJoCo(...)  # install self._mujoco_warp_step
+        SolverBase.__init__(self, model)
+        self._backend = SolverMuJoCo(model, ...)
+        self._backend._mujoco_warp_step = self._mujoco_warp_step
+        prepare native acceleration buffers and work for self._solve
     else:
+        super().__init__(model, ...)  # SolverVBD
         allocate buffers for active bodies and particles
+        prepare work for self._advance
     for optimizer in active optimizers:
         optimizer.bind(self)
 
@@ -185,18 +190,32 @@ step(state_in, state_out, control, contacts, dt, *, observables=None):
     if self._backend is not None:
         self._backend.step(state_in, state_out, control, contacts, dt, observables=observables)
         return
-    predict body poses and particle positions
-    for each iteration:
-        self._evaluate_forces(...)
-        get all active proposals from the same force evaluation
-        apply filtered and truncated updates and commit the applied changes
-    write final state and requested outputs
+    self._work.run(state_in, state_out, control, contacts, dt, observables)
+
+_advance(state_in, state_out, control, contacts, dt, observables):
+    self._first_iteration = True
+    super().step(state_in, state_out, control, contacts, dt, observables=observables)
 ```
 
-The reduced branch uses the existing MuJoCo callback. It evaluates forward dynamics,
-runs the generalized acceleration iterations and integrates once
-(`solver_nedo_reduced.py:129-149, 209-230, 303-357`).
-The position branch preserves the shared force evaluation (`solver_nedo.py:576-611`).
+**Maximal and deformable.** Keep the existing VBD step sequence and NeDO overrides
+(`solver_nedo.py:6-13, 331-371`, `solvers/vbd/solver_vbd.py:2993-3004`).
+Both proposals use the same force evaluation before either update is applied
+(`solver_nedo.py:576-611`). Keep the VBD reset and model refresh calls, including the guard
+for refresh during construction (`solver_nedo.py:373-414`).
+
+**Reduced.** Initialize common Newton state directly, then construct the MuJoCo backend.
+This avoids VBD coloring requirements and VBD buffers
+(`solvers/solver.py:592-646`, `solvers/vbd/solver_vbd.py:1593-1598`).
+The existing MJWarp callback evaluates forward dynamics, runs the generalized acceleration
+iterations and integrates once (`solver_nedo_reduced.py:129-149, 209-230, 303-357`).
+Preserve the reference stream and inference contexts, omitted from the pseudocode.
+
+Forward reduced `reset`, `notify_model_changed`, `observables`, `update_contacts` and
+`get_max_contact_count` to the backend (`solver_nedo_reduced.py:193-216`).
+Route reduced collision scheduling away from VBD defaults that read VBD-only fields
+(`solvers/vbd/solver_vbd.py:5419-5441`). Guard inherited VBD-only operations such as
+`rebuild_bvh` and `collect_rigid_contact_forces` against access to uninitialized state
+(`solvers/vbd/solver_vbd.py:5201, 5582`).
 
 Both branches follow the existing optimizer lifecycle (`nedo/optimizer.py:74-104`).
 Call `initialize(data)` once per step, then `iterate(data, clear_history=(k == 0))` and
@@ -215,14 +234,15 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Missing flag | closed | Anka, 2026-12-21, chat. Fail at construction if the optimizer lacks the class attribute. | Check both optimizer arguments. |
 | Reduced update | closed | Anka, 2026-12-21, chat. Return `Δqacc`. Keep scale conversion and history normalization in the optimizer. | Compare proposals and committed histories. |
 | Step data | closed | Anka, 2026-12-21, chat. Extend `NeDOStateData` with optional reduced views. | Check shapes, signs and buffer ownership. |
-| Solver base | open | Inherit directly from `SolverBase` or retain `SolverVBD` inheritance. | Check phase order and setup dependencies. |
+| Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
+| Builder attributes | open | Register both namespaces together or select one from the optimizer. | Finalize a model and inspect its attributes. |
 
 ## 1.8 Open questions for the reviewer
 
-The maximal solver inherits its scheduling, truncation and velocity update from VBD
-(`solver_nedo.py:6-13, 368-371`). Reduced stepping uses the MuJoCo callback
-(`solver_nedo_reduced.py:145-149, 209-230`).
+`register_custom_attributes(builder)` runs before model finalization and solver construction.
+The two references register different namespaces
+(`solvers/vbd/solver_vbd.py:2531-2553`, `solver_nedo_reduced.py:99-102`, `solvers/mujoco/solver_mujoco.py:1468-1486`).
 
-1. Which class should `SolverNeDO` inherit from?
-   - A. Derive from `SolverBase`. Rebuild the maximal step sequence in `SolverNeDO` and reuse the relevant Newton kernels. Verify each phase against the VBD reference.
-   - B. Keep `SolverVBD` as the base to reuse its maximal step. Isolate reduced construction, stepping, reset and model refresh from inherited VBD state.
+1. Which attributes should `SolverNeDO.register_custom_attributes` register?
+   - A. Keep the existing one-argument call and register both namespaces. The builder carries extra attributes and can defer optimizer selection until solver construction.
+   - B. Accept an optional `rigid_optimizer` during registration. Use its flag to register only the required namespace. Default to VBD and check for mismatches at solver construction.
