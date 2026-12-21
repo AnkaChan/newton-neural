@@ -99,11 +99,11 @@ Position phases follow `solver_nedo.py:549-669`. The reduced steps follow
 Keep both proposals ahead of either state update. Finalize particles once and integrate reduced
 rigid state once after the loop (`solvers/vbd/solver_vbd.py:3036-3048`, `solver_nedo_reduced.py:218-230`).
 
-**Loop ownership.** Preserve `SolverVBD` inheritance. For a single physical loop in NeDO,
-reuse VBD phases and schedule them explicitly. Calling the full VBD step inside the loop
-would run its iteration budget again. In reduced mode invoke the loop from the MJWarp callback.
-Set up the particle phases independently and keep the native rigid integration from overwriting particle outputs.
-The existing VBD callbacks can also implement this order for maximal and cloth-only scenes.
+**Proposed loop ownership.** `SolverNeDO.step` calls `_solve` once. The existing callback is a reference
+for numerical order only. Neither `SolverMuJoCo.step` nor `SolverVBD.step` runs inside this schedule.
+Call VBD phases explicitly. In reduced mode call MJWarp's forward stages before the loop and its
+integrator once afterward. Refresh the accepted `M a` and constraint reactions before integration.
+The [migration audit](inputs/reduced-step.md) includes the CPU check and remaining dependencies.
 
 **Where particle forces depend on rigid state.** Inertia, elasticity and self-contact use particle data
 (`solver_nedo.py:727-795, 1024-1045`). Attachments and body contacts also read body poses and
@@ -121,6 +121,11 @@ A shared loop alone does not specify how to transfer reactions.
 - **Every case.** Compare two iterations of inputs, proposals, realized changes and histories. Check final velocities and ensure each active state is finalized once.
 
 ## 2.6 Decision for review
+
+For the proposed [reduced step](inputs/reduced-step.md), should the first implementation reuse Newton's
+model conversion and state mapping, or also port them into NeDO? Both options put the loop in NeDO.
+
+**Separate interaction question.**
 
 When cloth contacts a dynamic reduced body, should the cloth load act back on the mechanism in the same step?
 Two-way interaction requires a consistent body pose for contact evaluation and a generalized reaction in the rigid solve.

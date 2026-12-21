@@ -24,6 +24,7 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S13 | How should callers pass native MuJoCo options to the reduced solve? | deferred |
 | S14 | [Core iteration design](iteration.md). Schedule active particles every iteration, regardless of rigid coordinates. | agreed |
 | S15 | How should dynamic reduced bodies and particles exchange contact and attachment forces within one solver? | pending |
+| S16 | NeDO calls MJWarp stages directly. Decide how much Newton model and state conversion to retain. | proposed |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
@@ -44,6 +45,10 @@ The class flag replaces checks against concrete optimizer classes. The spelling 
 2026-12-21, Anka, chat. “A” closes S12. Registration is optional. The optimizer class still has to declare or inherit its flag.
 
 2026-12-21, Anka, chat. “它不论如何都应该被迭代” closes particle participation. A single physical loop remains a proposal. S10 retains VBD inheritance. Reduced mode still needs particle setup when particles are active.
+
+2026-12-21, Anka, chat. Anka asked to move reduced stepping into NeDO while reusing selected MuJoCo methods.
+[The proposal](inputs/reduced-step.md) preserves S10 inheritance and moves phase scheduling into `SolverNeDO`.
+The original callback remains a comparison target. The conversion code boundary is open.
 
 ## Deferred research
 

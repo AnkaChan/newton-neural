@@ -19,15 +19,23 @@ Trace two iterations with a body touching cloth, cloth alone and a reduced batch
 Compare inputs and histories at each call using the [iteration checks](iteration.md#25-checks-that-distinguish-correct-schedules).
 Verify one finalization or integration per step before tuning capture or fused inference.
 
+### Move reduced stepping into NeDO
+
+1. Trace the existing callback at entry, first residual, every accepted or rejected update, integration and export.
+2. Follow the [reduced step migration](inputs/reduced-step.md). Keep the original checkpoint, constraint rows and integration scheme.
+3. Prove the new step runs with the callback, `SolverMuJoCo.step` and MJWarp's native constraint solve disabled. Check exactly one integration.
+4. Compare native state, `M a`, constraint forces, accepted costs, histories, observables and final Newton state with the trace.
+5. Check native contact conversion, controlled and kinematic bodies, time step changes, masked reset, model refresh and captured replay.
+
 ### Integration with Newton
 
 Implement `SolverNeDO(SolverVBD)` under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
 For optional builder registration, accept the rigid optimizer class and call the matching Newton registration method.
 Keep the one-argument VBD default. Defer network construction to the caller or solver setup.
 Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
-Retain VBD initialization and step scheduling for maximal and particle solves. Keep NeDO force and update overrides.
-For reduced rigid motion, initialize common Newton state and the MuJoCo backend. Prepare active particle state in either rigid mode.
-Route reset, model refresh, observables and contact export through the active implementation.
+Retain VBD initialization and preserve phase order under NeDO scheduling. Keep NeDO force and update overrides.
+For reduced motion, prepare the native model and data without installing a step callback. Prepare active particle state in either rigid mode.
+Preserve reset, model refresh, observables and contact export for the active rigid mode and particles.
 Guard inherited methods that read VBD-only state. Share validation and the optimizer lifecycle.
 Extend `NeDOStateData` with optional reduced views. Retain the scalar step size and existing body and particle fields.
 Keep the existing force and acceleration calculations separate. No common physics interface or factory.
