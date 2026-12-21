@@ -12,12 +12,12 @@ Compare each path with its own features, residuals, proposed updates, applied up
 Use the rigid chain, cloth and contact cases (`test_nedo.py:873-918, 984-1008`) and native coupled trees (`test_nedo_reduced.py:157-184`).
 Establish replay tolerances and warm timing on the original configurations. No training or weight conversion.
 
-## 2. Build the public entry point and the two private paths
+## 2. Implement both calculations in SolverNeDO
 
 Implement one class under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
-Read each active optimizer’s `formulation` class attribute and construct the required physics before binding. Keep backend imports lazy.
+Use the optimizer’s `formulation` label to branch directly inside `SolverNeDO`. Load MuJoCo only for reduced solves.
 Share validation, optimizer lifecycle, state notifications, reset and diagnostics.
-Keep position residual evaluation and native acceleration evaluation in separate private modules.
+Keep the existing force and acceleration calculations separate. No common physics interface or factory.
 Adapt the generalized joint network to `NeuralDynamicsOptimizer` using its original feature packing, scales and history.
 Preserve direct updates, search and inference restrictions of the reduced reference (`solver_nedo_reduced.py:117-142, 303-357`).
 Retain maximal rigid and deformable updates from the same force pass (`solver_nedo.py:576-611`).

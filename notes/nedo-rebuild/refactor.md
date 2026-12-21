@@ -3,7 +3,7 @@
 - Build one public solver with one rigid coordinate mode per instance.
 - Read the [source review](inputs/solver-review.md).
 - References use `newton-neural` at `a0099d8`, reduced files at `480fceb` and Newton 1.8.0 under `newton/_src/`.
-- Pseudo code shows the proposed wrapper. The two numerical paths keep their trained objectives.
+- The pseudocode shows where SolverNeDO selects the calculation. Keep each trained objective.
 - Review draft, 2026-12-21. See the [decisions](decisions.md) and [rebuild plan](plan.md). No runtime change.
 
 ## 1.1 Intent
@@ -15,14 +15,14 @@ Both can share an optimizer lifecycle while retaining their numerical rules.
 At construction, infer the rigid formulation from `rigid_optimizer` (Anka, 2026-12-21, chat).
 The optimizer states which formulation it expects. The solver evaluates the physics and integrates the state.
 Keep the original weights, features, physical residuals and integration rules (Anka, 2026-12-21, chat).
-Bind only the physics and optimizers needed by the selected mode.
+Allocate only the required buffers and bind the active optimizers.
 Keep each instance's history independent, even when weights match.
 
 ## 1.2 Old and new
 
 | | Today (file:line) | New |
 | --- | --- | --- |
-| Public solver | Maximal inherits VBD (`solver_nedo.py:50`). Reduced wraps MuJoCo (`solver_nedo_reduced.py:74-81, 129-149`). | One `SolverNeDO(SolverBase)`. Compose the selected numerical path privately. |
+| Public solver | Maximal inherits VBD (`solver_nedo.py:50`). Reduced wraps MuJoCo (`solver_nedo_reduced.py:74-81, 129-149`). | One `SolverNeDO(SolverBase)`. Branch directly inside the solver. |
 | Maximal | Bodies and particles read the same force pass (`solver_nedo.py:576-611`). | Retain rigid-only, deformable-only and joint rigid-deformable scenes on this path. |
 | Reduced | Native acceleration solve on CUDA with complete moving trees (`solver_nedo_reduced.py:117-142`, `reduced.py:264-284`). | Preserve that contract. Use only the generalized reduced network. |
 | Optimizers | Two learned subclasses and a reduced container derived from `nn.Module` (`nedo/learned.py:46`, `reduced.py:209-216`). | Every solver-facing optimizer inherits `NeuralDynamicsOptimizer`. Adapt the existing shared network inside the reduced subclass. |
@@ -63,8 +63,8 @@ Keep checkpoints and optimizer state out of the parent Newton model.
 ## 1.4 Input types
 
 **Optimizer declaration** (Anka, 2026-12-21, chat). Each optimizer class declares `formulation`.
-`SolverNeDO` reads this class attribute and constructs the corresponding physics once at initialization.
-Read it before `bind` so backend construction can supply the right state views.
+`SolverNeDO` reads this label before `bind` to select the buffers and calculations.
+The label has no methods. There is no separate physics interface or factory.
 This lets custom optimizers use either convention without a solver-side list of concrete network classes.
 
 | Member | dtype, shape | Reference path | Meaning |
@@ -120,51 +120,43 @@ Keep the physical acceleration warm start separate from the network history
 ```
 class SolverNeDO(SolverBase)
 
-__init__(model, ...):                                            # solver_nedo.py:127
-    _validate_optimizer_slots(rigid_optimizer, particle_optimizer)  # base class and compatible roles
+__init__(model, ...):
     if solver integrates bodies and rigid_optimizer is None:
-        rigid_optimizer = NeDORigid()                            # packaged default
-    rigid_kind = _resolve_formulation(rigid_optimizer, rigid slot)   # absent when no rigid solve
-    if rigid_kind == Formulation.REDUCED:
-        _validate_reduced_model(model, particle_optimizer)       # rigid-only, supported layouts and device
-        path = _create_acceleration_path(model)
+        rigid_optimizer = NeDORigid()
+    if model has particles and particle_optimizer is None:
+        particle_optimizer = NeDODeformable()
+    validate optimizer slots and model compatibility
+    self._reduced = rigid_optimizer is not None and rigid_optimizer.formulation == Formulation.REDUCED
+    if self._reduced:
+        set up SolverMuJoCo with self._mujoco_warp_step
     else:
-        if model has particles and particle_optimizer is None:
-            particle_optimizer = NeDODeformable()
-        particle_kind = _resolve_formulation(particle_optimizer, particle slot)
-        path = _create_position_path(model, rigid_kind, particle_kind)
-    path.optimizers = _active_optimizers(model, rigid_optimizer, particle_optimizer)
-    for optimizer in path.optimizers:
-        optimizer.bind(self)                                     # local state and caches
+        allocate buffers for active bodies and particles
+    for optimizer in active optimizers:
+        optimizer.bind(self)
 
-step(state_in, state_out, control, contacts, dt, *, observables=None):  # solver_nedo.py:331
-    path.begin(state_in, state_out, control, contacts, dt)       # predict or initialize native acceleration
-    for optimizer in path.optimizers:
-        optimizer.initialize(path.data)                         # set up step views
-    for k in range(iterations):
-        path.evaluate(k)                                        # position forces or native residual
-        for optimizer in path.optimizers:
-            proposal[optimizer] = optimizer.iterate(path.data, clear_history = (k == 0))
-        path.apply(proposal)                                    # filter, truncate or search in native units
-        for optimizer in path.optimizers:
-            optimizer.commit(path.applied[optimizer])           # record the realized change
-        if path uses reduced line search:
-            path.reset_rejected_history()                       # clear rejected worlds only
-    path.finish(state_out, observables)                          # final state and requested outputs
-
-reset(state, world_mask=None, flags=None):                        # solver_nedo.py:373
-    path.reset_physics(state, world_mask, flags)                  # predictor and physical history
-    for optimizer in path.optimizers:
-        optimizer.reset(world_mask)
+step(state_in, state_out, control, contacts, dt, *, observables=None):
+    if self._reduced:
+        self._backend.step(state_in, state_out, control, contacts, dt, observables=observables)
+        return
+    predict body poses and particle positions
+    for each iteration:
+        self._evaluate_forces(...)
+        get all active proposals from the same force evaluation
+        apply filtered and truncated updates and commit the applied changes
+    write final state and requested outputs
 ```
 
-Existing names include `step`, `reset` and the optimizer lifecycle
-(`solver_nedo.py:331-340, 373-390`, `nedo/optimizer.py:74-104`).
-The private path helpers are proposed. They express the logical order of operations.
-Keep fused evaluation where it produces the same inputs, outputs and history.
-The first-iteration flag invokes the checkpoint's history policy (`nedo/learned.py:268-274`).
-The position path reads both proposals before applying either.
-The acceleration path keeps the native integration and search semantics.
+The reduced branch uses the existing MuJoCo callback. It evaluates forward dynamics,
+runs the generalized acceleration iterations and integrates once
+(`solver_nedo_reduced.py:129-149, 209-230, 303-357`).
+The position branch preserves the shared force evaluation (`solver_nedo.py:576-611`).
+
+Both branches use the existing optimizer calls (`nedo/optimizer.py:74-104`).
+Call `initialize(data)` once per step, then `iterate(data, clear_history=(k == 0))` and
+`commit(applied)` each iteration. Preserve the checkpoint's history policy (`nedo/learned.py:268-274`).
+For reduced search, clear history only for rejected worlds.
+On solver reset, reset the selected worlds' physical state and call `optimizer.reset(world_mask)`
+for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213-216`).
 
 ## 1.7 Forks
 
@@ -172,7 +164,7 @@ The acceleration path keeps the native integration and search semantics.
 | --- | --- | --- | --- |
 | Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
 | Optimizer argument | closed | Anka, 2026-12-21, chat. The supplied `rigid_optimizer` determines the formulation. | Constructor compatibility. |
-| Formulation selection | closed | Anka, 2026-12-21, chat. Read the optimizer class attribute and construct the physics in the solver. | Substitute a custom subclass. |
+| Formulation selection | closed | Anka, 2026-12-21, chat. Branch directly in SolverNeDO using the optimizer class attribute. | Substitute a custom subclass. |
 | Custom optimizers | Design decision | Allow legacy slot defaults for undeclared optimizers or require an explicit formulation on every custom class. | Existing custom optimizer replay. |
 
 ## 1.8 Open questions for the reviewer

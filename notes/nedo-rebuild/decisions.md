@@ -14,13 +14,13 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | --- | --- | --- |
 | S1 | One `SolverNeDO` with a single rigid formulation per instance | agreed |
 | S4 | Both formulations use `rigid_optimizer`. Remove the separate coordinate selector. | agreed |
-| S7 | Each optimizer class declares `formulation`. SolverNeDO constructs the corresponding physics. | agreed |
+| S7 | Each optimizer class declares a `formulation` label. `SolverNeDO` branches on it directly. | agreed |
 | S6 | How to handle existing custom optimizers with no formulation declaration | pending |
 
 2026-12-21, Anka, chat. “传入什么optimizer就用什么formulation啊” closes S4.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
 
-2026-12-21, Anka, chat. “A” closes S7. Dispatch by the declared formulation, independently of the concrete optimizer class.
+2026-12-21, Anka, chat. “A” closes S7. Dispatch by the class attribute, independently of the concrete optimizer class. Anka rejected a separate physics abstraction.
 
 ## Deferred research
 
