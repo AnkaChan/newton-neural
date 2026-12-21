@@ -19,9 +19,10 @@ At the start of round k, the solver has body poses and particle positions.
 4. Commit the body change and then the particle displacement. Copy the particle
    positions to `state_out`. The reference commits the body change earlier,
    before moving particles (`solver_nedo.py:613-669`).
-5. The reference calls Newton's attachment multiplier kernel after both writes
-   (`solvers/vbd/solver_vbd.py:3004-3020`). [S21](inputs/force-probe.md) proposes
-   skipping that kernel. The next force pass still uses both updated positions.
+
+The next force pass uses both updated positions. The [S21 decision](inputs/force-probe.md)
+omits the reference loop's per-round attachment multiplier update
+(`solvers/vbd/solver_vbd.py:3004-3020`).
 
 A particle proposal must never read a body pose from halfway through a round.
 The order of writes still matters for truncation. Preserve the reference order.

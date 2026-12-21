@@ -21,7 +21,7 @@ and its own trained features, direction, scale and history.
 | --- | --- | --- |
 | Forces | One routine initializes inertia, adds other forces and masks kinematic rows (`solver_nedo.py:717-929`). | Split the routine into particle, body and interaction calculations with the same order and buffers. |
 | Contact | One kernel writes both reactions (`nedo/kernels.py:794-805`). | Keep one evaluation per contact. Preserve the existing self-contact and body-body passes. |
-| Attachments | VBD updates a multiplier after every round. NeDO reads only the penalty and attachment geometry (`solvers/vbd/solver_vbd.py:3004-3020`, `nedo/kernels.py:1379-1432`). | Keep the step-start penalty calculation. Omit the per-round multiplier update, subject to S21. |
+| Attachments | VBD updates a multiplier after every round. NeDO reads only the penalty and attachment geometry (`solvers/vbd/solver_vbd.py:3004-3020`, `nedo/kernels.py:1379-1432`). | Keep the step-start penalty calculation. Omit the per-round multiplier update (S21). |
 | Network execution | Both subclasses call `LearnedOptimizer._network` (`nedo/learned.py:154-178`). | Keep the same deployment code, separate graphs, parameters and buffers. |
 | History | Both call `_store_history` with different quantities (`nedo/rigid.py:212-227`, `nedo/deformable.py:257-265`). | Keep the conversion in each subclass. Share storage, group reset and finite checks. |
 
@@ -69,6 +69,12 @@ For one particle at position x with inertial target y, the solver writes
 `m (y - x) / dt²` first. It adds elasticity, damping, attachments and contact.
 It then masks kinematic rows. The particle optimizer takes the negative of that
 sum as the gradient (`nedo/kernels.py:45-59`, `nedo/optimizer_kernels.py:296-311`).
+
+For an attachment, let C be the offset from its anchor to the particle.
+Let C₀ be the offset at the start of the time step. A finite spring contributes
+`−k C − kd (C − C₀) / dt` to the particle. For a hard attachment use `−ρ C`
+with ρ computed once per step. Apply the opposite force and its moment to
+the dynamic body (`nedo/kernels.py:1400-1432`). Neither case uses a multiplier.
 
 For bodies, evaluate translation at the center of mass and use the orientation
 error for the inertial torque. Add joint and interaction loads before masking.
@@ -169,10 +175,9 @@ writer (`nedo/learned.py:280-303`).
 
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
-| S21. Force assembly | proposed | Three private methods with penalty-only attachments, or preserve the VBD multiplier update too | [Attachment probe](inputs/force-probe.md) |
+| S21. Attachments | closed | Keep the penalty law and omit the per-round multiplier update | [Attachment probe](inputs/force-probe.md) |
 | S22. Optimizer internals | proposed | Separate iteration methods with shared utilities, or a common iteration method with subclass hooks | Compare features, proposed changes and committed history |
 
 ## 2.8 Open questions for the reviewer
 
-1. Can NeDO omit the unused per-round attachment multiplier update while preserving the penalty calculation?
-2. Should the two packaged optimizers keep their own `iterate` methods and share only common operations?
+1. Should the two packaged optimizers keep their own `iterate` methods and share only common operations?

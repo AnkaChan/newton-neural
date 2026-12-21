@@ -8,6 +8,7 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 - Let `SolverNeDO._advance` run the loop and call VBD methods directly.
 - Use one shared iteration count. Run every active optimizer once per round and commit the applied change. No line search.
 - Use the optimizer arguments to identify their roles. Use VBD registration and defaults in phase one.
+- Defer the augmented Lagrangian method (ALM). Use the existing penalty forces.
 - Defer reduced stepping, MuJoCo attributes, reduced data fields and all interaction between rigid modes or separate solvers.
 
 ## Active review
@@ -18,8 +19,12 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 | S16 | B. Port required conversions into NeDO. Use MJWarp functions without a `SolverMuJoCo` instance. | agreed for later |
 | S19 | B. [NeDO owns the loop](refactor.md#16-pseudo-code). Evaluate forces, propose both updates, apply both and commit both. | agreed |
 | S20 | A. Omit `formulation` in phase one. Keep the existing base class check. | agreed |
-| S21 | [Force assembly](force-optimizer.md#26-pseudo-code). Keep penalty forces and skip the unused attachment multiplier update. | proposed |
+| S21 | [Force assembly](force-optimizer.md#26-pseudo-code). Keep penalty forces and skip the unused attachment multiplier update. | agreed |
 | S22 | [Optimizer internals](force-optimizer.md#25-data-structures). Keep two feature and history conversions with shared inference and storage. | proposed |
+
+Anka, chat. “目前可以先不考虑ALM” closes S21 for phase one. Keep the existing
+attachment law and the step-start penalty calculation. Omit the per-round
+multiplier update. See the [CPU comparison](inputs/force-probe.md).
 
 Anka, chat. “B” continues design review with the force pass and optimizer internals.
 Implementation remains pending.

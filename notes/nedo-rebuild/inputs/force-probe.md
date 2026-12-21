@@ -1,6 +1,6 @@
 # Do NeDO attachments use the VBD multiplier?
 
-The [force design](../force-optimizer.md) proposes skipping one VBD kernel.
+The [force design](../force-optimizer.md) omits VBD's per-round attachment multiplier update in phase one.
 Keep the attachment force and the step-start penalty calculation.
 
 ## Source check

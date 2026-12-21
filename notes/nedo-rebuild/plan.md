@@ -34,8 +34,9 @@ derived from `NeuralDynamicsOptimizer` that record inputs and return known updat
 - Keep `SolverVBD` inheritance. Replace the `super().step` call in `_advance`
   with [NeDO's own schedule](iteration.md#step-order). Remove the two solve hook
   overrides. Keep private Newton imports and version checks in `vbd_access.py`.
-  Update its method list, attachment fields and kernel imports for the calls NeDO
-  now makes directly (`nedo/vbd_access.py:20-52, 74-87, 142-150`).
+  Update the method list for direct calls. Keep the existing attachment penalty
+  field (`nedo/vbd_access.py:74-87, 142-143`). Let Newton manage any private
+  multiplier storage used by its initialization and reset methods.
 - Build the [shared iteration](refactor.md#16-pseudo-code) with one `NeDOStateData`
   per solver. Reuse the force kernels and trained optimizers. Preserve state views,
   sign conventions, normalization, filters and truncation.
@@ -63,8 +64,9 @@ with the rebuilt loop. Check the Newton version error for missing private names
 (`test_nedo.py:866-871`).
 
 Run the [attachment comparison](inputs/force-probe.md) with the new force pass.
-If S21 is accepted, check for zero per-round multiplier launches and keep the
-step-start penalty calculation. Otherwise retain the reference launch order.
+For scenes with attachments, verify one penalty initialization per step, one
+attachment force evaluation per round and zero multiplier update launches.
+Compare both finite and infinite stiffness cases with the reference.
 Compare gradients, packed features, network directions, scales and histories for
 each checkpoint. Force a truncated update and verify that rigid history stores
 the applied direction while particle history stores actual displacement

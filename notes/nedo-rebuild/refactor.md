@@ -118,8 +118,6 @@ SolverNeDO._advance
         _propose_updates(first)               # no position writes
         _apply_updates                        # body first, then particles
         _commit_updates                       # actual changes after truncation
-        if particle-body attachments exist
-            update_duals_particle_body_attachments  # pending S21
     if contact forces were requested
         _export_contact_forces                # final positions, before finalization
     _snapshot_rigid_contact_history
@@ -128,7 +126,9 @@ SolverNeDO._advance
 ```
 
 Preserve Newton's setup, detection and output order
-(`solvers/vbd/solver_vbd.py:2937-2960, 2974-3020, 3037-3048`).
+(`solvers/vbd/solver_vbd.py:2937-2960, 2974-2998, 3037-3048`).
+Initialize attachment penalties once per step. Recompute attachment forces
+each round using the [existing penalty law](inputs/force-probe.md#source-check).
 Use NeDO's existing initialization and finalization overrides
 (`solver_nedo.py:440-548, 671-715`). Keep the current rejection of tendons
 (`solver_nedo.py:181-184`). See the [phase details](iteration.md#step-order).
