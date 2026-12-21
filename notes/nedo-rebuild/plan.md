@@ -27,9 +27,10 @@ Write the new `SolverNeDO(SolverVBD)` in an isolated implementation branch.
 Keep the reference unchanged for comparison. Start with two test optimizers
 derived from `NeuralDynamicsOptimizer` that record inputs and return known updates.
 
-- Set up the constructor, VBD registration and default handling. Validate optimizer
-  flags before binding. Load no unused weights. Test direct and inherited flags,
-  missing flags, swapped arguments and models with optional attributes omitted.
+- Set up the constructor, VBD registration and default handling.
+  Check that custom optimizers work in both roles without extra class attributes.
+  Reject an object outside the base class for an active argument (`test_nedo.py:850-851`).
+  Check defaults with optional attributes omitted. Load no unused weights.
 - Build the [shared iteration](refactor.md#16-pseudo-code) with one `NeDOStateData`
   per solver. Reuse the force kernels and trained optimizers. Preserve state views,
   sign conventions, normalization, filters and truncation.
@@ -55,8 +56,8 @@ Keep existing joint, self-contact and external rigid tests
 
 Run the CPU suite and compare eager and captured GPU execution after warm-up.
 Check allocations during replay, reset behavior, compile time, step time and memory.
-Confirm that the checkpoint hashes still match. Document the custom optimizer flag
-and provide a migration example. Submit the code separately against `ankac/nedo-solver`
+Confirm that the checkpoint hashes still match. Document the expected update shape
+for each optimizer argument. Submit the code separately against `ankac/nedo-solver`
 after design review.
 
 ## Future plan
@@ -66,7 +67,8 @@ after design review.
 Revisit reduced only after the maximal and particle paths pass review.
 Use the generalized checkpoint at `480fceb`. Preserve its acceleration objective and
 history. The supplied rigid optimizer selects one rigid mode per instance.
-At that stage revisit dual attribute registration, reduced data views and native options.
+Revisit the `formulation` class flag, dual attribute registration, reduced data views
+and native options at that stage.
 
 S16 option B keeps model, index, state, control and contact conversion inside NeDO.
 Use selected MJWarp functions directly without constructing a `SolverMuJoCo` instance

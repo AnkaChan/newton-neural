@@ -6,7 +6,7 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 
 - Rebuild one `SolverNeDO` for maximal rigid bodies and deformable particles. Keep the weights and objectives.
 - Use one shared iteration count. Run every active optimizer once per round and commit the applied change. No line search.
-- Keep the optimizer class flag for argument validation. Use VBD registration and defaults in phase one.
+- Use the optimizer arguments to identify their roles. Use VBD registration and defaults in phase one.
 - Defer reduced stepping, MuJoCo attributes, reduced data fields and all interaction between rigid modes or separate solvers.
 
 ## Active review
@@ -16,6 +16,10 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 | S18 | Maximal rigid bodies and deformable particles only | agreed |
 | S16 | B. Port required conversions into NeDO. Use MJWarp functions without a `SolverMuJoCo` instance. | agreed for later |
 | S19 | [Stage both proposals in one private method called by the first VBD hook](refactor.md#16-pseudo-code), including cloth alone. | proposed |
+| S20 | A. Omit `formulation` in phase one. Keep the existing base class check. | agreed |
+
+Anka, chat. S20 supersedes the flag requirements in S6, S7 and the S12 note for phase one.
+Revisit the flag when adding reduced dynamics.
 
 ## Earlier two-mode review
 

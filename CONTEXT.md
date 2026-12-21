@@ -18,8 +18,9 @@ The solver's per-step view of the inputs to its optimizers. Each solver instance
 **Applied update**:
 The change the solver actually made after any filtering, truncation or rounding. The optimizer receives it through `commit(applied)`.
 
-**Optimizer formulation**:
-The `formulation` class attribute tells SolverNeDO which calculation an optimizer supports. A custom optimizer can declare it or inherit it.
+**Optimizer role**:
+The argument `rigid_optimizer` selects the optimizer for body pose updates.
+The argument `particle_optimizer` selects the optimizer for particle displacements.
 
 **Objective**:
 The physical quantity a solver iteration seeks to minimize. The coordinate choice determines which variables can change, while the objective defines the residual used to propose that change.

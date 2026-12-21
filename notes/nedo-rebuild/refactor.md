@@ -26,7 +26,7 @@ Use it as a numerical reference for a fresh implementation of the iteration.
 | Step | `_advance` calls the inherited step (`solver_nedo.py:357-371`). | Keep the Newton loop, collision schedule and finalization. |
 | Proposals | The rigid hook evaluates forces and calls both optimizers (`solver_nedo.py:568-611`). | Give one private method, `_propose_updates`, responsibility for both proposals. Call it even for cloth alone. |
 | Application | Two hooks update poses and particles in order (`solver_nedo.py:613-669`). | Each hook consumes one staged update and commits its result. |
-| Custom optimizers | Binding checks the base class (`solver_nedo.py:314-328`). | Check the optimizer's class flag against its argument before binding. |
+| Custom optimizers | Binding checks the base class (`solver_nedo.py:314-328`). | Keep the base class check. The constructor argument determines the role. |
 
 ## 1.3 Argument list
 
@@ -57,15 +57,14 @@ There is no joint coordinate argument or second iteration count.
 
 Every optimizer inherits `NeuralDynamicsOptimizer`, directly or through `LearnedOptimizer`
 (`nedo/optimizer.py:59-104`, `nedo/learned.py:46`).
-Keep the agreed `formulation` class flag for validation. The values below are proposed.
+The constructor argument tells the solver which update to expect. Existing custom
+optimizers need no new class attribute.
 
-| Argument | Expected flag | Packaged optimizer | Output in world coordinates |
-| --- | --- | --- | --- |
-| `rigid_optimizer` | `"maximal"` | `NeDORigid` | [B, 6] center of mass translation (m) and rotation vector (rad) |
-| `particle_optimizer` | `"deformable"` | `NeDODeformable` | [P, 3] displacement (m) |
+| Argument | Packaged optimizer | Output in world coordinates |
+| --- | --- | --- |
+| `rigid_optimizer` | `NeDORigid` | [B, 6] center of mass translation (m) and rotation vector (rad) |
+| `particle_optimizer` | `NeDODeformable` | [P, 3] displacement (m) |
 
-Custom optimizers must declare or inherit the flag. Reject missing, unknown or misplaced
-flags at construction. This changes the contract for existing custom optimizers.
 Keep defaults for omitted arguments. Bind and load weights only for active optimizers
 (`solver_nedo.py:286-287, 314-328`). When an external solver owns rigid motion, NeDO
 still advances active particles (`test_nedo.py:1441-1458`).
@@ -160,7 +159,7 @@ Apply updates directly with the existing safety filters and truncation. No line 
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
 | Scope | closed, S18 | Maximal bodies and deformable particles | Rigid chain, cloth and contact |
-| Optimizer type | closed, S6 and S7 | Validate the class flag | Direct custom subclass |
+| Optimizer role | closed, S20 | Use the constructor argument | Direct custom subclass in each role |
 | Schedule | closed, S14 and S17 | One proposal and commit per active optimizer per round | Count calls and compare histories |
 | Proposal ownership | proposed | One private method called by the first VBD hook | Trace the cloth-only case |
 
