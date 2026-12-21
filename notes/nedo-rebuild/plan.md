@@ -15,6 +15,8 @@ Establish replay tolerances and warm timing on the original configurations. No t
 ## 2. Implement both calculations in SolverNeDO
 
 Implement `SolverNeDO(SolverVBD)` under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
+At builder registration, accept the rigid optimizer class and call the matching Newton registration method.
+Keep the one-argument VBD default. Defer network construction to the caller or solver setup.
 Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
 Retain VBD initialization and step scheduling for maximal and particle solves. Keep NeDO force and update overrides.
 For reduced solves, initialize common Newton state directly and create only the MuJoCo backend.
@@ -29,6 +31,10 @@ Preserve direct updates, search and inference restrictions of the reduced refere
 Retain maximal rigid and deformable updates from the same force pass (`solver_nedo.py:576-611`).
 
 **Exit when** default and explicit maximal calls agree and the generalized reduced optimizer selects the native acceleration path on its own.
+Finalize separate builders for default, explicit maximal and reduced registration. Verify the selected fields
+(`vbd.rigid_joint_linear_ke` and `mujoco.condim`) against direct Newton registration.
+Test an inherited flag and an optimizer whose constructor requires arguments. Registration must never instantiate it.
+Reject instances, missing flags and non-rigid classes before modifying the builder.
 For each flag, test a custom optimizer that subclasses `NeuralDynamicsOptimizer` directly.
 Verify that subclasses inherit the flag. In each argument, test a custom optimizer with no flag.
 Require construction to fail before backend allocation or binding for missing, unknown or incompatible flags.

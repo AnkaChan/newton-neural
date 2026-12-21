@@ -3,7 +3,6 @@
 - Build one public solver with one rigid coordinate mode per instance.
 - Read the [source review](inputs/solver-review.md).
 - References use `newton-neural` at `a0099d8`, reduced files at `480fceb` and Newton 1.8.0 under `newton/_src/`.
-- The pseudocode shows where SolverNeDO selects the calculation. Keep each trained objective.
 - Review draft, 2026-12-21. See the [decisions](decisions.md) and [rebuild plan](plan.md). No runtime change.
 
 ## 1.1 Intent
@@ -13,7 +12,6 @@ The reduced path iterates on generalized acceleration before integrating once (`
 Both can share an optimizer lifecycle while retaining their numerical rules.
 
 Read `rigid_optimizer.formulation` to choose maximal or reduced coordinates (Anka, 2026-12-21, chat).
-The solver evaluates the physics and integrates the state.
 Keep the original weights, features, physical residuals and integration rules (Anka, 2026-12-21, chat).
 Allocate only the required buffers and bind the active optimizers.
 Keep each instance's history independent, even when weights match.
@@ -49,36 +47,34 @@ Use one rigid optimizer argument. There is no separate mode switch.
 Resolve the optimizer before importing the backend or allocating its buffers.
 Keep the existing defaults and omit unused families (`solver_nedo.py:286-287, 314-328`).
 
-| Proposed call | Result |
-| --- | --- |
-| `SolverNeDO(model)` | Use the packaged maximal optimizer for active bodies and the packaged deformable optimizer for particles. |
-| `SolverNeDO(model, rigid_optimizer=NeDORigid())` | Use maximal coordinates. |
-| `SolverNeDO(model, rigid_optimizer=generalized_reduced)` | Use reduced coordinates with the supplied generalized optimizer and its trained weights. |
-| `SolverNeDO(cloth_model, particle_optimizer=cloth)` | Bind the particle optimizer alone for a particle-only scene. |
-
+For particle-only models bind only the particle optimizer. For active bodies the default is `NeDORigid`.
 Map `iterations` to the reduced path's `neural_iterations` (`solver_nedo_reduced.py:104-114`).
 Retain direct reduced updates by default and the compatible search option (`solver_nedo_reduced.py:109-124, 329-357`).
 Keep checkpoints and optimizer state out of the parent Newton model.
 
+**Builder registration** (Anka, 2026-12-21, chat). Pass the optimizer class before importing the scene.
+Pass an instance with the same flag when constructing the solver.
+
+```python
+optimizer_cls = NeDOReduced
+builder = newton.ModelBuilder()
+SolverNeDO.register_custom_attributes(builder, rigid_optimizer=optimizer_cls)
+# Build or import the scene here.
+model = builder.finalize()
+solver = SolverNeDO(model, rigid_optimizer=optimizer_cls())
+```
+
+The class method accepts `rigid_optimizer: type[NeuralDynamicsOptimizer] = NeDORigid` as a keyword.
+Read the flag without constructing a network. Maximal and particle-only calls use VBD registration by default.
+Reduced calls use MuJoCo registration. Keep backend selection inside `SolverNeDO`
+(`solvers/vbd/solver_vbd.py:2531-2553`, `solver_nedo_reduced.py:99-102`, `solvers/mujoco/solver_mujoco.py:1468-1486`).
+
 ## 1.4 Input types
 
 Each optimizer must declare or inherit a `formulation` class attribute (Anka, 2026-12-21, chat).
-A custom optimizer can inherit directly from `NeuralDynamicsOptimizer` and declare the calculation it supports.
-The solver reads the flag once at construction. If it is missing, construction fails before backend allocation or binding.
-Omitting an optimizer argument still selects the packaged default when needed. Passing a custom optimizer without the flag is an error.
-
-Proposed spelling, following the class attributes in `nedo/learned.py:62-68`.
-
-```python
-# In NeuralDynamicsOptimizer
-formulation: ClassVar[Literal["maximal", "reduced", "deformable"]]
-
-
-# In a custom optimizer that implements the reduced update
-class MyReducedOptimizer(NeuralDynamicsOptimizer):
-    formulation = "reduced"
-    ...
-```
+Custom optimizers can inherit directly from `NeuralDynamicsOptimizer`.
+The proposed type is `ClassVar[Literal["maximal", "reduced", "deformable"]]` (`nedo/learned.py:62-68`).
+A missing flag fails validation before registration or solver setup.
 
 | Argument | Packaged class | Proposed flag | Calculation |
 | --- | --- | --- | --- |
@@ -89,7 +85,6 @@ class MyReducedOptimizer(NeuralDynamicsOptimizer):
 Here `NeDOReduced` denotes the proposed solver-facing class for the generalized network.
 The reference class currently inherits `nn.Module` (`reduced.py:209-216`).
 Check that each optimizer inherits `NeuralDynamicsOptimizer`. Reject unknown flag values and values incompatible with the argument before binding.
-The flag stays on the class. It adds no checkpoint field or solver argument.
 
 The reduced reference rejects particles and assumes matching layouts across worlds
 (`solver_nedo_reduced.py:83-86, 119-120`). Check the model before binding.
@@ -160,6 +155,13 @@ Keep the physical acceleration warm start separate from the network history
 
 ```
 class SolverNeDO(SolverVBD)
+
+register_custom_attributes(builder, *, rigid_optimizer=NeDORigid):
+    require a NeuralDynamicsOptimizer class with a rigid formulation
+    if rigid_optimizer.formulation == "reduced":
+        SolverMuJoCo.register_custom_attributes(builder)
+    else:
+        SolverVBD.register_custom_attributes(builder)
 
 __init__(model, ...):
     if solver integrates bodies and rigid_optimizer is None:
@@ -235,14 +237,13 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Reduced update | closed | Anka, 2026-12-21, chat. Return `Δqacc`. Keep scale conversion and history normalization in the optimizer. | Compare proposals and committed histories. |
 | Step data | closed | Anka, 2026-12-21, chat. Extend `NeDOStateData` with optional reduced views. | Check shapes, signs and buffer ownership. |
 | Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
-| Builder attributes | open | Register both namespaces together or select one from the optimizer. | Finalize a model and inspect its attributes. |
+| Builder attributes | closed | Anka, 2026-12-21, chat. Select the registration method from the optimizer class. | Inspect fields after finalization. |
+| Missing attributes | open | Allow backend defaults or require registration. | Compare models built with and without registration. |
 
 ## 1.8 Open questions for the reviewer
 
-`register_custom_attributes(builder)` runs before model finalization and solver construction.
-The two references register different namespaces
-(`solvers/vbd/solver_vbd.py:2531-2553`, `solver_nedo_reduced.py:99-102`, `solvers/mujoco/solver_mujoco.py:1468-1486`).
+Newton registers equality constraints even without a MuJoCo solver (`sim/builder.py:2500-2504`).
+The presence of `model.mujoco` alone cannot establish which registration method ran.
 
-1. Which attributes should `SolverNeDO.register_custom_attributes` register?
-   - A. Keep the existing one-argument call and register both namespaces. The builder carries extra attributes and can defer optimizer selection until solver construction.
-   - B. Accept an optional `rigid_optimizer` during registration. Use its flag to register only the required namespace. Default to VBD and check for mismatches at solver construction.
+1. If optional backend fields are absent, should NeDO use the backend defaults or require explicit registration?
+   Both choices must reject a model missing data required for the selected solve.
