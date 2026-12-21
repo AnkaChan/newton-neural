@@ -19,6 +19,13 @@ Trace two iterations with a body touching cloth, cloth alone and a reduced batch
 Compare inputs and histories at each call using the [iteration checks](iteration.md#25-checks-that-distinguish-correct-schedules).
 Verify one finalization or integration per step before tuning capture or fused inference.
 
+### Verify two-way reduced and particle updates
+
+Implement the [trial pose and reaction projection proposal](reduced-particles.md) after the independent references agree.
+Check the predictor against final integration, then test force signs and virtual work before connecting the optimizers.
+Verify one shared contact evaluation per outer iteration, including line search and rollback. Compare one-way and two-way traces.
+Test stability with increasing stiffness and decreasing time step. Preserve the checkpoints and report failure cases.
+
 ### Move reduced stepping into NeDO
 
 1. Trace the existing callback at entry, first residual, every accepted or rejected update, integration and export.

@@ -17,7 +17,7 @@ several trials without adding particle iterations or committing history for a tr
 
 The last cell is a rebuild requirement. The reduced reference rejects particle models
 (`solver_nedo_reduced.py:117-120`). Its rigid-only restriction must stay local to the backend.
-The exchange of contact and attachment forces in this cell is open.
+See the [two-way contact proposal](reduced-particles.md) for this combination.
 
 ## 2.2 What the solver shares
 
@@ -66,12 +66,17 @@ _solve(...):
         initialize particle predictions, self-contact and truncation buffers
     for optimizer in active optimizers:
         optimizer.initialize(data)
-    if reduced:
-        self._objective()                               # initial acceleration residual
+    if reduced and no particles:
+        self._objective()                               # initial rigid-only residual
     for k in range(iterations):
+        if reduced and particles:
+            predict trial body poses from step-start state and current qacc
         refresh scheduled contacts
         if maximal or particles:
             self._evaluate_forces(...)                  # active position terms, shared contacts once
+        if reduced and particles:
+            project current body reactions and replace the effective smooth force
+            self._objective()                           # same load for residual and search
         if rigid_optimizer is active:
             rigid_update = rigid_optimizer.iterate(data, clear_history=(k == 0))
         if particles:
@@ -110,7 +115,7 @@ The [migration audit](inputs/reduced-step.md) includes the CPU check and remaini
 can produce reaction forces and torques (`solver_nedo.py:884-910, 931-966, 1010-1023`).
 Replace the current assumption that any rigid optimizer owns maximal force buffers.
 A reduced iteration changes acceleration. It does not automatically produce an updated contact pose.
-A shared loop alone does not specify how to transfer reactions.
+The [proposed transfer](reduced-particles.md#33-return-the-reaction-to-generalized-coordinates) projects body wrenches at trial poses once per round.
 
 ## 2.5 Checks that distinguish correct schedules
 
@@ -125,9 +130,6 @@ A shared loop alone does not specify how to transfer reactions.
 For the proposed [reduced step](inputs/reduced-step.md), should the first implementation reuse Newton's
 model conversion and state mapping, or also port them into NeDO? Both options put the loop in NeDO.
 
-**Separate interaction question.**
-
-When cloth contacts a dynamic reduced body, should the cloth load act back on the mechanism in the same step?
-Two-way interaction requires a consistent body pose for contact evaluation and a generalized reaction in the rigid solve.
-One-way interaction uses prescribed body motion for the cloth and omits the reaction on the mechanism.
-Neither choice changes how often the particle optimizer runs. This concerns one solver instance only.
+**Interaction proposal.** Use the [matched predictor and two-way load](reduced-particles.md).
+Refresh each accepted pose before the next contact pass. Keep the load fixed during a reduced search.
+Compare with one-way motion as a diagnostic baseline.

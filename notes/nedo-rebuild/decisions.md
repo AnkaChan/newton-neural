@@ -23,7 +23,7 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S12 | Allow missing optional attributes and use Newton defaults. Reject missing required data. | agreed |
 | S13 | How should callers pass native MuJoCo options to the reduced solve? | deferred |
 | S14 | [Core iteration design](iteration.md). Schedule active particles every iteration, regardless of rigid coordinates. | agreed |
-| S15 | How should dynamic reduced bodies and particles exchange contact and attachment forces within one solver? | pending |
+| S15 | [Predict the trial body pose and project the opposite contact wrench each round](reduced-particles.md). Freeze that load during reduced search. | proposed |
 | S16 | NeDO calls MJWarp stages directly. Decide how much Newton model and state conversion to retain. | proposed |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
