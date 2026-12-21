@@ -4,7 +4,7 @@
 
 Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate interactions to Newton.
 
-- One public `SolverNeDO` chooses the rigid coordinates from the class of `rigid_optimizer` at construction. Omission selects the packaged maximal optimizer when rigid motion is needed.
+- One public `SolverNeDO` chooses the rigid coordinates from `rigid_optimizer.formulation` at construction. Omission selects the packaged maximal optimizer when rigid motion is needed.
 - Preserve the existing objectives, checkpoints and optimizer lifecycle. Keep the existing maximal body and particle force pass.
 - Defer all work on interactions between solver instances. No coupling API, retry policy or coupling benchmarks are required for this rebuild.
 
@@ -14,13 +14,14 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | --- | --- | --- |
 | S1 | One `SolverNeDO` with a single rigid coordinate mode per instance | agreed |
 | S4 | Both rigid modes use `rigid_optimizer`. Remove the separate coordinate selector. | agreed |
-| S7 | Use `isinstance` on the optimizer itself. Subclasses follow their parent. | agreed |
-| S6 | How to handle custom optimizers outside the three supported classes | pending |
+| S7 | Read the `formulation` flag on the optimizer class. Custom optimizers can inherit directly from `NeuralDynamicsOptimizer`. | agreed |
+| S6 | How to handle older custom optimizers without the flag | pending |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
 
-2026-12-21, Anka, chat. “直接用类本身去区分不行吗” revises S7. This removes the proposed class attribute and enum.
+2026-12-21, Anka, chat. “那还是在类里面加一个flag表示formulation吧” revises S7.
+The class flag replaces checks against concrete optimizer classes. The spelling of the flag values in the design is a proposal.
 
 ## Deferred research
 

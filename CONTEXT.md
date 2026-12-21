@@ -15,6 +15,9 @@ _Avoid_: Solver, integrator
 **Rigid coordinate mode**:
 The choice of maximal or reduced coordinates for all rigid dynamics in one solver instance.
 
+**Optimizer formulation**:
+The `formulation` class attribute tells SolverNeDO which calculation an optimizer supports. A custom optimizer can declare it or inherit it.
+
 **Generalized reduced optimizer**:
 One learned rule for reduced joints across different mechanisms. The same weights can serve multiple mechanisms with separate motion histories.
 _Avoid_: Robot-specific optimizer

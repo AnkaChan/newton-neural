@@ -15,7 +15,7 @@ Establish replay tolerances and warm timing on the original configurations. No t
 ## 2. Implement both calculations in SolverNeDO
 
 Implement one class under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
-Check `isinstance(rigid_optimizer, NeDOReduced)` directly in `SolverNeDO`. Load MuJoCo only for reduced solves.
+Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
 Share validation, optimizer lifecycle, state notifications, reset and diagnostics.
 Keep the existing force and acceleration calculations separate. No common physics interface or factory.
 Adapt the generalized joint network to `NeuralDynamicsOptimizer` using its original feature packing, scales and history.
@@ -23,7 +23,8 @@ Preserve direct updates, search and inference restrictions of the reduced refere
 Retain maximal rigid and deformable updates from the same force pass (`solver_nedo.py:576-611`).
 
 **Exit when** default and explicit maximal calls agree and the generalized reduced optimizer selects the native acceleration path on its own.
-Replay each case with a subclass of the corresponding optimizer. Verify that it runs the same calculation as its parent.
+For each flag, test a custom optimizer that subclasses `NeuralDynamicsOptimizer` directly.
+Verify that subclasses inherit the flag. Reject invalid values before allocating backend buffers.
 Verify that a particle-only scene loads no rigid weights. Reject a particle optimizer in the rigid slot.
 Check that a reduced scene with unsupported particles fails clearly. Both paths must reproduce their reference traces.
 Check the constructor, masks, reset, model refresh, control, observables and contact export for each path.

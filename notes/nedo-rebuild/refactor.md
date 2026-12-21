@@ -12,7 +12,7 @@ The current position path reads one force evaluation for bodies and particles (`
 The reduced path iterates on generalized acceleration before integrating once (`solver_nedo_reduced.py:218-230, 303-339`).
 Both can share an optimizer lifecycle while retaining their numerical rules.
 
-Use the class of `rigid_optimizer` to choose maximal or reduced coordinates (Anka, 2026-12-21, chat).
+Read `rigid_optimizer.formulation` to choose maximal or reduced coordinates (Anka, 2026-12-21, chat).
 The solver evaluates the physics and integrates the state.
 Keep the original weights, features, physical residuals and integration rules (Anka, 2026-12-21, chat).
 Allocate only the required buffers and bind the active optimizers.
@@ -62,18 +62,33 @@ Keep checkpoints and optimizer state out of the parent Newton model.
 
 ## 1.4 Input types
 
-Use `isinstance` so subclasses follow their parent’s calculation (Anka, 2026-12-21, chat).
-All three solver-facing classes inherit `NeuralDynamicsOptimizer` directly or indirectly.
+Each optimizer declares or inherits a `formulation` class attribute (Anka, 2026-12-21, chat).
+A custom optimizer can inherit directly from `NeuralDynamicsOptimizer` and declare the calculation it supports.
+The solver reads the flag once at construction. It needs no list of concrete classes.
 
-| Argument | Optimizer class | Calculation |
-| --- | --- | --- |
-| `rigid_optimizer` | `NeDORigid` | Maximal body pose updates (`nedo/rigid.py:64`, `solver_nedo.py:576-611`). |
-| `rigid_optimizer` | `NeDOReduced` | Generalized acceleration updates (`solver_nedo_reduced.py:74-86`). |
-| `particle_optimizer` | `NeDODeformable` | Particle position updates (`nedo/deformable.py:117`, `solver_nedo.py:645-669`). |
+Proposed spelling, following the class attributes in `nedo/learned.py:62-68`.
+
+```python
+# In NeuralDynamicsOptimizer
+formulation: ClassVar[Literal["maximal", "reduced", "deformable"]]
+
+
+# In a custom optimizer that implements the reduced update
+class MyReducedOptimizer(NeuralDynamicsOptimizer):
+    formulation = "reduced"
+    ...
+```
+
+| Argument | Packaged class | Proposed flag | Calculation |
+| --- | --- | --- | --- |
+| `rigid_optimizer` | `NeDORigid` | `"maximal"` | Maximal body pose updates (`nedo/rigid.py:64`, `solver_nedo.py:576-611`). |
+| `rigid_optimizer` | `NeDOReduced` | `"reduced"` | Generalized acceleration updates (`solver_nedo_reduced.py:74-86`). |
+| `particle_optimizer` | `NeDODeformable` | `"deformable"` | Particle position updates (`nedo/deformable.py:117`, `solver_nedo.py:645-669`). |
 
 Here `NeDOReduced` denotes the proposed solver-facing class for the generalized network.
 The reference class currently inherits `nn.Module` (`reduced.py:209-216`).
-Validate each optimizer against its argument and reject incompatible combinations before binding.
+Check that each optimizer inherits `NeuralDynamicsOptimizer`. Reject unknown flag values and values incompatible with the argument before binding.
+The flag stays on the class. It adds no checkpoint field or solver argument.
 
 The reduced reference rejects particles and assumes matching layouts across worlds
 (`solver_nedo_reduced.py:83-86, 119-120`). Check the model before binding.
@@ -121,18 +136,19 @@ __init__(model, ...):
         rigid_optimizer = NeDORigid()
     if model has particles and particle_optimizer is None:
         particle_optimizer = NeDODeformable()
-    validate optimizer slots and model compatibility
+    validate optimizer types, flags and model compatibility
     self.rigid_optimizer = rigid_optimizer
     self.particle_optimizer = particle_optimizer
-    if isinstance(rigid_optimizer, NeDOReduced):
-        set up SolverMuJoCo with self._mujoco_warp_step
+    self._backend = None
+    if rigid_optimizer is not None and rigid_optimizer.formulation == "reduced":
+        self._backend = SolverMuJoCo(...)  # install self._mujoco_warp_step
     else:
         allocate buffers for active bodies and particles
     for optimizer in active optimizers:
         optimizer.bind(self)
 
 step(state_in, state_out, control, contacts, dt, *, observables=None):
-    if isinstance(self.rigid_optimizer, NeDOReduced):
+    if self._backend is not None:
         self._backend.step(state_in, state_out, control, contacts, dt, observables=observables)
         return
     predict body poses and particle positions
@@ -161,9 +177,9 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | --- | --- | --- | --- |
 | Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
 | Optimizer argument | closed | Anka, 2026-12-21, chat. Use one `rigid_optimizer` argument for both rigid modes. | Constructor compatibility. |
-| Class selection | closed | Anka, 2026-12-21, chat. Check the optimizer class with `isinstance`. | Replay with subclasses. |
-| Custom optimizers | Design decision | Preserve legacy behavior by argument or reject unrecognized classes. | Existing custom optimizer replay. |
+| Optimizer flag | closed | Anka, 2026-12-21, chat. Read `formulation` from the optimizer class. | Test a direct subclass of `NeuralDynamicsOptimizer`. |
+| Missing flag | Design decision | Preserve legacy behavior by argument or require a flag. | Existing custom optimizer replay. |
 
 ## 1.8 Open questions for the reviewer
 
-1. Should a custom optimizer derived directly from `NeuralDynamicsOptimizer` keep its existing behavior by argument, or should the solver reject it if it belongs to none of the three classes?
+1. If a custom optimizer has no `formulation`, should the solver infer maximal or deformable from its argument, or raise an error at construction?
