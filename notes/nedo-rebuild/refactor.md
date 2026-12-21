@@ -62,9 +62,10 @@ Keep checkpoints and optimizer state out of the parent Newton model.
 
 ## 1.4 Input types
 
-Each optimizer declares or inherits a `formulation` class attribute (Anka, 2026-12-21, chat).
+Each optimizer must declare or inherit a `formulation` class attribute (Anka, 2026-12-21, chat).
 A custom optimizer can inherit directly from `NeuralDynamicsOptimizer` and declare the calculation it supports.
-The solver reads the flag once at construction. It needs no list of concrete classes.
+The solver reads the flag once at construction. If it is missing, construction fails before backend allocation or binding.
+Omitting an optimizer argument still selects the packaged default when needed. Passing a custom optimizer without the flag is an error.
 
 Proposed spelling, following the class attributes in `nedo/learned.py:62-68`.
 
@@ -136,7 +137,10 @@ __init__(model, ...):
         rigid_optimizer = NeDORigid()
     if model has particles and particle_optimizer is None:
         particle_optimizer = NeDODeformable()
-    validate optimizer types, flags and model compatibility
+    for optimizer in supplied or default optimizers:
+        require a NeuralDynamicsOptimizer with a declared or inherited formulation
+        check that the flag matches the argument
+    validate model compatibility
     self.rigid_optimizer = rigid_optimizer
     self.particle_optimizer = particle_optimizer
     self._backend = None
@@ -164,9 +168,9 @@ runs the generalized acceleration iterations and integrates once
 (`solver_nedo_reduced.py:129-149, 209-230, 303-357`).
 The position branch preserves the shared force evaluation (`solver_nedo.py:576-611`).
 
-Both branches use the existing optimizer calls (`nedo/optimizer.py:74-104`).
+Both branches follow the existing optimizer lifecycle (`nedo/optimizer.py:74-104`).
 Call `initialize(data)` once per step, then `iterate(data, clear_history=(k == 0))` and
-`commit(applied)` each iteration. Preserve the checkpoint's history policy (`nedo/learned.py:268-274`).
+`commit` each iteration. The reduced return value and commit arguments are under review. Preserve the checkpoint's history policy (`nedo/learned.py:268-274`).
 For reduced search, clear history only for rejected worlds.
 On solver reset, reset the selected worlds' physical state and call `optimizer.reset(world_mask)`
 for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213-216`).
@@ -178,8 +182,15 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
 | Optimizer argument | closed | Anka, 2026-12-21, chat. Use one `rigid_optimizer` argument for both rigid modes. | Constructor compatibility. |
 | Optimizer flag | closed | Anka, 2026-12-21, chat. Read `formulation` from the optimizer class. | Test a direct subclass of `NeuralDynamicsOptimizer`. |
-| Missing flag | Design decision | Preserve legacy behavior by argument or require a flag. | Existing custom optimizer replay. |
+| Missing flag | closed | Anka, 2026-12-21, chat. Fail at construction if the optimizer lacks the class attribute. | Check both optimizer arguments. |
+| Reduced update | open | Return an acceleration change or pass direction and log scales to the solver. | Compare proposals and committed histories. |
 
 ## 1.8 Open questions for the reviewer
 
-1. If a custom optimizer has no `formulation`, should the solver infer maximal or deformable from its argument, or raise an error at construction?
+The generalized network returns a direction and log scales (`joint_optimizer.py:233-279`).
+The reduced solver converts them to an acceleration change. It converts the applied change back for history and clears rejected worlds
+(`solver_nedo_reduced.py:319-357`). Preserve these operations and their order with either choice.
+
+1. What should the reduced optimizer return from `iterate`?
+   - A. Return one acceleration change tensor. Keep the scales in the optimizer so `commit(applied)` can recover the history units. The solver handles search, rollback and masked reset.
+   - B. Return the direction and log scales. Keep conversion in the solver and pass the normalized change, log scales and rejection mask to the reduced optimizer as in the reference.

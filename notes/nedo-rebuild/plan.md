@@ -24,7 +24,9 @@ Retain maximal rigid and deformable updates from the same force pass (`solver_ne
 
 **Exit when** default and explicit maximal calls agree and the generalized reduced optimizer selects the native acceleration path on its own.
 For each flag, test a custom optimizer that subclasses `NeuralDynamicsOptimizer` directly.
-Verify that subclasses inherit the flag. Reject invalid values before allocating backend buffers.
+Verify that subclasses inherit the flag. In each argument, test a custom optimizer with no flag.
+Require construction to fail before backend allocation or binding for missing, unknown or incompatible flags.
+Verify that omitting an optimizer argument still selects the expected default when needed.
 Verify that a particle-only scene loads no rigid weights. Reject a particle optimizer in the rigid slot.
 Check that a reduced scene with unsupported particles fails clearly. Both paths must reproduce their reference traces.
 Check the constructor, masks, reset, model refresh, control, observables and contact export for each path.
