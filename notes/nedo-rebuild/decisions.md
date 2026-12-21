@@ -20,7 +20,8 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S9 | All optimizers use `NeDOStateData`. Add optional reduced fields and leave unused views empty. | agreed |
 | S10 | Keep `SolverVBD` inheritance for maximal and deformable stepping. Give reduced mode separate initialization and lifecycle handling. | agreed |
 | S11 | Pass the optimizer class to `register_custom_attributes`. Default to VBD and register MuJoCo for reduced. Pass an instance to the solver. | agreed |
-| S12 | Should a model without optional backend attributes use backend defaults or fail construction? | pending |
+| S12 | Allow missing optional attributes and use Newton defaults. Reject missing required data. | agreed |
+| S13 | How should callers pass native MuJoCo options to the reduced solve? | pending |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
@@ -37,6 +38,8 @@ The class flag replaces checks against concrete optimizer classes. The spelling 
 2026-12-21, Anka, chat. “B” closes S10 and supersedes the earlier D1b proposal. Keep one public solver and reuse the VBD step sequence for position updates.
 
 2026-12-21, Anka, chat. “ok” closes S11. The class flag selects the Newton registration method without creating an optimizer or loading weights.
+
+2026-12-21, Anka, chat. “A” closes S12. Registration is optional. The optimizer class still has to declare or inherit its flag.
 
 ## Deferred research
 

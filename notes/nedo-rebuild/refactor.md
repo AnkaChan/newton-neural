@@ -43,17 +43,14 @@ SolverNeDO(
 )
 ```
 
-Use one rigid optimizer argument. There is no separate mode switch.
-Resolve the optimizer before importing the backend or allocating its buffers.
-Keep the existing defaults and omit unused families (`solver_nedo.py:286-287, 314-328`).
-
-For particle-only models bind only the particle optimizer. For active bodies the default is `NeDORigid`.
+Resolve the optimizer before backend setup. No separate mode switch is needed.
+Bind only active optimizers (`solver_nedo.py:286-287, 314-328`).
 Map `iterations` to the reduced path's `neural_iterations` (`solver_nedo_reduced.py:104-114`).
 Retain direct reduced updates by default and the compatible search option (`solver_nedo_reduced.py:109-124, 329-357`).
 Keep checkpoints and optimizer state out of the parent Newton model.
 
-**Builder registration** (Anka, 2026-12-21, chat). Pass the optimizer class before importing the scene.
-Pass an instance with the same flag when constructing the solver.
+**Optional builder registration** (Anka, 2026-12-21, chat). To load backend-specific scene attributes,
+pass the optimizer class before importing the scene. Construct the solver with an instance using the same flag.
 
 ```python
 optimizer_cls = NeDOReduced
@@ -68,6 +65,10 @@ The class method accepts `rigid_optimizer: type[NeuralDynamicsOptimizer] = NeDOR
 Read the flag without constructing a network. Maximal and particle-only calls use VBD registration by default.
 Reduced calls use MuJoCo registration. Keep backend selection inside `SolverNeDO`
 (`solvers/vbd/solver_vbd.py:2531-2553`, `solver_nedo_reduced.py:99-102`, `solvers/mujoco/solver_mujoco.py:1468-1486`).
+
+Allow models built without registration. Preserve explicit settings and scene values. Let the active backend
+resolve absent optional fields (`solvers/vbd/solver_vbd.py:803-817`, `solvers/mujoco/solver_mujoco.py:7258-7271, 8054-8055`).
+Reject missing required data. Never infer the backend from `model.mujoco`, which Newton also creates for equality constraints (`sim/builder.py:2500-2504`).
 
 ## 1.4 Input types
 
@@ -238,12 +239,12 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Step data | closed | Anka, 2026-12-21, chat. Extend `NeDOStateData` with optional reduced views. | Check shapes, signs and buffer ownership. |
 | Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
 | Builder attributes | closed | Anka, 2026-12-21, chat. Select the registration method from the optimizer class. | Inspect fields after finalization. |
-| Missing attributes | open | Allow backend defaults or require registration. | Compare models built with and without registration. |
+| Missing attributes | closed | Anka, 2026-12-21, chat. Use Newton defaults for missing optional fields. | Compare models built with and without registration. |
+| MuJoCo options | open | Group native keywords or expose them individually. | Replay with a custom search limit. |
 
 ## 1.8 Open questions for the reviewer
 
-Newton registers equality constraints even without a MuJoCo solver (`sim/builder.py:2500-2504`).
-The presence of `model.mujoco` alone cannot establish which registration method ran.
+The reduced reference forwards native options to MuJoCo (`solver_nedo_reduced.py:104-130`, `test_nedo_reduced.py:123-125`).
+How should callers set native limits such as `ls_iterations`? Keep NeDO's `iterations` and `line_search` separate in either case.
 
-1. If optional backend fields are absent, should NeDO use the backend defaults or require explicit registration?
-   Both choices must reject a model missing data required for the selected solve.
+1. Pass a `mujoco_options` dictionary or expose each supported native keyword directly on `SolverNeDO`?
