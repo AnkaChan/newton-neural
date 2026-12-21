@@ -85,6 +85,39 @@ class TestGraphedWork(unittest.TestCase):
         self.assertEqual(len(calls), 22)
 
 
+def test_cached_and_external_capture(test: TestGraphedWork, device: torch.device) -> None:
+    """An external capture records its own work even when the argument already has a cached graph."""
+    target = wp.get_device(str(device))
+    value = torch.zeros(1, device=device)
+    calls = []
+
+    def advance(x: torch.Tensor) -> None:
+        calls.append(x)
+        x.copy_(x + 1.0)
+
+    work = GraphedWork(advance, target)
+    work.run(value)  # warm up
+    work.run(value)  # record and replay
+    work.run(value)  # replay
+    test.assertEqual(len(calls), 2)
+    with wp.ScopedCapture(device=target) as capture:
+        work.run(value)
+    test.assertEqual(len(calls), 3)
+    wp.capture_launch(capture.graph)
+    work.run(value)
+    wp.synchronize_device(target)
+    test.assertEqual(len(calls), 3)
+    test.assertEqual(float(value[0]), 5.0)
+
+
+add_function_test(
+    TestGraphedWork,
+    "test_cached_and_external_capture",
+    test_cached_and_external_capture,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_collection_during_capture(test: TestGraphedWork, device: torch.device) -> None:
     """A dead instance in a reference cycle is not freed while another instance records: PyTorch aborts the
     process when a memory pool is destroyed during a capture. Runs in a process of its own, which an abort ends."""

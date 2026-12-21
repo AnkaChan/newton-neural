@@ -37,13 +37,13 @@ class GraphedWork:
     On CPU, executes eagerly without graphs.
 
     Args:
-        work: Callable invoked with the arguments passed to :meth:`run`. Must be graph-safe from its second call
-            onward (no host syncs, no data-dependent launches).
+        work: Callable for :meth:`run`, or ``None`` for inline work in :meth:`scope`. Work must be graph-safe
+            from the second call onward (no host syncs or data-dependent launches).
         device: Target Warp device.
         use_cuda_graph: Enable internal CUDA graph caching on CUDA devices (external capture works regardless).
     """
 
-    def __init__(self, work: Callable[..., None], device: wp.Device, *, use_cuda_graph: bool = True) -> None:
+    def __init__(self, work: Callable[..., None] | None, device: wp.Device, *, use_cuda_graph: bool = True) -> None:
         self._work = work
         self._device = device
         self._use_cuda_graph = use_cuda_graph
@@ -64,6 +64,35 @@ class GraphedWork:
             RuntimeError: If called inside a CPU capture, inside a CUDA capture before warm-up, or after exceeding
                 the 16-graph cache limit.
         """
+        if self._work is None:
+            raise RuntimeError("Use scope() for inline work or supply a callable to GraphedWork")
+        stream = wp.get_stream(self._device) if self._device.is_cuda else None
+        if stream is None or not self._use_cuda_graph or not self._warm or stream.is_capturing:
+            with self.scope():
+                self._work(*arguments)
+            return
+
+        key = tuple(id(argument) for argument in arguments)
+        if key not in self._graphs:
+            if len(self._graphs) == _GRAPH_LIMIT:
+                raise RuntimeError(
+                    f"this step was recorded for {_GRAPH_LIMIT} combinations of argument objects, such as "
+                    "states, controls and contacts, and is called with another. A graph replays the memory "
+                    "it was recorded on and is kept with its objects, so new objects at every step record "
+                    "and keep a graph at every step. Step with the same few objects, or turn the replay "
+                    "off with use_cuda_graph=False"
+                )
+            with wp.ScopedCapture(stream=stream) as capture, self.scope():
+                self._work(*arguments)
+            self._graphs[key] = (capture.graph, arguments)
+        wp.capture_launch(self._graphs[key][0], stream=stream)
+
+    @contextmanager
+    def scope(self) -> Iterator[None]:
+        """Run inline work eagerly on Warp's stream or record it into the caller's capture.
+
+        A successful eager call warms this instance. Only ``run`` caches and replays graphs.
+        """
         device = self._device
         if device.is_cpu:
             if device.is_capturing:
@@ -71,7 +100,7 @@ class GraphedWork:
                     "Warp's graph capture on the CPU records Warp launches only, so the torch part of this "
                     "step would be missing from every replay. Step outside the capture"
                 )
-            self._work(*arguments)
+            yield
             return
 
         stream = wp.get_stream(device)
@@ -81,31 +110,12 @@ class GraphedWork:
                     "the first step compiles and allocates, which a CUDA graph capture cannot record. "
                     "Take one step before the capture begins"
                 )
-            self._record(stream, arguments)
-        elif not (self._use_cuda_graph and self._warm):
-            with self._torch_on(stream):
-                self._work(*arguments)
-            self._warm = True
+            with self._torch_on(stream), self._allocating_from_pool():
+                yield
         else:
-            key = tuple(id(argument) for argument in arguments)
-            if key not in self._graphs:
-                if len(self._graphs) == _GRAPH_LIMIT:
-                    raise RuntimeError(
-                        f"this step was recorded for {_GRAPH_LIMIT} combinations of argument objects, such as "
-                        "states, controls and contacts, and is called with another. A graph replays the memory "
-                        "it was recorded on and is kept with its objects, so new objects at every step record "
-                        "and keep a graph at every step. Step with the same few objects, or turn the replay "
-                        "off with use_cuda_graph=False"
-                    )
-                with wp.ScopedCapture(stream=stream) as capture:
-                    self._record(stream, arguments)
-                self._graphs[key] = (capture.graph, arguments)
-            wp.capture_launch(self._graphs[key][0], stream=stream)
-
-    def _record(self, stream: wp.Stream, arguments: tuple[Any, ...]) -> None:
-        """Execute ``work`` on the capturing ``stream`` using the private PyTorch memory pool."""
-        with self._torch_on(stream), self._allocating_from_pool():
-            self._work(*arguments)
+            with self._torch_on(stream):
+                yield
+            self._warm = True
 
     def _torch_on(self, stream: wp.Stream) -> torch.cuda.StreamContext:
         """Bind PyTorch's current CUDA stream to Warp's ``stream`` for correct ordering and capture detection."""

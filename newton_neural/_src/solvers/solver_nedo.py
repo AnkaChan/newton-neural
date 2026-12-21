@@ -3,14 +3,9 @@
 
 """``SolverNeDO``: the Newton solver of the Neural Dynamics Optimizer.
 
-The step is the step of ``SolverVBD``: detection, ``_initialize_rigid_bodies``, ``_initialize_particles``,
-``iterations`` times the two solve methods, the contact force export, ``_finalize_rigid_bodies``,
-``_finalize_particles``. The schedule, truncation, forward step and velocity update come from
-``SolverVBD``. The caller can select spatial hashing for particle self-contact at construction.
-
-``SolverVBD`` solves one block per node, Gauss-Seidel by colour. ``SolverNeDO`` evaluates the forces of all
-bodies and particles once (``_evaluate_forces``), lets the two optimizers compute their updates from those
-forces, and applies both.
+The solver uses the collision schedules, predictors, truncation and velocity updates of ``SolverVBD``.
+Each iteration evaluates forces on one configuration. Both optimizers propose changes before either
+side moves. Both commit the changes that remain after truncation.
 
 Nothing is added to ``Model`` or ``State``. The optimizer histories live on the optimizers.
 """
@@ -61,7 +56,8 @@ class SolverNeDO(SolverVBD):
 
     Args:
         model: The model to step. It must be coloured (``ModelBuilder.color``), as for ``SolverVBD``.
-        iterations: NeDO iterations per step. Each is one force pass and one network pass.
+        iterations: Number of shared iterations per step. ``None`` reads ``model.vbd.max_solver_iterations``
+            and defaults to 10. An explicit zero skips the loop and leaves output particle positions untouched.
         friction_epsilon: Slip speed below which friction is smoothed [m/s], for every contact kind.
         dat_conservative_bound_relaxation: Scale in (0, 1) of the bound that Divide and Truncate puts on a
             displacement.
@@ -128,7 +124,7 @@ class SolverNeDO(SolverVBD):
         self,
         model: newton.Model,
         *,
-        iterations: int = 10,
+        iterations: int | None = None,
         friction_epsilon: float = 1.0e-2,
         dat_conservative_bound_relaxation: float = 0.85,
         integrate_with_external_rigid_solver: bool = False,
@@ -236,7 +232,6 @@ class SolverNeDO(SolverVBD):
             vbd_access.PARTICLE_ATTRIBUTES if has_particles else (),
             vbd_access.SELF_CONTACT_ATTRIBUTES if has_particles and particle_enable_self_contact else (),
             vbd_access.RIGID_ATTRIBUTES if self._integrate_bodies else (),
-            vbd_access.DAT_ATTRIBUTES if self._integrate_bodies and rigid_soft_enable_dat else (),
             vbd_access.ATTACHMENT_ATTRIBUTES if int(model.attachment_particle_body_count) > 0 else (),
         )
 
@@ -252,7 +247,6 @@ class SolverNeDO(SolverVBD):
                 directed_edges=bool(particle_external_edge_contact_filtering_map),
             )
 
-        self._first_iteration = True
         self._data = NeDOStateData()
 
         if self._integrate_bodies:
@@ -265,8 +259,10 @@ class SolverNeDO(SolverVBD):
             distance_joints = np.flatnonzero(model.joint_type.numpy() == int(JointType.DISTANCE))
             self._distance_joints = wp.array(distance_joints, dtype=wp.int32, device=device)
             self._body_update = wp.zeros((body_count, 6), dtype=float, device=device)
-            self._body_applied = wp.zeros((body_count, 6), dtype=float, device=device)
-            self._body_q_before = wp.zeros(body_count, dtype=wp.transform, device=device)
+            if rigid_soft_enable_dat:
+                self._body_applied = wp.empty_like(self._body_update)
+                self._body_q_before = wp.empty_like(model.body_q)
+                self._body_q_proposed = wp.empty_like(model.body_q)
             # pose and velocity at the step start: the start phase of SolverVBD overwrites them in state_in
             self._body_q_start = wp.zeros(body_count, dtype=wp.transform, device=device)
             self._body_qd_start = wp.zeros(body_count, dtype=wp.spatial_vector, device=device)
@@ -285,9 +281,8 @@ class SolverNeDO(SolverVBD):
 
         self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeDORigid, self._integrate_bodies)
         self.particle_optimizer = self._bind_optimizer(particle_optimizer, NeDODeformable, has_particles)
-        # The record path of the helper puts torch on Warp's stream and, inside a capture of the caller, takes
-        # torch temporaries from a private memory pool. The solver records no graph of its own.
-        self._work = GraphedWork(self._advance, device, use_cuda_graph=False)
+        # Share the Warp stream and use a private Torch pool during caller capture.
+        self._work = GraphedWork(None, device, use_cuda_graph=False)
 
     def _init_joint_constraint_layout(self) -> np.ndarray:
         """Count the constraint rows of the joints as ``SolverVBD`` does, with no row for a distance joint.
@@ -328,6 +323,7 @@ class SolverNeDO(SolverVBD):
         return optimizer
 
     # ------------------------------------------------------------------------------------------------- Newton
+    @torch.inference_mode()
     def step(
         self,
         state_in: newton.State,
@@ -354,21 +350,67 @@ class SolverNeDO(SolverVBD):
             RuntimeError: If called inside a capture on the CPU, or inside a CUDA capture before one step outside
                 a capture.
         """
-        self._work.run(state_in, state_out, control, contacts, dt, observables)
+        contacts = self._resolve_step_contacts(contacts)
+        self.validate_observables(observables, contacts)
+        self._require_unreduced_contacts(contacts)
+        with self._work.scope():
+            self._apply_module_options()
+            update_rigid = self._update_rigid_history
+            self._update_rigid_history = True
+            frequency_type = SolverBase.CollisionFrequencyType
+            self._self_contact_mode_this_step, self._self_contact_freq_this_step = self._resolve_self_contact_schedule()
+            self._rigid_mode_this_step = frequency_type.NONE
+            self._rigid_freq_this_step = 1
+            if self.collision_pipeline is not None:
+                rigid_slot = SolverBase.CollisionSlot.RIGID
+                self._rigid_mode_this_step = self._resolved_collision_frequency_type(rigid_slot)
+                self._rigid_freq_this_step = self._collision_frequency[rigid_slot]
+            self._validate_dat_collision_schedules()
 
-    @torch.inference_mode()  # one mode for every call, so that a compiled network never compiles again
-    def _advance(
-        self,
-        state_in: newton.State,
-        state_out: newton.State,
-        control: newton.Control | None,
-        contacts: newton.Contacts | None,
-        dt: float,
-        observables: SolverBase.Observables | None,
-    ) -> None:
-        """The step of ``SolverVBD`` with the phases that this class replaces."""
-        self._first_iteration = True
-        super().step(state_in, state_out, control, contacts, dt, observables=observables)
+            if self._pre_initialization_detection(state_in, dt):
+                update_rigid = True
+            if control is None:
+                control = self.model.control(clone_variables=False)
+            self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
+            self._initialize_particles(state_in, state_out, contacts, dt)
+            if self.model.attachment_particle_body_count:
+                # The hard attachment penalty stays fixed for the step. No dual updates.
+                self._initialize_particle_body_attachments(state_in, dt)
+
+            rigid_due, soft_due = self._collision_detection_due((frequency_type.PRE_POST_INIT,))
+            self._mid_step_detection(
+                state_in,
+                state_out,
+                contacts,
+                dt,
+                rigid_due=rigid_due,
+                soft_due=soft_due,
+                preserve_history=self.rigid_contact_history,
+            )
+            for iter_num in range(self.iterations):
+                rigid_due = self.collision_pipeline is not None and self._rigid_collision_is_due(iter_num)
+                soft_due = self.particle_enable_self_contact and self._self_contact_is_due(iter_num)
+                self._mid_step_detection(
+                    state_in, state_out, contacts, dt, rigid_due=rigid_due, soft_due=soft_due, preserve_history=True
+                )
+                first = iter_num == 0
+                if first:
+                    self._begin_iterations(state_in, contacts, dt)
+                self._evaluate_forces(state_in, state_out, control, contacts, dt)
+                self._propose_updates(first)
+                self._apply_updates(state_in, contacts)
+                if self.rigid_optimizer is not None:
+                    applied = self._body_applied if self.rigid_soft_enable_dat else self._body_update
+                    self.rigid_optimizer.commit(wp.to_torch(applied))
+                if self.particle_optimizer is not None:
+                    self.particle_optimizer.commit(wp.to_torch(self._particle_applied))
+                    wp.copy(state_out.particle_q, state_in.particle_q)
+
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
+                self._export_contact_forces(state_in, state_out, contacts, dt, observables.contact_f)
+            self._snapshot_rigid_contact_history(contacts)
+            self._finalize_rigid_bodies(state_in, state_out, dt)
+            self._finalize_particles(state_out, dt)
 
     def reset(
         self,
@@ -410,7 +452,7 @@ class SolverNeDO(SolverVBD):
         for optimizer in (self.rigid_optimizer, self.particle_optimizer):
             if optimizer is not None:
                 optimizer.bind(self)
-        self._work = GraphedWork(self._advance, self.device, use_cuda_graph=False)
+        self._work = GraphedWork(None, self.device, use_cuda_graph=False)
 
     # ------------------------------------------------------------------------------------------------- phases
     @property
@@ -556,36 +598,25 @@ class SolverNeDO(SolverVBD):
             data.particle_inertia = wp.to_torch(self.inertia)
             data.particle_q = wp.to_torch(state_in.particle_q)
             data.particle_forces = wp.to_torch(self.particle_forces)
-            self.particle_optimizer.initialize(data)
         if self.rigid_optimizer is not None:
             data.body_q_prev = wp.to_torch(self.body_q_prev)
             data.body_inertia_q = wp.to_torch(self.body_inertia_q)
             data.body_q = wp.to_torch(state_in.body_q)
             data.body_forces = wp.to_torch(self.body_forces)
             data.body_torques = wp.to_torch(self.body_torques)
-            self.rigid_optimizer.initialize(data)
+        for optimizer in (self.rigid_optimizer, self.particle_optimizer):
+            if optimizer is not None:
+                optimizer.initialize(data)
 
-    def _solve_rigid_body_iteration(
-        self,
-        state_in: newton.State,
-        state_out: newton.State,
-        control: newton.Control,
-        contacts: newton.Contacts | None,
-        dt: float,
-    ) -> None:
-        """One force pass on bodies and particles, both optimizer passes from the same iterate, then the body
-        update. The particle update follows in :meth:`_solve_particle_iteration`."""
-        first = self._first_iteration
-        if first:
-            self._begin_iterations(state_in, contacts, dt)
-            self._first_iteration = False
-        self._evaluate_forces(state_in, state_out, control, contacts, dt)
-
-        # The two passes are independent: neither reads the output of the other. The solver never applies a row
-        # of a kinematic body or particle, or a row that is not finite.
+    def _propose_updates(self, first: bool) -> None:
+        """Stage each proposal immediately. An optimizer may reuse its output buffer."""
         model = self.model
         if self.rigid_optimizer is not None:
             body_update = self.rigid_optimizer.iterate(self._data, first)
+            if body_update.shape != (model.body_count, 6):
+                raise ValueError(
+                    f"rigid_optimizer.iterate expected shape ({model.body_count}, 6), got {body_update.shape}"
+                )
             wp.launch(
                 K.filter_body_update,
                 dim=model.body_count,
@@ -595,6 +626,10 @@ class SolverNeDO(SolverVBD):
             )
         if self.particle_optimizer is not None:
             displacement = self.particle_optimizer.iterate(self._data, first)
+            if displacement.shape != (model.particle_count, 3):
+                raise ValueError(
+                    f"particle_optimizer.iterate expected shape ({model.particle_count}, 3), got {displacement.shape}"
+                )
             wp.launch(
                 K.filter_particle_update,
                 dim=model.particle_count,
@@ -607,24 +642,41 @@ class SolverNeDO(SolverVBD):
                 device=self.device,
             )
 
-        if self.rigid_optimizer is not None:
-            self._apply_rigid_body_update(state_in, contacts)
-
-    def _apply_rigid_body_update(self, state_in: newton.State, contacts: newton.Contacts | None) -> None:
-        """Apply the body update to the iterate, truncate it when Divide and Truncate is on, and hand the applied
-        update to the optimizer."""
+    def _apply_updates(self, state_in: newton.State, contacts: newton.Contacts | None) -> None:
+        """Measure the changes across the whole iteration. Either DAT pass can move both sides."""
         model = self.model
-        wp.copy(self._body_q_before, state_in.body_q)
-        wp.launch(
-            K.apply_body_update,
-            dim=model.body_count,
-            inputs=[self._body_update, model.body_com],
-            outputs=[state_in.body_q],
-            device=self.device,
-        )
-        applied = self._body_update
-        if self.rigid_soft_enable_dat:
-            self._rigid_penetration_free_truncation(state_in, contacts)
+        if self.particle_optimizer is not None:
+            wp.copy(self._particle_q_before, state_in.particle_q)
+        if self.rigid_optimizer is not None:
+            if self.rigid_soft_enable_dat:
+                wp.copy(self._body_q_before, state_in.body_q)
+            wp.launch(
+                K.apply_body_update,
+                dim=model.body_count,
+                inputs=[self._body_update, model.body_com],
+                outputs=[state_in.body_q],
+                device=self.device,
+            )
+            if self.rigid_soft_enable_dat:
+                wp.copy(self._body_q_proposed, state_in.body_q)
+                self._rigid_penetration_free_truncation(state_in, contacts)
+        if self.particle_optimizer is not None:
+            wp.launch(
+                K.add_particle_update,
+                dim=model.particle_count,
+                inputs=[self._particle_update],
+                outputs=[self.particle_displacements],
+                device=self.device,
+            )
+            self._penetration_free_truncation(state_in, contacts)
+            wp.launch(
+                K.particle_position_change,
+                dim=model.particle_count,
+                inputs=[self._particle_q_before, state_in.particle_q],
+                outputs=[self._particle_applied],
+                device=self.device,
+            )
+        if self.rigid_optimizer is not None and self.rigid_soft_enable_dat:
             wp.launch(
                 K.body_pose_change,
                 dim=model.body_count,
@@ -635,38 +687,10 @@ class SolverNeDO(SolverVBD):
             wp.launch(
                 K.keep_update_without_truncation,
                 dim=model.body_count,
-                inputs=[self.body_truncation_ts, self._body_update],
+                inputs=[self._body_q_proposed, state_in.body_q, self._body_update],
                 outputs=[self._body_applied],
                 device=self.device,
             )
-            applied = self._body_applied
-        self.rigid_optimizer.commit(wp.to_torch(applied))
-
-    def _solve_particle_iteration(
-        self, state_in: newton.State, state_out: newton.State, contacts: newton.Contacts | None, dt: float
-    ) -> None:
-        """Apply the particle displacement of this iteration through the inherited truncation."""
-        model = self.model
-        if model.particle_count == 0:
-            return
-        wp.copy(self._particle_q_before, state_in.particle_q)
-        wp.launch(
-            K.add_particle_update,
-            dim=model.particle_count,
-            inputs=[self._particle_update],
-            outputs=[self.particle_displacements],
-            device=self.device,
-        )
-        self._penetration_free_truncation(state_in, contacts)  # writes state_in.particle_q
-        wp.launch(
-            K.particle_position_change,
-            dim=model.particle_count,
-            inputs=[self._particle_q_before, state_in.particle_q],
-            outputs=[self._particle_applied],
-            device=self.device,
-        )
-        self.particle_optimizer.commit(wp.to_torch(self._particle_applied))
-        wp.copy(state_out.particle_q, state_in.particle_q)
 
     def _finalize_rigid_bodies(self, state_in: newton.State, state_out: newton.State, dt: float) -> None:
         """Compute the adaptive scale of the next step, then finalize as ``SolverVBD``.

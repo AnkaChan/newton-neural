@@ -3,7 +3,7 @@
 
 """All access of NeDO to private names of Newton, in one place.
 
-NeDO reuses the element forces, the contact geometry and the step of ``SolverVBD``. Newton does not export these
+NeDO reuses element forces, contact geometry and phases of ``SolverVBD``. Newton does not export these
 names, so a Newton release may move or change them. This module is the only one that imports from ``newton._src``,
 and it lists every private member of ``SolverVBD`` that :class:`~newton_neural.nedo.SolverNeDO` overrides or
 reads. A missing name raises an error that states the installed Newton version, at import for the functions and at
@@ -74,8 +74,19 @@ SOLVER_METHODS = (
     "_collision_detection_penetration_free",
     "_initialize_rigid_bodies",
     "_initialize_particles",
-    "_solve_rigid_body_iteration",
-    "_solve_particle_iteration",
+    "_resolve_step_contacts",
+    "_require_unreduced_contacts",
+    "_apply_module_options",
+    "_resolve_self_contact_schedule",
+    "_resolved_collision_frequency_type",
+    "_validate_dat_collision_schedules",
+    "_pre_initialization_detection",
+    "_initialize_particle_body_attachments",
+    "_collision_detection_due",
+    "_mid_step_detection",
+    "_rigid_collision_is_due",
+    "_self_contact_is_due",
+    "_snapshot_rigid_contact_history",
     "_export_contact_forces",
     "_finalize_rigid_bodies",
     "_finalize_particles",
@@ -87,6 +98,9 @@ SOLVER_METHODS = (
 """Private methods of ``SolverVBD`` that ``SolverNeDO`` overrides or calls."""
 
 SOLVER_ATTRIBUTES = (
+    "_update_rigid_history",
+    "_collision_frequency",
+    "rigid_contact_history",
     "_integrates_rigid_bodies",
     "integrate_with_external_rigid_solver",
     "particle_enable_self_contact",
@@ -136,9 +150,6 @@ RIGID_ATTRIBUTES = (
 )
 """Attributes that ``SolverVBD`` builds when it integrates the bodies."""
 
-DAT_ATTRIBUTES = ("body_truncation_ts",)
-"""Attributes that ``SolverVBD`` builds for the truncation of body updates against cloth."""
-
 ATTACHMENT_ATTRIBUTES = ("_attachment_particle_body_rho",)
 """Attributes that ``SolverVBD`` builds for particle-body attachments."""
 
@@ -181,7 +192,6 @@ def require_solver_attributes(solver: newton.solvers.SolverVBD, *groups: tuple[s
 
 __all__ = [
     "ATTACHMENT_ATTRIBUTES",
-    "DAT_ATTRIBUTES",
     "NUM_THREADS_PER_COLLISION_PRIMITIVE",
     "PARTICLE_ATTRIBUTES",
     "RIGID_ATTRIBUTES",

@@ -500,7 +500,8 @@ def filter_body_update(
 
 @wp.kernel
 def keep_update_without_truncation(
-    body_truncation_ts: wp.array[float],
+    proposed: wp.array[wp.transform],
+    final: wp.array[wp.transform],
     body_update: wp.array2d[float],
     # in/out
     applied: wp.array2d[float],  # [B, 6]: the pose change of the iteration
@@ -508,8 +509,10 @@ def keep_update_without_truncation(
     """A body that the truncation did not shorten keeps its update bit for bit; the optimizer history then keeps the
     exact body-frame step."""
     b = wp.tid()
-    if body_truncation_ts[b] < 1.0:
-        return
+    # The second pass resets the plane factors. Neither pass records the motion budget in those factors.
+    for i in range(7):
+        if proposed[b][i] != final[b][i]:
+            return
     for c in range(6):
         applied[b, c] = body_update[b, c]
 

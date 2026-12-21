@@ -28,7 +28,7 @@ class NeDOStateData:
 
     The iterates ``particle_q`` and ``body_q`` change in place every iteration; the forces hold minus the gradient of
     the objective at the iterate, refreshed at the start of every iteration. A member is ``None`` when the model has
-    no entity of that kind.
+    no active optimizer of that kind.
     """
 
     dt: float = 0.0
@@ -77,7 +77,7 @@ class NeuralDynamicsOptimizer(torch.nn.Module, Registered):
         self.solver = solver
 
     def initialize(self, data: NeDOStateData) -> None:
-        """A new time step starts: build the step constants of the optimizer. The history is kept."""
+        """Read the current views of both active roles before the first force pass of a nonempty step."""
 
     def iterate(self, data: NeDOStateData, clear_history: bool) -> torch.Tensor:
         """Return the update of one iteration, SI, world frame.
@@ -93,8 +93,11 @@ class NeuralDynamicsOptimizer(torch.nn.Module, Registered):
         raise NotImplementedError
 
     def commit(self, applied: torch.Tensor) -> None:
-        """Take the update that the solver applied: zero rows where :meth:`iterate` returned a value that is not
-        finite, shortened rows where the solver truncated the update."""
+        """Record the applied change after both roles have moved, including any truncation.
+
+        The solver filters kinematic and nonfinite proposals before applying them. The views in
+        :class:`NeDOStateData` now contain the resulting positions.
+        """
 
     def reset(self, world_mask: wp.array[wp.bool] | None) -> None:
         """Clear the own history for the selected worlds.

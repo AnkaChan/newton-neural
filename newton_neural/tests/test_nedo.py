@@ -6,6 +6,7 @@ solver and of the optimizers, the adaptive start, the terms for Newton 1.8, prec
 
 from __future__ import annotations
 
+import hashlib
 import math
 import tempfile
 import unittest
@@ -227,6 +228,11 @@ class TestSolverNeDO(unittest.TestCase):
 # ---------------------------------------------------------------------------------------------- checkpoints
 def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.device) -> None:
     """The two files of the package load into their classes, with the networks of the trainings."""
+    for name, digest in (
+        ("nedo_rigid.pt", "1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be"),
+        ("nedo_deformable.pt", "996f533c008d34505de1a81e0e2b02581ab55c5fdf078156def78f7103ef2e2d"),
+    ):
+        test.assertEqual(hashlib.sha256((WEIGHTS / name).read_bytes()).hexdigest(), digest)
     rigid, deformable = NeDORigid(), NeDODeformable()
     test.assertEqual(
         rigid.network.settings(),
@@ -660,10 +666,13 @@ def test_update_filters(test: TestNeDONetwork, device: torch.device) -> None:
     test.assertEqual(float(filtered[[1, 2]].abs().max()), 0.0)
     # a body that the truncation did not shorten keeps its update
     applied = _view(torch.full((4, 6), 9.0, device=device))
+    proposed = wp.zeros(4, dtype=wp.transform, device=warp_device)
+    final = wp.clone(proposed)
+    wp.to_torch(final)[3, 0] = 0.5
     _launch(
         K.keep_update_without_truncation,
         4,
-        [_view(torch.tensor([1.0, 1.0, 1.0, 0.5], device=device)), body_update],
+        [proposed, final, body_update],
         [applied],
     )
     test.assertTrue(torch.equal(wp.to_torch(applied)[:3], filtered[:3]))
@@ -788,6 +797,240 @@ def test_scale_response(test: TestNeDONetwork, device: torch.device) -> None:
 
 
 # ----------------------------------------------------------------------------------------------------- solver
+class _FixedUpdate(NeuralDynamicsOptimizer):
+    """Propose a known update and record the configuration seen on each call."""
+
+    def __init__(self, update: torch.Tensor):
+        super().__init__()
+        self.update = update
+        self.starts = []
+        self.proposals = []
+        self.commits = []
+
+    def initialize(self, data: NeDOStateData) -> None:
+        self.data = data
+        self.starts.append((data.body_q, data.particle_q))
+
+    def iterate(self, data: NeDOStateData, clear_history: bool) -> torch.Tensor:
+        self.proposals.append((clear_history, data.body_q.clone(), data.particle_q.clone()))
+        return self.update
+
+    def commit(self, applied: torch.Tensor) -> None:
+        self.commits.append((applied.clone(), self.data.body_q.clone(), self.data.particle_q.clone()))
+
+
+def test_shared_iteration(test: TestSolverNeDO, device: torch.device) -> None:
+    """Both proposals see one configuration. Both commits see the changes after both truncation passes."""
+    model = _box_model(device, cloth=True, ground=False)
+    model.gravity.zero_()
+    for dat in (False, True):
+        # The box and cloth are far apart. Only the DAT motion budget can shorten these changes.
+        body = _FixedUpdate(torch.tensor([[0.1, 0, 0, 0, 0, 0]], device=device))
+        cloth = _FixedUpdate(torch.full((model.particle_count, 3), 0.02, device=device))
+        solver = SolverNeDO(
+            model,
+            iterations=2,
+            rigid_optimizer=body,
+            particle_optimizer=cloth,
+            rigid_soft_enable_dat=dat,
+            collision_pipeline=newton.CollisionPipeline(model, soft_contact_gap=0.01),
+        )
+        s0, s1 = model.state(), model.state()
+        with patch.object(solver, "_evaluate_forces", wraps=solver._evaluate_forces) as forces:
+            test.assertIsNone(solver.step(s0, s1, None, None, 1.0 / 240.0))
+            test.assertEqual(forces.call_count, 2)
+        for optimizer in (body, cloth):
+            test.assertEqual(len(optimizer.starts), 1)
+            test.assertTrue(all(view is not None for view in optimizer.starts[0]))
+            test.assertEqual([first for first, *_ in optimizer.proposals], [True, False])
+            test.assertEqual(len(optimizer.commits), 2)
+        for i in range(2):
+            _, q, x = body.proposals[i]
+            applied, q_new, x_new = body.commits[i]
+            torch.testing.assert_close(cloth.proposals[i][1:], (q, x))
+            torch.testing.assert_close(cloth.commits[i][1:], (q_new, x_new))
+            torch.testing.assert_close(applied[:, :3], q_new[:, :3] - q[:, :3])
+            torch.testing.assert_close(cloth.commits[i][0], x_new - x)
+            if i == 0:
+                test.assertGreater(float(applied[0, 0]), 0.0)
+                test.assertEqual(float(applied[0, 0]) < float(body.update[0, 0]), dat)
+                torch.testing.assert_close(body.proposals[1][1:], (q_new, x_new))
+        torch.testing.assert_close(wp.to_torch(s1.body_q), q_new)
+        torch.testing.assert_close(wp.to_torch(s1.particle_q), x_new)
+
+
+def test_update_shapes(test: TestSolverNeDO, device: torch.device) -> None:
+    """Reject malformed updates before a kernel reads beyond the optimizer buffer."""
+    model = _box_model(device, cloth=True)
+    for role, width in (("rigid_optimizer", 5), ("particle_optimizer", 3)):
+        optimizer = _FixedUpdate(torch.zeros((1, width), device=device))
+        solver = SolverNeDO(model, iterations=1, compile=False, **{role: optimizer})
+        with test.assertRaisesRegex(ValueError, role):
+            solver.step(model.state(), model.state(), None, None, 1.0 / 240.0)
+
+
+def test_scene_options(test: TestSolverNeDO, device: torch.device) -> None:
+    """Omitted values use the registered VBD scene options. Explicit options take precedence."""
+    builder = newton.ModelBuilder()
+    SolverNeDO.register_custom_attributes(builder)
+    builder.add_shape_box(builder.add_body(), hx=0.1, hy=0.1, hz=0.1)
+    builder.color()
+    model = builder.finalize(device=str(device))
+    model.vbd.max_solver_iterations.fill_(7)
+    fields = ("rigid_joint_linear_ke", "rigid_joint_angular_ke", "rigid_joint_linear_kd", "rigid_joint_angular_kd")
+    for i, name in enumerate(fields):
+        getattr(model.vbd, name).fill_(1000.0 + i)
+    for options in ({}, {"iterations": None}, {"iterations": 3, **dict.fromkeys(fields, 300.0)}):
+        solver = SolverNeDO(model, **options)
+        test.assertEqual(solver.iterations, options.get("iterations") or 7)
+        for i, name in enumerate(fields):
+            test.assertEqual(getattr(solver, name), options.get(name, 1000.0 + i))
+    model.vbd.max_solver_iterations.fill_(-1)
+    test.assertEqual(SolverNeDO(model).iterations, 10)
+    model.vbd.max_solver_iterations.fill_(0)
+    with test.assertRaises(ValueError):
+        SolverNeDO(model)
+
+
+def test_zero_iterations(test: TestSolverNeDO, device: torch.device) -> None:
+    """An explicit zero skips the optimizer lifecycle and leaves the output positions alone."""
+    model = _box_model(device, cloth=True)
+    body = _FixedUpdate(torch.zeros((1, 6), device=device))
+    cloth = _FixedUpdate(torch.zeros((model.particle_count, 3), device=device))
+    solver = SolverNeDO(model, iterations=0, rigid_optimizer=body, particle_optimizer=cloth)
+    out = model.state()
+    out.particle_q.fill_(wp.vec3(5.0))
+    solver.step(model.state(), out, None, None, 1.0 / 240.0)
+    for optimizer in (body, cloth):
+        test.assertFalse(optimizer.starts or optimizer.proposals or optimizer.commits)
+    np.testing.assert_array_equal(out.particle_q.numpy(), 5.0)
+
+
+def test_attachment_penalties(test: TestSolverNeDO, device: torch.device) -> None:
+    """A displaced anchor loads both sides every round without accumulating a multiplier."""
+    dt = 1.0 / 240.0
+    for stiffness in (100.0, math.inf):
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        particle = builder.add_particle(wp.vec3(0.1, 0.02, 0.0), wp.vec3(0.0, 0.24, 0.0), 0.1)
+        builder.add_attachment_particle_body(
+            particle, body, body_point=wp.vec3(0.1, 0.0, 0.0), stiffness=stiffness, damping=2.0
+        )
+        builder.color()
+        model = builder.finalize(device=str(device))
+        model.gravity.zero_()
+        with test.assertRaisesRegex(ValueError, "attachments"):
+            SolverNeDO(model, integrate_with_external_rigid_solver=True)
+        rigid = _FixedUpdate(torch.zeros((1, 6), device=device))
+        soft = _FixedUpdate(torch.zeros((1, 3), device=device))
+        solver = SolverNeDO(model, iterations=3, rigid_optimizer=rigid, particle_optimizer=soft)
+        with patch.object(
+            solver, "_initialize_particle_body_attachments", wraps=solver._initialize_particle_body_attachments
+        ) as initialize:
+            solver.step(model.state(), model.state(), None, None, dt)
+            initialize.assert_called_once()
+        rho = float(solver._attachment_particle_body_rho.numpy()[0])
+        test.assertGreater(rho, 0.0)
+        load = rho * 0.021 if math.isinf(stiffness) else stiffness * 0.021 + 2.0 * 0.24
+        np.testing.assert_allclose(solver.particle_forces.numpy()[0], [0, -load, 0], rtol=1e-5)
+        np.testing.assert_allclose(solver.body_forces.numpy()[0], [0, load, 0], rtol=1e-5)
+        np.testing.assert_allclose(solver.body_torques.numpy()[0], [0, 0, 0.1 * load], rtol=1e-5)
+        np.testing.assert_array_equal(solver._attachment_particle_body_lambda.numpy(), 0.0)
+        test.assertEqual(len(rigid.commits), 3)
+        test.assertEqual(len(soft.commits), 3)
+
+
+def test_step_contacts(test: TestSolverNeDO, device: torch.device) -> None:
+    """The schedule controls detection only. The solver validates contacts before changing the iterate."""
+    model = _cloth_on_box(device)
+    slot, frequency = SolverNeDO.CollisionSlot, SolverNeDO.CollisionFrequencyType
+    options = {"collision_frequency": {slot.RIGID: 2}, "collision_frequency_type": {slot.RIGID: frequency.ITERATIONS}}
+    with test.assertRaisesRegex(ValueError, "contact matching"):
+        SolverNeDO(model, collision_pipeline=newton.CollisionPipeline(model), **options)
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest", soft_contact_gap=0.01)
+    solver = SolverNeDO(model, iterations=4, collision_pipeline=pipeline, compile=False, **options)
+    other = SolverNeDO(model, iterations=1, compile=False)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    dt = 1.0 / 240.0
+    with test.assertRaisesRegex(ValueError, "must be None"):
+        solver.step(s0, s1, None, contacts, dt)
+    obs = solver.observables([SolverNeDO.ObservableKind.CONTACT_F])
+    with test.assertRaisesRegex(ValueError, "solver instance"):
+        other.step(s0, s1, None, contacts, dt, observables=obs)
+    # A model with no rigid pairs produces unstamped buffers even with reduction configured.
+    rigid = _box_model(device)
+    reduced = newton.CollisionPipeline(
+        rigid, body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig()
+    ).contacts()
+    test.assertTrue(reduced.rigid_contact_body_pair_reduced)
+    with test.assertRaisesRegex(ValueError, "body_pair_reduction"):
+        SolverNeDO(rigid).step(rigid.state(), rigid.state(), None, reduced, dt)
+    pipeline.collide(s0, contacts)
+    external = other.observables([SolverNeDO.ObservableKind.CONTACT_F], contacts=contacts)
+    other.step(s0, s1, None, contacts, dt, observables=external)
+    test.assertGreater(float(np.linalg.norm(external.contact_f.numpy()[contacts.rigid_contact_max :])), 0.0)
+    with (
+        patch.object(solver, "_run_rigid_collision", wraps=solver._run_rigid_collision) as detection,
+        patch.object(solver, "_evaluate_forces", wraps=solver._evaluate_forces) as forces,
+    ):
+        solver.step(s1, s0, None, None, dt, observables=obs)
+        test.assertEqual(detection.call_count, 3)
+        test.assertEqual(forces.call_count, 4)
+    with test.assertRaisesRegex(ValueError, "external rigid solver"):
+        SolverNeDO(
+            model, collision_pipeline=pipeline, rigid_soft_enable_dat=True, integrate_with_external_rigid_solver=True
+        )
+    with test.assertRaisesRegex(ValueError, "equivalent"):
+        inconsistent = SolverNeDO(
+            model,
+            collision_pipeline=newton.CollisionPipeline(model),
+            rigid_soft_enable_dat=True,
+            particle_enable_self_contact=True,
+            particle_self_contact_margin=0.004,
+            collision_frequency_type={slot.RIGID: frequency.PRE_INIT},
+        )
+        inconsistent.step(s0, s1, None, None, dt)
+
+
+def test_world_and_solver_isolation(test: TestSolverNeDO, device: torch.device) -> None:
+    """Reset only the selected world and keep other solvers' views and histories independent."""
+    builder = newton.ModelBuilder()
+    builder.add_shape_box(builder.add_body(), hx=0.1, hy=0.1, hz=0.1)
+    _add_cloth(builder, 2, fix_left=True)
+    scene = newton.ModelBuilder()
+    scene.replicate(builder, copy_count=2)
+    scene.color()
+    model = scene.finalize(device=str(device))
+    solver, other = (SolverNeDO(model, iterations=2, compile=False, precision="fp32") for _ in range(2))
+    state, out = model.state(), model.state()
+    solver.step(state, out, None, None, 1.0 / 240.0)
+    other_state = _run(other, model, 2, 1.0 / 240.0)
+    solver.step(out, state, None, None, 1.0 / 240.0)
+    for field in ("body_q", "particle_q"):
+        torch.testing.assert_close(wp.to_torch(getattr(state, field)), wp.to_torch(getattr(other_state, field)))
+    for optimizer in (solver.rigid_optimizer, solver.particle_optimizer):
+        optimizer.last_update.fill_(1.0)
+        optimizer.log_scale.fill_(2.0)
+    solver._particle_adaptive_scale.fill_(0.25)
+    solver._body_adaptive_scale.fill_(0.25)
+    mask = wp.array([True, False, False], dtype=wp.bool, device=model.device)
+    solver.reset(state, world_mask=mask, flags=0)
+    for optimizer in (solver.rigid_optimizer, solver.particle_optimizer):
+        selected = optimizer.node_world == 0
+        test.assertTrue(bool((optimizer.last_update[selected] == 0).all()))
+        test.assertTrue(bool((optimizer.last_update[~selected] == 1).all()))
+        test.assertTrue(torch.equal(optimizer.log_scale[0], optimizer.initial_log_scale[0]))
+        test.assertTrue(bool((optimizer.log_scale[1] == 2).all()))
+    np.testing.assert_array_equal(solver._body_adaptive_scale.numpy(), [1.0, 0.25])
+    np.testing.assert_array_equal(
+        solver._particle_adaptive_scale.numpy(), np.where(model.particle_world.numpy() == 0, 0.0, 0.25)
+    )
+    for field in ("body_q", "particle_q"):
+        torch.testing.assert_close(wp.to_torch(getattr(state, field)), wp.to_torch(getattr(other_state, field)))
+
+
 def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> None:
     """``SolverNeDO(model)`` steps a model with bodies only, with particles only and with both; a side that the
     model does not have gets no optimizer."""
@@ -999,6 +1242,11 @@ def test_body_particle_contact_is_equal_and_opposite(test: TestSolverNeDO, devic
     body = wp.to_torch(solver.body_forces)[0].clone()
     test.assertGreater(float(body.norm()), 1.0e-4)  # the cloth is inside the band: there is a contact force
     test.assertLess(float((particle + body).norm()), 1.0e-3 * float(body.norm()) + 1.0e-6)
+    # Compare moments about the box center of mass. Its local center is the body origin.
+    arms = wp.to_torch(s0.particle_q) - wp.to_torch(s0.body_q)[0, :3]
+    moment = torch.linalg.cross(arms, wp.to_torch(solver.particle_forces)).sum(0)
+    torque = wp.to_torch(solver.body_torques)[0]
+    test.assertLess(float((moment + torque).norm()), 1.0e-5 * float(body.norm()) + 1.0e-6)
     observables = solver.observables([SolverNeDO.ObservableKind.CONTACT_F])
     solver._export_contact_forces(s0, s1, solver.contacts, dt, observables.contact_f)
     wrench = wp.to_torch(observables.contact_f)
@@ -1775,6 +2023,13 @@ for _name, _function in (
     add_function_test(TestNeDONetwork, _name, _function)
 
 for _name, _function in (
+    ("test_shared_iteration", test_shared_iteration),
+    ("test_update_shapes", test_update_shapes),
+    ("test_scene_options", test_scene_options),
+    ("test_zero_iterations", test_zero_iterations),
+    ("test_attachment_penalties", test_attachment_penalties),
+    ("test_step_contacts", test_step_contacts),
+    ("test_world_and_solver_isolation", test_world_and_solver_isolation),
     ("test_default_solver_steps", test_default_solver_steps),
     ("test_constructor_checks", test_constructor_checks),
     ("test_rigid_chain_follows_the_vbd_reference", test_rigid_chain_follows_the_vbd_reference),
