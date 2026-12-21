@@ -12,6 +12,9 @@ _Avoid_: Rigid solver, reduced solver, deformable solver when referring to parts
 A learned rule that proposes a change to the current estimate during a solver iteration.
 _Avoid_: Solver, integrator
 
+**Applied update**:
+The change the solver actually made after any filtering, truncation or search. The optimizer receives it through `commit(applied)`. For reduced coordinates it is the realized change in generalized acceleration.
+
 **Rigid coordinate mode**:
 The choice of maximal or reduced coordinates for all rigid dynamics in one solver instance.
 

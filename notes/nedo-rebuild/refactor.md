@@ -122,10 +122,26 @@ Keep the trained history conventions in the corresponding optimizer.
 For rigid bodies, transport vectors to the current frame and record the applied direction
 (`nedo/rigid.py:167-174, 212-227`).
 For particles, record the applied displacement after truncation (`solver_nedo.py:645-669`).
-For reduced coordinates, preserve checkpoint units when recording the realized acceleration change
+**Reduced update and history** (Anka, 2026-12-21, chat)
+
+The reduced optimizer returns a single `Δqacc` tensor of shape `[W, V]` in native velocity order.
+The generalized network still predicts direction and log scales (`joint_optimizer.py:233-279`).
+Move the following conversions from the reference solver into the optimizer. Keep the operation order
 (`solver_nedo_reduced.py:319-357`).
+
+| Checkpoint scale units | Proposal from `iterate` | History input in `commit(applied)` |
+| --- | --- | --- |
+| Acceleration | `direction * scale` | `applied / scale` |
+| Displacement | `(direction * scale) / dt²` | `(applied * dt²) / scale` |
+
+The optimizer retains the proposed log scales and the corresponding per-DOF scales until commit.
+Use the native time step for each world. Preserve the pre-search residual because trial evaluations overwrite it.
+The solver applies the proposal directly or runs the existing line search, then rolls back rejected worlds.
+It calls `commit(qacc_after - qacc_before)` using the stored accelerations after rounding and rollback.
+With search enabled, call `optimizer.reset(rejected_worlds)` after commit, then recompute the objective.
+An accepted zero change must keep its history. Preserve the reference check for nonpositive scales even if the resulting change is finite.
 Keep the physical acceleration warm start separate from the network history
-(`solver_nedo_reduced.py:277-289`).
+(`solver_nedo_reduced.py:277-289`, `reduced.py:323-342`, `embodied.py:139-152`).
 
 ## 1.6 Pseudo code
 
@@ -170,7 +186,7 @@ The position branch preserves the shared force evaluation (`solver_nedo.py:576-6
 
 Both branches follow the existing optimizer lifecycle (`nedo/optimizer.py:74-104`).
 Call `initialize(data)` once per step, then `iterate(data, clear_history=(k == 0))` and
-`commit` each iteration. The reduced return value and commit arguments are under review. Preserve the checkpoint's history policy (`nedo/learned.py:268-274`).
+`commit(applied)` each iteration. Preserve the checkpoint's history policy (`nedo/learned.py:268-274`).
 For reduced search, clear history only for rejected worlds.
 On solver reset, reset the selected worlds' physical state and call `optimizer.reset(world_mask)`
 for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213-216`).
@@ -183,14 +199,15 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Optimizer argument | closed | Anka, 2026-12-21, chat. Use one `rigid_optimizer` argument for both rigid modes. | Constructor compatibility. |
 | Optimizer flag | closed | Anka, 2026-12-21, chat. Read `formulation` from the optimizer class. | Test a direct subclass of `NeuralDynamicsOptimizer`. |
 | Missing flag | closed | Anka, 2026-12-21, chat. Fail at construction if the optimizer lacks the class attribute. | Check both optimizer arguments. |
-| Reduced update | open | Return an acceleration change or pass direction and log scales to the solver. | Compare proposals and committed histories. |
+| Reduced update | closed | Anka, 2026-12-21, chat. Return `Δqacc`. Keep scale conversion and history normalization in the optimizer. | Compare proposals and committed histories. |
+| Step data | open | Extend `NeDOStateData` or pass a separate reduced data object. | Check shapes and buffer ownership. |
 
 ## 1.8 Open questions for the reviewer
 
-The generalized network returns a direction and log scales (`joint_optimizer.py:233-279`).
-The reduced solver converts them to an acceleration change. It converts the applied change back for history and clears rejected worlds
-(`solver_nedo_reduced.py:319-357`). Preserve these operations and their order with either choice.
+The position optimizers already share optional views in `NeDOStateData` (`nedo/optimizer.py:24-57`).
+The reduced optimizer needs native positions, residuals and time steps
+(`solver_nedo_reduced.py:277-289, 319-329`). The solver owns the underlying buffers in either case.
 
-1. What should the reduced optimizer return from `iterate`?
-   - A. Return one acceleration change tensor. Keep the scales in the optimizer so `commit(applied)` can recover the history units. The solver handles search, rollback and masked reset.
-   - B. Return the direction and log scales. Keep conversion in the solver and pass the normalized change, log scales and rejection mask to the reduced optimizer as in the reference.
+1. What should the reduced optimizer receive as `data` in `initialize` and `iterate`?
+   - A. Extend `NeDOStateData` with optional reduced views. Leave unused fields empty.
+   - B. Use a separate data class containing only the reduced views. Keep the optimizer method names and arguments.

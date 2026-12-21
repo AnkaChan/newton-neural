@@ -19,6 +19,8 @@ Read and validate the optimizer class attribute `formulation` before binding. Lo
 Share validation, optimizer lifecycle, state notifications, reset and diagnostics.
 Keep the existing force and acceleration calculations separate. No common physics interface or factory.
 Adapt the generalized joint network to `NeuralDynamicsOptimizer` using its original feature packing, scales and history.
+Return a single `Δqacc` tensor from the reduced optimizer. Pass the realized acceleration change to `commit(applied)`.
+Keep checkpoint scaling and history normalization inside the optimizer. Keep search and rollback in the solver.
 Preserve direct updates, search and inference restrictions of the reduced reference (`solver_nedo_reduced.py:117-142, 303-357`).
 Retain maximal rigid and deformable updates from the same force pass (`solver_nedo.py:576-611`).
 
@@ -29,6 +31,9 @@ Require construction to fail before backend allocation or binding for missing, u
 Verify that omitting an optimizer argument still selects the expected default when needed.
 Verify that a particle-only scene loads no rigid weights. Reject a particle optimizer in the rigid slot.
 Check that a reduced scene with unsupported particles fails clearly. Both paths must reproduce their reference traces.
+Compare reduced proposals, realized changes, log scales and next-iteration histories against the reference for each supported scale convention.
+Test a shortened step, a rounded zero change, an invalid scale and a batch with both accepted and rejected worlds.
+Verify that search preserves the original residual for history and resets only rejected worlds.
 Check the constructor, masks, reset, model refresh, control, observables and contact export for each path.
 
 ## 3. Check independent state and history

@@ -16,7 +16,8 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S4 | Both rigid modes use `rigid_optimizer`. Remove the separate coordinate selector. | agreed |
 | S7 | Read the `formulation` flag on the optimizer class. Custom optimizers can inherit directly from `NeuralDynamicsOptimizer`. | agreed |
 | S6 | Require an explicit or inherited `formulation` class attribute. Reject a missing flag at solver construction. | agreed |
-| S8 | Which values should the reduced optimizer return to the solver? | pending |
+| S8 | Reduced `iterate` returns `Δqacc`. The optimizer scales proposals and normalizes the realized change in `commit(applied)`. | agreed |
+| S9 | How should the solver pass reduced state views to the optimizer? | pending |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
@@ -25,6 +26,8 @@ This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_o
 The class flag replaces checks against concrete optimizer classes. The spelling of the flag values in the design is a proposal.
 
 2026-12-21, Anka, chat. “A” closes S6. Existing custom optimizers must declare the flag if they do not inherit it.
+
+2026-12-21, Anka, chat. “A” closes S8. Keep the network outputs and weights intact. The solver owns application, search and rollback.
 
 ## Deferred research
 
