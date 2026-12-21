@@ -8,10 +8,22 @@ Anka paused the mixed-joint design in chat. “目前NeDO就支持binary 选择m
 - Preserve the existing objectives, checkpoints, generalized reduced optimizer and `NeuralDynamicsOptimizer` interface.
 - Delegate coupling between instances to Newton's experimental coupled-solver framework (`solvers/coupled/__init__.py:9-21`).
   The base class steps entries independently and reconciles state (`solvers/coupled/solver_coupled.py:465-481`).
-  The specific coupling algorithm and NeDO compatibility have not been verified.
+  Two maximal entries ran with different settings on CPU. Reduced coupling remains unverified. See the [experiment](inputs/coupling.md).
 - Pause per-joint maps and arrays, mixed trees, custom reaction transfer and the internal exchange schedule. No new implementation work in this round.
 
-The following log preserves earlier decisions for reference. This scope takes precedence.
+## Active review
+
+| ID | Decision | Status |
+| --- | --- | --- |
+| S1 | One `SolverNeDO`, two string modes, Newton owns coupling | agreed |
+| S2 | Implement `SolverBase` and `CouplingInterface` on the public class | agreed in chat, 2026-12-21 |
+| S3 | Restore NeDO history from the physical step start on each coupled retry | proposed |
+| S4 | Separate reduced optimizer keyword or reuse `rigid_optimizer` | pending |
+| S5 | Validate ADMM first, assess proxy support separately | proposed |
+
+Review [section 1.6](refactor.md#16-pseudo-code) for restart handling.
+The following log records the [archived per-joint design](https://github.com/AnkaChan/newton-neural/blob/35b437d/notes/nedo-rebuild/refactor.md).
+The current scope above supersedes its per-joint decisions.
 
 ## Requirements from Anka, chat, 2026-12-21
 
@@ -26,7 +38,7 @@ The following log preserves earlier decisions for reference. This scope takes pr
 - R9. “only use the generalized reduced solver trained by NeDO-rigid-reduced. no specialized for now”
 - R10. “4, cool” (the division of responsibilities in round 1).
 
-## Review decisions
+## Earlier review decisions
 
 | ID | Item | Where | Decision |
 | --- | --- | --- | --- |
@@ -67,7 +79,7 @@ The following log preserves earlier decisions for reference. This scope takes pr
 
 - 2026-12-21, Anka, chat, round 2 Q3 follow-up. “A ok” closes D3. Each dynamic body has one pose update even when its outgoing joints use different modes.
 
-## Design interview, round 2
+## Archived design interview, round 2
 
 1. Maximal is the default. Indexing and array encoding remain open.
 2. NeDO maximal owns mixed rigid contacts. Exclude duplicate native rows.
