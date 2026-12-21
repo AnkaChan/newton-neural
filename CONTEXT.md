@@ -25,3 +25,10 @@ The physical quantity a solver iteration seeks to minimize. The coordinate choic
 
 **Moving base**:
 A body whose motion supplies the boundary condition for one or more reduced branches. Each branch exerts a reaction force and moment on the base.
+
+**Incoming tree joint**:
+The joint in the articulation tree for which the body is the child. A root without a parent joint has none.
+
+**Outgoing tree joint**:
+A joint in the articulation tree for which the body is the parent. A body can have several.
+_Avoid_: Outcoming joint

@@ -93,7 +93,13 @@ Skip disabled edges. Reject an explicit reduced override on a disabled edge.
 Reject cross-world edges except a world anchor or a prescribed global boundary.
 With external rigid motion, accept only the default maximal selection and bind particles alone.
 
-A **reduced** edge computes its child by forward kinematics (FK).
+**Pose ownership** (Anka, 2026-12-21, chat, round 2 Q3 follow-up).
+For a dynamic body, use the enabled tree joint where it is the child.
+A maximal or absent incoming joint gives the body one independent pose update.
+A reduced incoming joint determines its pose by forward kinematics (FK). Outgoing joints may mix modes.
+Loop closures contribute loads only. See the [glossary](../../CONTEXT.md).
+
+A **reduced** edge belongs to the tree.
 Require one incoming reduced edge at most per child, no cycles and no prescribed child.
 A prescribed parent is a valid boundary. Report the offending joint IDs on failure.
 Support revolute, prismatic, ball, fixed and world-root free joints in the target design.
@@ -103,7 +109,7 @@ For a loop, leave at least one closing edge maximal. Never choose that edge by t
 
 A **maximal** edge evaluates its constraints on the two materialized endpoints.
 It imposes no kinematic ownership. This also covers a closure between two reduced descendants.
-A maximal free joint adds no constraint. A dynamic body without an incoming reduced edge owns six pose components.
+A maximal free joint adds no constraint. Each independent dynamic body owns six pose components.
 A world or prescribed body owns none. These rules also cover isolated bodies.
 
 ## 1.5 Data structures on the model
@@ -181,6 +187,7 @@ _build_plan(model, joint_coordinates_type):                           # new, sim
     for j in model joints:
         mode[j] = _resolve(j, joint_coordinates_type)                # validate ID, type, world and enablement
         if mode[j] == reduced:
+            _require_tree_joint(j)                             # closures cannot determine poses
             _claim_child(incoming, j)                          # reject duplicate or prescribed child
     order = _topological_order(incoming)                        # fail on a cycle
     return _pack_blocks(model, mode, incoming, order)            # roots, offsets, masks and optimizer views

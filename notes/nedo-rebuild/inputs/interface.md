@@ -1,6 +1,6 @@
 # A body shared by maximal and reduced joints
 
-Round 2 Q3 chose a moving base with returned reactions. This note proposes the rules for multiple incident joints.
+Round 2 Q3 chose a moving base with returned reactions. Anka confirmed the incoming tree joint rule for bodies with multiple incident joints (2026-12-21, chat).
 The original Newton articulation and body IDs stay intact. The solver builds a separate map of independent coordinates.
 
 ## One pose, several sources of load

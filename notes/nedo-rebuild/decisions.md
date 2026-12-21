@@ -25,7 +25,7 @@
 | D2a | Accept a string, dictionary or array | Chapter 1.3, F1 | agreed |
 | D2c | Maximal for an omitted argument and missing dictionary entries | Chapter 1.3, F1a | agreed |
 | D2d | Final joint indices and array encoding | Chapter 1.4 | pending |
-| D3 | Reduced forest, movable roots and maximal closures | Chapter 1.4 and 1.5 | pending |
+| D3 | The incoming tree joint determines pose ownership. Outgoing joints may mix modes. Closures supply loads only. | Chapter 1.4 and 1.5 | agreed |
 | D4 | Preserve multiple objectives and existing weights without retraining | Chapter 1.2, F2 | agreed |
 | D4a | Use only the generalized reduced optimizer for reduced joints | Chapter 1.3 | agreed |
 | D4b | Solver owns physics and acceptance. Optimizers own features, inference, history and proposals. | Chapter 1.5 | agreed |
@@ -50,7 +50,9 @@
 - 2026-12-21, Anka, chat, round 2 Q1. “A” closes D2c. Default to maximal.
 - 2026-12-21, Anka, chat, round 2 Q2. “2: A” closes D5b for reduced and maximal rigid body pairs.
 
-- 2026-12-21, Anka, chat, round 2 Q3. “A” closes D5a. The [branch examples](inputs/interface.md) explain the proposed extension to several joints on one body. The implementation and validation remain open.
+- 2026-12-21, Anka, chat, round 2 Q3. “A” closes D5a. The [branch examples](inputs/interface.md) explain the extension to several joints on one body. The implementation and validation remain open.
+
+- 2026-12-21, Anka, chat, round 2 Q3 follow-up. “A ok” closes D3. Each dynamic body has one pose update even when its outgoing joints use different modes.
 
 ## Design interview, round 2
 
