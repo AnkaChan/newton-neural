@@ -1,6 +1,6 @@
 # Rebuild SolverNeDO around two rigid modes
 
-Start with the [solver design](refactor.md) and [decision log](decisions.md).
+Start with the [core iteration design](iteration.md), [solver API](refactor.md) and [decision log](decisions.md).
 The [earlier per-joint plan](https://github.com/AnkaChan/newton-neural/blob/35b437d/notes/nedo-rebuild/plan.md) is paused.
 The milestones below describe future work after review.
 
@@ -12,7 +12,14 @@ Compare each path with its own features, residuals, proposed updates, applied up
 Use the rigid chain, cloth and contact cases (`test_nedo.py:873-918, 984-1008`) and native coupled trees (`test_nedo_reduced.py:157-184`).
 Establish replay tolerances and warm timing on the original configurations. No training or weight conversion.
 
-## 2. Implement both calculations in SolverNeDO
+## 2. Rebuild the iteration logic in SolverNeDO
+
+First reproduce a complete step of each calculation with the shared optimizer calls.
+Trace two iterations with a body touching cloth, cloth alone and a reduced batch with a rejected trial.
+Compare inputs and histories at each call using the [iteration checks](iteration.md#25-checks-that-distinguish-correct-schedules).
+Verify one finalization or integration per step before tuning capture or fused inference.
+
+### Integration with Newton
 
 Implement `SolverNeDO(SolverVBD)` under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
 For optional builder registration, accept the rigid optimizer class and call the matching Newton registration method.

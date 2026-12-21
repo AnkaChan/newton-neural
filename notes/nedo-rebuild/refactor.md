@@ -1,7 +1,7 @@
 # SolverNeDO design
 
 - Build one public solver with one rigid coordinate mode per instance.
-- Read the [source review](inputs/solver-review.md).
+- Start with the [core iteration design](iteration.md). See the [source review](inputs/solver-review.md) for the three references.
 - References use `newton-neural` at `a0099d8`, reduced files at `480fceb` and Newton 1.8.0 under `newton/_src/`.
 - Review draft, 2026-12-21. See the [decisions](decisions.md) and [rebuild plan](plan.md). No runtime change.
 
@@ -240,11 +240,9 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
 | Builder attributes | closed | Anka, 2026-12-21, chat. Select the registration method from the optimizer class. | Inspect fields after finalization. |
 | Missing attributes | closed | Anka, 2026-12-21, chat. Use Newton defaults for missing optional fields. | Compare models built with and without registration. |
-| MuJoCo options | open | Group native keywords or expose them individually. | Replay with a custom search limit. |
+| Iteration schedule | open | [Compare two native schedules with a shared iteration method](iteration.md#26-decision-for-review). | Trace two iterations per mode. |
+| MuJoCo options | deferred | Group native keywords or expose them individually. | Replay with a custom search limit. |
 
 ## 1.8 Open questions for the reviewer
 
-The reduced reference forwards native options to MuJoCo (`solver_nedo_reduced.py:104-130`, `test_nedo_reduced.py:123-125`).
-How should callers set native limits such as `ls_iterations`? Keep NeDO's `iterations` and `line_search` separate in either case.
-
-1. Pass a `mujoco_options` dictionary or expose each supported native keyword directly on `SolverNeDO`?
+1. Should VBD and MJWarp keep their own iteration schedules and share the optimizer contract, or call one common iteration method in `SolverNeDO`?

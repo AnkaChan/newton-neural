@@ -21,7 +21,8 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S10 | Keep `SolverVBD` inheritance for maximal and deformable stepping. Give reduced mode separate initialization and lifecycle handling. | agreed |
 | S11 | Pass the optimizer class to `register_custom_attributes`. Default to VBD and register MuJoCo for reduced. Pass an instance to the solver. | agreed |
 | S12 | Allow missing optional attributes and use Newton defaults. Reject missing required data. | agreed |
-| S13 | How should callers pass native MuJoCo options to the reduced solve? | pending |
+| S13 | How should callers pass native MuJoCo options to the reduced solve? | deferred |
+| S14 | [Core iteration design](iteration.md). Share the optimizer contract across native schedules or also share the iteration method. | pending |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
