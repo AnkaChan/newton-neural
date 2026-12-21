@@ -17,6 +17,7 @@ Establish replay tolerances and warm timing on the original configurations. No t
 Implement one class under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
 Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
 Share validation, optimizer lifecycle, state notifications, reset and diagnostics.
+Extend `NeDOStateData` with optional reduced views. Retain the scalar step size and existing body and particle fields.
 Keep the existing force and acceleration calculations separate. No common physics interface or factory.
 Adapt the generalized joint network to `NeuralDynamicsOptimizer` using its original feature packing, scales and history.
 Return a single `Δqacc` tensor from the reduced optimizer. Pass the realized acceleration change to `commit(applied)`.
@@ -31,6 +32,8 @@ Require construction to fail before backend allocation or binding for missing, u
 Verify that omitting an optimizer argument still selects the expected default when needed.
 Verify that a particle-only scene loads no rigid weights. Reject a particle optimizer in the rigid slot.
 Check that a reduced scene with unsupported particles fails clearly. Both paths must reproduce their reference traces.
+Verify unused fields are empty and both optimizer calls receive the same instance-local data object.
+Test a free joint where position and velocity widths differ. Compare the native position order, residual sign and time step with the reference.
 Compare reduced proposals, realized changes, log scales and next-iteration histories against the reference for each supported scale convention.
 Test a shortened step, a rounded zero change, an invalid scale and a batch with both accepted and rejected worlds.
 Verify that search preserves the original residual for history and resets only rejected worlds.
