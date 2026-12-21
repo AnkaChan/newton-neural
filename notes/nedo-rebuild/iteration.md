@@ -6,8 +6,7 @@ Review proposal for the [solver design](refactor.md). Source revisions are liste
 
 Rigid coordinates and particle participation are independent. If the scene has active particles,
 run their force evaluation, proposal, application and commit on every iteration.
-For N iterations, each active optimizer proposes N updates. A reduced line search can evaluate
-several trials without adding particle iterations or committing history for a trial.
+For N iterations, each active optimizer proposes and commits exactly N updates. Apply the full reduced increment once.
 
 | Active rigid optimizer | Particle optimizer absent | Particle optimizer active |
 | --- | --- | --- |
@@ -21,7 +20,7 @@ See the [two-way contact proposal](reduced-particles.md) for this combination.
 
 ## 2.2 What the solver shares
 
-`SolverNeDO` owns the physical iterate, force or residual buffers, acceptance and final state.
+`SolverNeDO` owns the physical iterate, force or residual buffers, updates and final state.
 Each `NeuralDynamicsOptimizer` owns its features, weights, scales and history.
 Use one `NeDOStateData` per solver. Keep the existing method signatures (`nedo/optimizer.py:59-104`).
 
@@ -31,7 +30,7 @@ Use one `NeDOStateData` per solver. Keep the existing method signatures (`nedo/o
 | `initialize(data)` | Once before the first proposal of a step | Prepare step constants. |
 | `iterate(data, clear_history=first)` | Once per active optimizer per iteration | Read the current inputs and propose a change. Apply the checkpoint's first-iteration policy. |
 | `commit(applied)` | After the solver determines the actual change | Store the change in the optimizer's trained history units. |
-| `reset(world_mask)` | On explicit reset or reduced search rejection | Clear history for the selected worlds. |
+| `reset(world_mask)` | On explicit reset | Clear history for the selected worlds. |
 
 The first-iteration flag triggers the trained history policy (`nedo/learned.py:268-274`).
 The generalized network keeps its original feature packing, direction head and scale head
@@ -66,17 +65,16 @@ _solve(...):
         initialize particle predictions, self-contact and truncation buffers
     for optimizer in active optimizers:
         optimizer.initialize(data)
-    if reduced and no particles:
-        self._objective()                               # initial rigid-only residual
     for k in range(iterations):
         if reduced and particles:
-            predict trial body poses from step-start state and current qacc
+            predict body poses from step-start state and current qacc
         refresh scheduled contacts
         if maximal or particles:
             self._evaluate_forces(...)                  # active position terms, shared contacts once
-        if reduced and particles:
-            project current body reactions and replace the effective smooth force
-            self._objective()                           # same load for residual and search
+        if reduced:
+            if particles:
+                project this round's body reactions into generalized forces
+            refresh native reactions and compute the residual with any current particle load
         if rigid_optimizer is active:
             rigid_update = rigid_optimizer.iterate(data, clear_history=(k == 0))
         if particles:
@@ -86,28 +84,26 @@ _solve(...):
             filter and apply the body update with the original truncation rules
             rigid_optimizer.commit(applied body change)
         elif reduced:
-            save qacc before the update
-            apply rigid_update directly or search and roll back rejected worlds
-            rigid_optimizer.commit(qacc - saved qacc)
-            if line_search:
-                rigid_optimizer.reset(rejected worlds)
+            copy qacc into preallocated before buffer
+            qacc += rigid_update
+            rigid_optimizer.commit(qacc - before)
         if particles:
             filter, apply and truncate the staged displacement
             particle_optimizer.commit(applied particle change)
         update enabled attachment constraints
-        if reduced:
-            self._objective()                           # refresh reactions at the accepted state
+    if reduced:
+        refresh M a and native constraint reactions for integration
 ```
 
 Position phases follow `solver_nedo.py:549-669`. The reduced steps follow
-`solver_nedo_reduced.py:277-289, 303-357`. Preserve the input residual before trial evaluations.
+`solver_nedo_reduced.py:277-289, 329-339, 354-357`.
 Keep both proposals ahead of either state update. Finalize particles once and integrate reduced
 rigid state once after the loop (`solvers/vbd/solver_vbd.py:3036-3048`, `solver_nedo_reduced.py:218-230`).
 
 **Proposed loop ownership.** `SolverNeDO.step` calls `_solve` once. The existing callback is a reference
 for numerical order only. Neither `SolverMuJoCo.step` nor `SolverVBD.step` runs inside this schedule.
 Call VBD phases explicitly. In reduced mode call MJWarp's forward stages before the loop and its
-integrator once afterward. Refresh the accepted `M a` and constraint reactions before integration.
+integrator once afterward. Refresh the final `M a` and constraint reactions before integration.
 The [migration audit](inputs/reduced-step.md) includes the CPU check and remaining dependencies.
 
 **Where particle forces depend on rigid state.** Inertia, elasticity and self-contact use particle data
@@ -115,13 +111,13 @@ The [migration audit](inputs/reduced-step.md) includes the CPU check and remaini
 can produce reaction forces and torques (`solver_nedo.py:884-910, 931-966, 1010-1023`).
 Replace the current assumption that any rigid optimizer owns maximal force buffers.
 A reduced iteration changes acceleration. It does not automatically produce an updated contact pose.
-The [proposed transfer](reduced-particles.md#33-return-the-reaction-to-generalized-coordinates) projects body wrenches at trial poses once per round.
+The [proposed transfer](reduced-particles.md#33-return-the-reaction-to-generalized-coordinates) projects body wrenches at predicted poses once per round.
 
 ## 2.5 Checks that distinguish correct schedules
 
 - **Cloth alone.** Run N particle proposals and commits without a rigid optimizer.
 - **Maximal body touching cloth.** Verify that both proposals see the same geometry and the shared contact force is evaluated once.
-- **Reduced mechanism and independent cloth.** Match two separate reference runs. Force rejection in one rigid world. Check that the particle update still commits once and its history survives.
+- **Reduced mechanism and independent cloth.** Match two separate reference runs. Check that both optimizers commit once per iteration.
 - **Reduced contact or attachment.** Verify which pose the cloth sees and where the reaction goes. Keep this case open until the interaction rule is selected.
 - **Every case.** Compare two iterations of inputs, proposals, realized changes and histories. Check final velocities and ensure each active state is finalized once.
 
@@ -131,5 +127,4 @@ For the proposed [reduced step](inputs/reduced-step.md), should the first implem
 model conversion and state mapping, or also port them into NeDO? Both options put the loop in NeDO.
 
 **Interaction proposal.** Use the [matched predictor and two-way load](reduced-particles.md).
-Refresh each accepted pose before the next contact pass. Keep the load fixed during a reduced search.
-Compare with one-way motion as a diagnostic baseline.
+Compute one shared contact load per iteration. Apply both updates directly, preserving existing particle truncation.

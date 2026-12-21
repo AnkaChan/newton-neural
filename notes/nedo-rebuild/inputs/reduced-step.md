@@ -18,8 +18,8 @@ The optimizer reads `NeDOStateData` and returns a change in acceleration. It nev
 | Setup | Validate supported layouts, create native arrays and bind optimizers. | Newton conversion and native index maps (`solvers/mujoco/solver_mujoco.py:4908-4922, 9255, 9673`). |
 | Input | Validate contacts and observables. Preserve the device and stream, control mapping, state refresh cadence, kinematic references, time step and overflow clearing. | Newton's GPU input sequence (`solvers/mujoco/solver_mujoco.py:5119-5120, 5157-5173`). |
 | Dynamics | Call position, velocity, actuation and acceleration stages in order. Preserve factorization flags. | MJWarp exports (`mujoco_warp/__init__.py:44-49`) and the reduced reference (`solver_nedo_reduced.py:218-223`). |
-| Iterations | Warm start, evaluate the trained residual, propose, search or apply, roll back and commit. Run each active particle update once per round. | NeDO objective and update order (`solver_nedo_reduced.py:232-289, 303-357`). |
-| Integration | Refresh accepted reactions and mass product. Run optional post-constraint inverse dynamics and exactly one implicit integration. | `solver_nedo_reduced.py:227-230`, `mujoco_warp/__init__.py:49, 91`. |
+| Iterations | Warm start, evaluate the residual, add the predicted acceleration increment and commit. Update active particles once per round. | NeDO objective and update order (`solver_nedo_reduced.py:232-289, 329-339, 354-357`). |
+| Integration | Refresh reactions and the mass product. Run optional post-constraint inverse dynamics and exactly one implicit integration. | `solver_nedo_reduced.py:227-230`, `mujoco_warp/__init__.py:49, 91`. |
 | Output | Write Newton rigid state, requested body and contact outputs, overflow and step count. Preserve particle writes. | Newton export sequence (`solvers/mujoco/solver_mujoco.py:5175-5209`). |
 
 Avoid full MJWarp `forward`, `step` and `step2`. They can run the native constraint solver and replace the learned acceleration
@@ -40,8 +40,8 @@ index maps, control, contact and state conversions. Test free-joint order, frame
 actuators and world offsets against Newton before dropping the shared conversion code.
 
 Both versions still depend on MJWarp for the trained mechanics. The reference uses internal constraint
-workspace initialization, row refresh and optional line search
-(`solver_nedo_reduced.py:165-174, 232-242, 291-301`). Pin these calls to the tested version.
+workspace initialization and row refresh
+(`solver_nedo_reduced.py:165-174, 232-242`). Pin these calls to the tested version.
 Do not replace the reduced objective with a VBD penalty or run a second rigid solve.
 
 ## CPU check of the integration boundary
@@ -56,6 +56,6 @@ stages directly. Set acceleration to 2 m/s² and call `implicit` once per indepe
 | Refresh it with `mul_m(m, d, d.efc.Ma, d.qacc)` | 0.02 m/s | 0.0002 m | 0.01 s |
 
 The tested implicitfast branch consumes `d.efc.Ma` (`mujoco_warp/_src/forward.py:1408-1433`).
-In the actual solve retain the full constraint refresh after acceptance or rollback.
+In the actual solve retain the full constraint refresh after the final direct update.
 The slider check covers stage ordering and integration only. CUDA, trained inference, constraints,
 Newton state conversion and rigid-particle interaction still need separate replay tests.

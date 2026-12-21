@@ -46,7 +46,7 @@ SolverNeDO(
 Resolve the optimizer before backend setup. No separate mode switch is needed.
 Bind only active optimizers (`solver_nedo.py:286-287, 314-328`).
 Map `iterations` to the reduced path's `neural_iterations` (`solver_nedo_reduced.py:104-114`).
-Retain direct reduced updates by default and the compatible search option (`solver_nedo_reduced.py:109-124, 329-357`).
+Apply each reduced increment directly (`solver_nedo_reduced.py:329-339, 354-357`).
 Keep checkpoints and optimizer state out of the parent Newton model.
 
 **Optional builder registration** (Anka, 2026-12-21, chat). To load backend-specific scene attributes,
@@ -116,7 +116,7 @@ Q and V count native position coordinates and velocity degrees of freedom per wo
 
 Populate the position, acceleration and time step views before initialization.
 Refresh the residual before each call to `iterate`. Keep its native sign.
-When search overwrites the residual buffer, preserve the pre-search values needed for history.
+Keep the residual valid until the optimizer commits the update.
 
 **Persistent state**
 
@@ -136,7 +136,7 @@ For particles, record the applied displacement after truncation (`solver_nedo.py
 The reduced optimizer returns a single `Δqacc` tensor of shape `[W, V]` in native velocity order.
 The generalized network still predicts direction and log scales (`joint_optimizer.py:233-279`).
 Move the following conversions from the reference solver into the optimizer. Keep the operation order
-(`solver_nedo_reduced.py:319-357`).
+(`solver_nedo_reduced.py:319-339, 354-357`).
 
 | Checkpoint scale units | Proposal from `iterate` | History input in `commit(applied)` |
 | --- | --- | --- |
@@ -145,12 +145,10 @@ Move the following conversions from the reference solver into the optimizer. Kee
 
 The optimizer retains the proposed log scales and the corresponding per-DOF scales until commit.
 Use the native time step for each world.
-The solver applies the proposal directly or runs the existing line search, then rolls back rejected worlds.
-It calls `commit(qacc_after - qacc_before)` using the stored accelerations after rounding and rollback.
-With search enabled, call `optimizer.reset(rejected_worlds)` after commit, then recompute the objective.
-An accepted zero change must keep its history. Preserve the reference check for nonpositive scales even if the resulting change is finite.
+Apply `qacc += Δqacc` once. Call `commit(qacc_after - qacc_before)` to capture rounding.
+A zero change still counts as a completed update. The solver needs only the residual for inference.
 Keep the physical acceleration warm start separate from the network history
-(`solver_nedo_reduced.py:277-289`, `reduced.py:323-342`, `embodied.py:139-152`).
+(`solver_nedo_reduced.py:277-289`, `reduced.py:328-342`, `embodied.py:139-152`).
 
 ## 1.6 Pseudo code
 
@@ -222,7 +220,6 @@ particle state independently of the rigid mode.
 Both branches follow the existing optimizer lifecycle (`nedo/optimizer.py:74-104`).
 Call `initialize(data)` once per step, then `iterate(data, clear_history=(k == 0))` and
 `commit(applied)` each iteration. Preserve the checkpoint's history policy (`nedo/learned.py:268-274`).
-For reduced search, clear history only for rejected worlds.
 On solver reset, reset the selected worlds' physical state and call `optimizer.reset(world_mask)`
 for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213-216`).
 
@@ -230,7 +227,7 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
-| Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
+| Solver scope | closed | Anka, 2026-12-21, chat. One rigid mode per instance. Defer interaction between solver instances. | Standalone replays. |
 | Optimizer argument | closed | Anka, 2026-12-21, chat. Use one `rigid_optimizer` argument for both rigid modes. | Constructor compatibility. |
 | Optimizer flag | closed | Anka, 2026-12-21, chat. Read `formulation` from the optimizer class. | Test a direct subclass of `NeuralDynamicsOptimizer`. |
 | Missing flag | closed | Anka, 2026-12-21, chat. Fail at construction if the optimizer lacks the class attribute. | Check both optimizer arguments. |
@@ -239,10 +236,10 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
 | Builder attributes | closed | Anka, 2026-12-21, chat. Select the registration method from the optimizer class. | Inspect fields after finalization. |
 | Missing attributes | closed | Anka, 2026-12-21, chat. Use Newton defaults for missing optional fields. | Compare models built with and without registration. |
-| Particle participation | closed | Run active particles in every iteration for either rigid mode. | Check reduced rejection with cloth. |
+| Particle participation | closed | Run active particles in every iteration for either rigid mode. | Count updates with a reduced body and cloth. |
 | Reduced step | proposed | NeDO owns the loop and calls individual MJWarp functions. | Compare with the callback reference. |
-| MuJoCo options | deferred | Group native keywords or expose them individually. | Replay with a custom search limit. |
+| MuJoCo options | deferred | Group native keywords or expose them individually. | Check contact capacity settings. |
 
 ## 1.8 Open questions for the reviewer
 
-1. Should cloth loads act back on a reduced body during the same step? See [the iteration design](iteration.md#26-decision-for-review).
+1. Review the [single contact pass](reduced-particles.md) for a reduced body and cloth.

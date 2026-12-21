@@ -23,8 +23,9 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S12 | Allow missing optional attributes and use Newton defaults. Reject missing required data. | agreed |
 | S13 | How should callers pass native MuJoCo options to the reduced solve? | deferred |
 | S14 | [Core iteration design](iteration.md). Schedule active particles every iteration, regardless of rigid coordinates. | agreed |
-| S15 | [Predict the trial body pose and project the opposite contact wrench each round](reduced-particles.md). Freeze that load during reduced search. | proposed |
+| S15 | [Predict body poses and project the opposite contact wrench once per iteration](reduced-particles.md). | proposed |
 | S16 | NeDO calls MJWarp stages directly. Decide how much Newton model and state conversion to retain. | proposed |
+| S17 | Apply each reduced acceleration increment directly. One proposal and one commit per active optimizer per iteration. | agreed |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
 This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
@@ -34,7 +35,7 @@ The class flag replaces checks against concrete optimizer classes. The spelling 
 
 2026-12-21, Anka, chat. “A” closes S6. Existing custom optimizers must declare the flag if they do not inherit it.
 
-2026-12-21, Anka, chat. “A” closes S8. Keep the network outputs and weights intact. The solver owns application, search and rollback.
+2026-12-21, Anka, chat. “A” closes S8. Keep the network outputs and weights intact. The solver applies the update and reports the realized change.
 
 2026-12-21, Anka, chat. “ok” is recorded as option A for S9. The reduced field names in the design are proposals.
 
@@ -49,6 +50,8 @@ The class flag replaces checks against concrete optimizer classes. The spelling 
 2026-12-21, Anka, chat. Anka asked to move reduced stepping into NeDO while reusing selected MuJoCo methods.
 [The proposal](inputs/reduced-step.md) preserves S10 inheritance and moves phase scheduling into `SolverNeDO`.
 The original callback remains a comparison target. The conversion code boundary is open.
+
+Anka, chat. “我不要线搜索，必须把这部分去掉” settles S17 for the entire rebuild. This supersedes the earlier optional solver behavior.
 
 ## Deferred research
 
