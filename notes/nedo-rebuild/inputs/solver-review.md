@@ -1,5 +1,7 @@
 # What the three solvers can share
 
+> The source comparison remains relevant. The mixed-joint proposal is paused. See the [current scope](../decisions.md).
+
 This review compares source at two commits. It makes no performance claims.
 
 - [Maximal rigid and deformable](https://github.com/AnkaChan/newton-neural/tree/a0099d8d2faeb7fc177c76e8a40367f9f275c210/newton_neural/_src) come from `ankac/nedo-solver` at `a0099d8`. Its public surface exports one solver and two trained optimizers (`newton_neural/nedo.py:18-24`).

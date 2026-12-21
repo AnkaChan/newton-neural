@@ -1,5 +1,18 @@
 # NeDO rebuild review log
 
+## Current scope, 2026-12-21
+
+Anka paused the mixed-joint design in chat. “目前NeDO就支持binary 选择maximal/reduced，他们的耦合就用newton的官方coupled solver吧”
+
+- Keep one public `SolverNeDO`. Choose `joint_coordinates_type="maximal"` (default) or `"reduced"` once per solver instance.
+- Preserve the existing objectives, checkpoints, generalized reduced optimizer and `NeuralDynamicsOptimizer` interface.
+- Delegate coupling between instances to Newton's experimental coupled-solver framework (`solvers/coupled/__init__.py:9-21`).
+  The base class steps entries independently and reconciles state (`solvers/coupled/solver_coupled.py:465-481`).
+  The specific coupling algorithm and NeDO compatibility have not been verified.
+- Pause per-joint maps and arrays, mixed trees, custom reaction transfer and the internal exchange schedule. No new implementation work in this round.
+
+The following log preserves earlier decisions for reference. This scope takes precedence.
+
 ## Requirements from Anka, chat, 2026-12-21
 
 - R1. “I want you to review the solver design, extract their shared design and put them to a unified framework.”

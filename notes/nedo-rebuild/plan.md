@@ -1,5 +1,7 @@
 # Rebuild NeDO from the coordinate map outward
 
+> **Paused design.** The current scope selects one rigid mode per SolverNeDO instance and delegates coupling to Newton. See the [decision log](decisions.md). The mixed-joint design below is retained for reference.
+
 **First review:** [Chapter 1, joint ownership and the shared step](refactor.md#16-pseudo-code).
 The [source comparison](inputs/solver-review.md) explains why the reduced optimizer needs a new binding.
 See [round 1](decisions.md) for the agreed requirements. The integration details below are proposals.

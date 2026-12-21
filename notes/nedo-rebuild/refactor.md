@@ -1,5 +1,7 @@
 # Unified NeDO design
 
+> **Paused design.** The current scope selects one rigid mode per SolverNeDO instance and delegates coupling to Newton. See the [decision log](decisions.md). The mixed-joint design below is retained for reference.
+
 - This chapter defines who can move each body and how all three optimizers take one coupled step.
 - Read the [source review](inputs/solver-review.md) for the comparison and [rebuild plan](plan.md) for delivery and tests.
 - References use `newton-neural` at `a0099d8`, reduced files at `480fceb` and Newton 1.8.0. The review links the sources.

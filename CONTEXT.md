@@ -5,16 +5,15 @@ NeDO advances a scene that can contain rigid bodies, articulated mechanisms and 
 ## Language
 
 **NeDO solver**:
-The single owner of a physical time step for the scene.
+A solver that advances the part of a scene assigned to it using one rigid coordinate mode.
 _Avoid_: Rigid solver, reduced solver, deformable solver when referring to parts of NeDO
 
 **Neural dynamics optimizer**:
 A learned rule that proposes a change to the current estimate during a solver iteration.
 _Avoid_: Solver, integrator
 
-**Joint coordinate choice**:
-The choice of maximal or reduced coordinates for an individual joint within a mechanism.
-_Avoid_: Articulation mode
+**Rigid coordinate mode**:
+The choice of maximal or reduced coordinates for all rigid dynamics in one solver instance.
 
 **Generalized reduced optimizer**:
 One learned rule for reduced joints across different mechanisms. The same weights can serve multiple mechanisms with separate motion histories.
@@ -22,6 +21,8 @@ _Avoid_: Robot-specific optimizer
 
 **Objective**:
 The physical quantity a solver iteration seeks to minimize. The coordinate choice determines which variables can change, while the objective defines the residual used to propose that change.
+
+## Terms from the paused mixed-joint design
 
 **Moving base**:
 A body whose motion supplies the boundary condition for one or more reduced branches. Each branch exerts a reaction force and moment on the base.
