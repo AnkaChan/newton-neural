@@ -40,6 +40,9 @@ derived from `NeuralDynamicsOptimizer` that record inputs and return known updat
 - Build the [shared iteration](refactor.md#16-pseudo-code) with one `NeDOStateData`
   per solver. Reuse the force kernels and trained optimizers. Preserve state views,
   sign conventions, normalization, filters and truncation.
+- Preserve the [two existing optimizer implementations](force-optimizer.md#21-intent).
+  Reuse `LearnedOptimizer` for inference and buffer management. Keep feature
+  packing, update decoding and history conversion in the respective subclasses.
 - Verify that both proposals finish before any pose or particle write. Count one
   commit per active optimizer per round, including filtered or shortened changes.
   Check zero iterations against the reference without running either optimizer.
@@ -68,7 +71,9 @@ For scenes with attachments, verify one penalty initialization per step, one
 attachment force evaluation per round and zero multiplier update launches.
 Compare both finite and infinite stiffness cases with the reference.
 Compare gradients, packed features, network directions, scales and histories for
-each checkpoint. Force a truncated update and verify that rigid history stores
+each checkpoint. Run the existing rigid and deformable parity tests, including
+rigid frame transport and particle frame equivariance
+(`test_nedo.py:453-574, 1599-1625`). Force a truncated update and verify that rigid history stores
 the applied direction while particle history stores actual displacement
 (`nedo/optimizer_kernels.py:268-292`, `nedo/deformable.py:257-265`).
 

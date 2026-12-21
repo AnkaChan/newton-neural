@@ -58,7 +58,8 @@ There is no joint coordinate argument or second iteration count.
 Every optimizer inherits `NeuralDynamicsOptimizer`, directly or through `LearnedOptimizer`
 (`nedo/optimizer.py:59-104`, `nedo/learned.py:46`).
 The constructor argument tells the solver which update to expect. Existing custom
-optimizers need no new class attribute.
+optimizers need no new class attribute. The packaged optimizers keep their own
+[`iterate` and `commit` methods](force-optimizer.md#21-intent).
 
 | Argument | Packaged optimizer | Output in world coordinates |
 | --- | --- | --- |
@@ -174,4 +175,4 @@ Run the normal step setup and finalization. No line search.
 
 ## 1.8 Open questions for the reviewer
 
-1. Review the [force and optimizer proposals](force-optimizer.md#28-open-questions-for-the-reviewer) before implementation.
+The [design decisions](decisions.md#active-review) are recorded. The [implementation plan](plan.md) is ready for final review.

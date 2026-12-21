@@ -7,6 +7,7 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 - Rebuild one `SolverNeDO` for maximal rigid bodies and deformable particles. Keep the weights and objectives.
 - Let `SolverNeDO._advance` run the loop and call VBD methods directly.
 - Use one shared iteration count. Run every active optimizer once per round and commit the applied change. No line search.
+- Each packaged optimizer implements its own `iterate` and `commit`. Share inference and history management code.
 - Use the optimizer arguments to identify their roles. Use VBD registration and defaults in phase one.
 - Defer the augmented Lagrangian method (ALM). Use the existing penalty forces.
 - Defer reduced stepping, MuJoCo attributes, reduced data fields and all interaction between rigid modes or separate solvers.
@@ -20,7 +21,11 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 | S19 | B. [NeDO owns the loop](refactor.md#16-pseudo-code). Evaluate forces, propose both updates, apply both and commit both. | agreed |
 | S20 | A. Omit `formulation` in phase one. Keep the existing base class check. | agreed |
 | S21 | [Force assembly](force-optimizer.md#26-pseudo-code). Keep penalty forces and skip the unused attachment multiplier update. | agreed |
-| S22 | [Optimizer internals](force-optimizer.md#25-data-structures). Keep two feature and history conversions with shared inference and storage. | proposed |
+| S22 | A. [Keep separate iteration methods](force-optimizer.md#26-pseudo-code). Share inference, buffer management and history helpers. | agreed |
+
+Anka, chat. “A” closes S22. The two packaged optimizers already implement
+this split. Keep their checkpoint-specific conversions and independent state.
+The rebuild changes how `SolverNeDO` schedules them.
 
 Anka, chat. “目前可以先不考虑ALM” closes S21 for phase one. Keep the existing
 attachment law and the step-start penalty calculation. Omit the per-round

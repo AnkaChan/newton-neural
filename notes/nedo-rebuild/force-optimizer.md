@@ -3,7 +3,7 @@
 Review draft for the [shared iteration](refactor.md#16-pseudo-code).
 The references are newton-neural at `a0099d8` and Newton 1.8.0.
 The [CPU checks](inputs/force-probe.md) use the packaged weights.
-This chapter proposes a division of work. No implementation has changed.
+S21 and S22 are settled for phase one. No implementation has changed.
 
 ## 2.1 Intent
 
@@ -11,13 +11,22 @@ The solver evaluates the forces once at the current positions. This includes the
 inertial terms of the implicit step. Both optimizers read that same evaluation
 before the solver moves anything (`solver_nedo.py:576-611, 717-735`).
 
-Keep force assembly in `SolverNeDO`. Share the code that runs the networks and
-maintains their buffers. Let each optimizer translate between world coordinates
-and its own trained features, direction, scale and history.
+Keep force assembly in `SolverNeDO`. It calls each active optimizer through
+`NeuralDynamicsOptimizer` (`nedo/optimizer.py:59-104`). Keep the existing split
+between the packaged optimizers and their shared parent.
+
+| Class | Responsibility |
+| --- | --- |
+| `LearnedOptimizer` | Load checkpoints, allocate buffers, run inference, store history and reset selected worlds (`nedo/learned.py:71-111, 126-178, 202-255, 280-305`). |
+| `NeDORigid` | Implement `iterate` and `commit` with body frames, separate translation and rotation scales, and applied directions (`nedo/rigid.py:167-227`). |
+| `NeDODeformable` | Implement `iterate` and `commit` with fitted particle frames and applied world displacements (`nedo/deformable.py:213-265`). |
+
+Each instance owns its weights, buffers, scales and history. The shared parent
+provides helper methods. The concrete optimizer determines their call order.
 
 ## 2.2 Old and new
 
-| Component | Today | Proposal |
+| Component | Today | Phase one |
 | --- | --- | --- |
 | Forces | One routine initializes inertia, adds other forces and masks kinematic rows (`solver_nedo.py:717-929`). | Split the routine into particle, body and interaction calculations with the same order and buffers. |
 | Contact | One kernel writes both reactions (`nedo/kernels.py:794-805`). | Keep one evaluation per contact. Preserve the existing self-contact and body-body passes. |
@@ -176,8 +185,8 @@ writer (`nedo/learned.py:280-303`).
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
 | S21. Attachments | closed | Keep the penalty law and omit the per-round multiplier update | [Attachment probe](inputs/force-probe.md) |
-| S22. Optimizer internals | proposed | Separate iteration methods with shared utilities, or a common iteration method with subclass hooks | Compare features, proposed changes and committed history |
+| S22. Optimizer internals | closed, A | Keep separate `iterate` methods and share utilities in `LearnedOptimizer` | Compare features, proposed changes and committed history |
 
 ## 2.8 Open questions for the reviewer
 
-1. Should the two packaged optimizers keep their own `iterate` methods and share only common operations?
+The [phase-one review](decisions.md#active-review) has settled both questions in this chapter.
