@@ -1,139 +1,102 @@
-# Rebuild SolverNeDO for maximal bodies and deformable particles
+# Implementation plan for SolverNeDO
 
-[Solver design](refactor.md) · [One iteration](iteration.md) · [Review decisions](decisions.md)
+[Solver interface](refactor.md) · [Forces and optimizers](force-optimizer.md) · [Design decisions](decisions.md)
 
-Phase one covers rigid bodies alone, particles alone and both in the same scene.
-All reduced work belongs to the [future plan](#future-plan). Phase one can ship independently.
+Deliver a single solver for maximal rigid bodies and deformable particles.
+A rigid chain, cloth and a box touching cloth must all run through
+`SolverNeDO.step()` with the same iteration rules.
 
-## 1. Freeze the numerical reference
+## 1. Models and checkpoints
 
-Keep [the current solver](https://github.com/AnkaChan/newton-neural/tree/a0099d8d2faeb7fc177c76e8a40367f9f275c210/newton_neural/_src)
-runnable in a separate checkout. Record the device, dependencies, precision, seed,
-initialization, time step and iteration count with each trace. Establish tolerances
-from repeat runs. Use the original weights without retraining or conversion.
+Use one model per scene. Bind one optimizer for each active role. Treat the
+trained weights, feature layouts, history units and step scales as fixed inputs.
+The [optimizer specification](force-optimizer.md#25-data-structures) defines how
+to construct the network inputs and interpret the outputs.
 
-| Packaged checkpoint | SHA-256 at `a0099d8` |
+| Packaged checkpoint | SHA-256 |
 | --- | --- |
 | `nedo_rigid.pt` | `1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be` |
 | `nedo_deformable.pt` | `996f533c008d34505de1a81e0e2b02581ab55c5fdf078156def78f7103ef2e2d` |
 
-Record a rigid chain, hanging cloth, body-particle contact and an attachment
-(`test_nedo.py:873-918, 984-1008, 1417-1440`). Include proposals and applied
-changes for two rounds so that an incorrect history appears in the second round.
+Record device, precision, seed, time step, initialization and iteration count
+with every numerical test. Use small scenes with known loads to check signs,
+units and frame transformations independently of network inference.
 
-## 2. Build the new iteration from the optimizer contract
+## 2. Implementation sequence
 
-Write the new `SolverNeDO(SolverVBD)` in an isolated implementation branch.
-Keep the reference unchanged for comparison. Start with two test optimizers
-derived from `NeuralDynamicsOptimizer` that record inputs and return known updates.
+1. **Define the public API.** Implement `SolverNeDO(SolverVBD)` and the
+   `NeuralDynamicsOptimizer` contract. Export the solver and optimizers through
+   `newton_neural.nedo`. Test default selection, custom optimizers, optional
+   builder attributes and invalid inputs.
+2. **Build the step.** Implement [the iteration loop](refactor.md#16-pseudo-code)
+   using two test optimizers that return known changes. Verify the call order
+   and buffer ownership before adding network inference. Isolate private Newton
+   imports in `vbd_access.py`. Report the installed Newton version if a required
+   method or field is unavailable.
+3. **Assemble forces.** Implement inertia, elements, joints and interaction
+   kernels. Test each term in isolation. Then test both sides of one contact
+   and one attachment. Add collision schedules, filtering and truncation.
+4. **Integrate the networks.** Implement shared inference and history utilities
+   in `LearnedOptimizer`. Implement feature packing, update decoding and
+   `commit` separately in `NeDORigid` and `NeDODeformable`. Verify checkpoint
+   hashes in tests and tensor shapes at load time. Run two rounds to exercise
+   history.
+5. **Complete the lifecycle.** Implement masked reset, model refresh, contact
+   observables and CUDA capture. Verify independent solver instances and
+   document the supported scene types.
 
-- Set up the constructor, VBD registration and default handling.
-  Check that custom optimizers work in both roles without extra class attributes.
-  Reject an object outside the base class for an active argument (`test_nedo.py:850-851`).
-  Check defaults with optional attributes omitted. Load no unused weights.
-- Keep `SolverVBD` inheritance. Replace the `super().step` call in `_advance`
-  with [NeDO's own schedule](iteration.md#step-order). Remove the two solve hook
-  overrides. Keep private Newton imports and version checks in `vbd_access.py`.
-  Update the method list for direct calls. Keep the existing attachment penalty
-  field (`nedo/vbd_access.py:74-87, 142-143`). Let Newton manage any private
-  multiplier storage used by its initialization and reset methods.
-- Build the [shared iteration](refactor.md#16-pseudo-code) with one `NeDOStateData`
-  per solver. Reuse the force kernels and trained optimizers. Preserve state views,
-  sign conventions, normalization, filters and truncation.
-- Preserve the [two existing optimizer implementations](force-optimizer.md#21-intent).
-  Reuse `LearnedOptimizer` for inference and buffer management. Keep feature
-  packing, update decoding and history conversion in the respective subclasses.
-- Verify that both proposals finish before any pose or particle write. Count one
-  commit per active optimizer per round, including filtered or shortened changes.
-  Check zero iterations against the reference without running either optimizer.
+## 3. Verification
 
-## 3. Check a complete step
-
-| Case | What must match the reference |
+| Case | Acceptance check |
 | --- | --- |
-| Step order | Detection before and after prediction when due, per-round detection when due, attachment force and penalty timing, contact export before finalization |
-| Rigid chain | Forces, torques, proposed and applied pose changes, transported history |
-| Cloth alone | Particle forces, displacements and history in every round, no rigid weights |
-| Contact and attachment | Same geometry for both proposals, equal and opposite reactions, correct moments and attachment updates |
-| All scenes | Final poses, positions, velocities, requested contact output and collision schedule |
-| Two instances | Interleaved steps match standalone replays, including masked reset and model refresh |
+| Zero, one and several rounds | Run setup and finalization once. Count one force pass, proposal per active optimizer and commit per active optimizer per round. |
+| Rigid chain | Verify joint drives, limits, distance constraints and torque about each center of mass. Check rotation of history vectors. |
+| Cloth alone | Load only particle weights. Test pinned vertices, elasticity, damping and self-contact. |
+| Body and cloth | Both proposals read identical geometry. A contact produces equal and opposite forces and the correct moment about a common point. |
+| Attachments | Initialize penalties once per step. Check finite stiffness with damping and hard attachments with the computed penalty. Evaluate forces once per round without multiplier updates. |
+| External rigid motion | Read the supplied poses and advance particles without writing body motion. |
+| Truncation | Both commits follow both writes. Rigid history stores the applied direction and particle history stores actual displacement. A zero update still commits. |
+| Nonfinite values | Filter invalid changes and restart affected history groups. Verify unrelated groups continue. |
+| Multiple worlds and solvers | Interleaved execution matches isolated runs. Reset one world and verify the others retain their histories. |
+| Collision schedules | Run detection only when due. Evaluate forces every round. Export requested contact wrenches at the final configuration before finalization. |
 
-Trace zero, one and several rounds. Fail the test if `SolverVBD.step` or either
-inherited solve hook runs. Verify one force pass per round even when detection
-is skipped. Test both caller-supplied contacts and a solver-owned pipeline.
-Check that the two commits see both applied changes and each receives its own
-buffer. Compare the [commit timing probe](iteration.md#check-of-commit-timing)
-with the rebuilt loop. Check the Newton version error for missing private names
-(`test_nedo.py:866-871`).
+For a numerical failure, inspect forces, packed features, network directions,
+scales, applied changes and histories in order. Check the first differing
+quantity before comparing final trajectories.
 
-Run the [attachment comparison](inputs/force-probe.md) with the new force pass.
-For scenes with attachments, verify one penalty initialization per step, one
-attachment force evaluation per round and zero multiplier update launches.
-Compare both finite and infinite stiffness cases with the reference.
-Compare gradients, packed features, network directions, scales and histories for
-each checkpoint. Run the existing rigid and deformable parity tests, including
-rigid frame transport and particle frame equivariance
-(`test_nedo.py:453-574, 1599-1625`). Force a truncated update and verify that rigid history stores
-the applied direction while particle history stores actual displacement
-(`nedo/optimizer_kernels.py:268-292`, `nedo/deformable.py:257-265`).
+## 4. Execution and performance
 
-Compare the first differing intermediate value before comparing trajectories.
-Keep existing joint, self-contact and external rigid tests
-(`test_nedo.py:1357-1391, 1441-1487`). Do not add a coupling API.
-
-## 4. Review before replacing the reference
-
-Run the CPU suite and compare eager and captured GPU execution after warm-up.
-Check allocations during replay, reset behavior, compile time, step time and memory.
-Confirm that the checkpoint hashes still match. Document the expected update shape
-for each optimizer argument and the particle positions visible during rigid
-`commit`. Submit the code separately against `ankac/nedo-solver` after design review.
+Run the CPU suite. On CUDA, compare eager execution with caller-captured replay
+after warm-up. Check for host synchronization, allocations during replay and
+memory growth across resets. Report compilation time, inference time and total
+step time separately for each scene. Include the environment and tolerances.
 
 ## Future plan
 
-### Add the generalized reduced optimizer later
+The first release covers maximal bodies and particles. The following extensions have separate design and validation work.
 
-Revisit reduced only after the maximal and particle paths pass review.
-Use the generalized checkpoint at `480fceb`. Preserve its acceleration objective and
-history. The supplied rigid optimizer selects one rigid mode per instance.
-Revisit the `formulation` class flag, dual attribute registration, reduced data views
-and native options at that stage.
+### Generalized reduced dynamics
 
-S16 option B keeps model, index, state, control and contact conversion inside NeDO.
-Use selected MJWarp functions directly without constructing a `SolverMuJoCo` instance
-or replacing its callbacks. See [reduced stepping](inputs/reduced-step.md) and
-[the proposed particle reaction](reduced-particles.md). Keep direct updates without line search.
+Use a generalized joint network to propose increments in acceleration.
+Select one rigid coordinate mode per instance through the rigid optimizer.
+NeDO owns model, state, control and contact conversion. Use individual MJWarp
+functions for the required dynamics and integration stages.
 
-The archived [two-mode API](https://github.com/AnkaChan/newton-neural/blob/4ff97c0527f8f42cdc8daf1578f3be95e37566a9/notes/nedo-rebuild/refactor.md),
-[loop](https://github.com/AnkaChan/newton-neural/blob/4ff97c0527f8f42cdc8daf1578f3be95e37566a9/notes/nedo-rebuild/iteration.md)
-and [test plan](https://github.com/AnkaChan/newton-neural/blob/4ff97c0527f8f42cdc8daf1578f3be95e37566a9/notes/nedo-rebuild/plan.md)
-retain the earlier proposals. S16 B supersedes the earlier conversion options.
+For contact with particles, predict a body pose from the step-start state and
+the current acceleration. Evaluate the contact once. Apply the particle force
+and project the opposite body wrench into generalized coordinates with
+`Jᵀ`. Refresh the acceleration residual each round and integrate once after
+the loop.
 
-### Couple reduced and maximal bodies through a joint
+### Coupling through a joint
 
-Defer this work until after the current rebuild. A future design must address articulation
-partitioning and moving bases before extending the single-mode solver.
+For a compliant joint between a reduced tree and a maximal body, evaluate one
+wrench w at the joint. Express both endpoint loads in a common frame. Apply
+`J_mᵀ w` on the maximal side and `−J_rᵀ w` on the reduced side. Include the
+lever arm once. Give each body one pose owner and evaluate drives and limits
+once. An ideal hinge also requires a constraint reaction to hold its anchors
+together. Test a passive hinge under a transverse load for anchor drift, free
+rotation and balanced reactions.
 
-Consider a reduced arm connected by a compliant hinge to a maximal body. The arm's forward
-kinematics provides one endpoint. The maximal pose provides the other. Evaluate the hinge
-once per iteration. The existing joint kernel computes endpoint forces and torques
-(`nedo/kernels.py:262-278, 318-324`).
-
-Let `w` be the wrench on the maximal body at the joint. Express both sides at the same
-point in the same frame. Let `J_m` and `J_r` map the respective velocities to that point's
-linear and angular velocity. Add the following loads to the two equations of motion.
-
-| Side | Load |
-| --- | --- |
-| Maximal | `J_mᵀ w`, the force and moment about its center of mass |
-| Reduced | `−J_rᵀ w`, the generalized reaction on the reduced tree |
-
-If the kernel already returns moments about each body's COM, use those directly with the
-corresponding COM Jacobian. The lever arm enters only once. This follows the
-[particle reaction projection](reduced-particles.md#33-return-the-reaction-to-generalized-coordinates).
-
-Give each body one pose owner. Exclude the interface hinge from the native reduced tree
-and evaluate its drive and limits only once. An ideal hinge also needs a constraint solve
-to determine its reaction. A motor torque alone cannot keep the anchors together.
-Check a passive hinge with zero motor torque under a transverse load. Measure anchor drift,
-verify free rotation about the hinge axis and check equal and opposite reactions at a common point.
+Study moving bases, articulation partitioning and exchange between solver
+instances separately. ALM is also outside the first release.

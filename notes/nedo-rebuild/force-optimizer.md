@@ -1,42 +1,44 @@
-# From forces to learned updates
+# Forces and optimizer updates
 
-Review draft for the [shared iteration](refactor.md#16-pseudo-code).
-The references are newton-neural at `a0099d8` and Newton 1.8.0.
-The [CPU checks](inputs/force-probe.md) use the packaged weights.
-S21 and S22 are settled for phase one. No implementation has changed.
+In each round of [`SolverNeDO.step()`](refactor.md#16-pseudo-code), the solver
+evaluates the negative gradient of the implicit step in world coordinates.
+Each optimizer converts its part of that gradient into a proposed change.
 
-## 2.1 Intent
-
-The solver evaluates the forces once at the current positions. This includes the
-inertial terms of the implicit step. Both optimizers read that same evaluation
-before the solver moves anything (`solver_nedo.py:576-611, 717-735`).
-
-Keep force assembly in `SolverNeDO`. It calls each active optimizer through
-`NeuralDynamicsOptimizer` (`nedo/optimizer.py:59-104`). Keep the existing split
-between the packaged optimizers and their shared parent.
+## 2.1 Responsibilities
 
 | Class | Responsibility |
 | --- | --- |
-| `LearnedOptimizer` | Load checkpoints, allocate buffers, run inference, store history and reset selected worlds (`nedo/learned.py:71-111, 126-178, 202-255, 280-305`). |
-| `NeDORigid` | Implement `iterate` and `commit` with body frames, separate translation and rotation scales, and applied directions (`nedo/rigid.py:167-227`). |
-| `NeDODeformable` | Implement `iterate` and `commit` with fitted particle frames and applied world displacements (`nedo/deformable.py:213-265`). |
+| `SolverNeDO` | Assemble all forces and torques, apply the proposals and report the changes that reached the state. |
+| `NeuralDynamicsOptimizer` | Define `bind`, `initialize`, `iterate`, `commit` and `reset`. |
+| `LearnedOptimizer` | Load weights, allocate buffers, run inference, store history and reset selected worlds. |
+| `NeDORigid` | Implement `iterate` and `commit` using body frames, separate translation and rotation scales, and applied directions. |
+| `NeDODeformable` | Implement `iterate` and `commit` using fitted particle frames and applied world displacements. |
 
-Each instance owns its weights, buffers, scales and history. The shared parent
-provides helper methods. The concrete optimizer determines their call order.
+Both packaged optimizers inherit `LearnedOptimizer`, which derives from
+`NeuralDynamicsOptimizer`. They share code. Each instance owns its weights,
+graph, buffers, scales and history.
 
-## 2.2 Old and new
+## 2.2 Force assembly
 
-| Component | Today | Phase one |
+Each round starts with the inertial force at the current configuration.
+The inertia kernels overwrite their output rows. Subsequent kernels add
+their contributions. Each interaction reads one configuration and writes
+the loads on all participating dynamic nodes.
+
+| Order | Contribution | Destination |
 | --- | --- | --- |
-| Forces | One routine initializes inertia, adds other forces and masks kinematic rows (`solver_nedo.py:717-929`). | Split the routine into particle, body and interaction calculations with the same order and buffers. |
-| Contact | One kernel writes both reactions (`nedo/kernels.py:794-805`). | Keep one evaluation per contact. Preserve the existing self-contact and body-body passes. |
-| Attachments | VBD updates a multiplier after every round. NeDO reads only the penalty and attachment geometry (`solvers/vbd/solver_vbd.py:3004-3020`, `nedo/kernels.py:1379-1432`). | Keep the step-start penalty calculation. Omit the per-round multiplier update (S21). |
-| Network execution | Both subclasses call `LearnedOptimizer._network` (`nedo/learned.py:154-178`). | Keep the same deployment code, separate graphs, parameters and buffers. |
-| History | Both call `_store_history` with different quantities (`nedo/rigid.py:212-227`, `nedo/deformable.py:257-265`). | Keep the conversion in each subclass. Share storage, group reset and finite checks. |
+| 1 | Particle inertia, membrane, bending, tetrahedral elasticity and springs | Particle forces |
+| 2 | Body inertia, joint constraints, drives, limits and damping | Body forces and torques |
+| 3 | Particle-body attachments | Both sides |
+| 4 | Body-particle contact, self-contact and body-body contact | Participating sides |
+| 5 | Zero kinematic rows | All active force and torque arrays |
 
-## 2.3 Argument list
+For a particle contact force f at point p, add −f to the body and
+`(p − center_of_mass) × (−f)` to its torque. For a face contact, distribute f
+to the face vertices using barycentric weights. The weights sum to one.
+Two networks can thus respond to one contact without sharing graph edges.
 
-Keep the existing internal calls (`solver_nedo.py:717-724`, `nedo/optimizer.py:78-104`).
+## 2.3 Calls within a round
 
 ```
 SolverNeDO._evaluate_forces(
@@ -59,44 +61,41 @@ NeuralDynamicsOptimizer.commit(
 
 The solver resolves controls and contact detection before the force pass.
 A missing contact array still permits particle self-contact
-(`solver_nedo.py:1004-1053`). Keep the existing external rigid pose selection
-for body-particle contacts (`solver_nedo.py:931-943`).
+when enabled. Body-particle contacts use the [pose owner](refactor.md#14-optimizer-selection)
+selected at construction.
 
 ## 2.4 Input types
 
-Keep `NeDOStateData` unchanged. B counts bodies and P counts particles.
-These are the views the packaged optimizers bind during initialization
-(`nedo/rigid.py:161-165`, `nedo/deformable.py:208-211`).
+The optimizers read [`NeDOStateData`](refactor.md#15-step-data-and-persistent-state).
+B counts bodies and P counts particles.
 
-| Member | dtype and shape | Source | Meaning |
-| --- | --- | --- | --- |
-| `body_q` | float32 [B, 7] | `nedo/optimizer.py:44-49` | Current pose of the body origin |
-| `body_forces`, `body_torques` | float32 [B, 3] each | `nedo/optimizer.py:50-54` | World force and torque about the center of mass |
-| `particle_q`, `particle_forces` | float32 [P, 3] each | `nedo/optimizer.py:36-43` | World position and force |
+| Member | dtype and shape | Meaning |
+| --- | --- | --- |
+| `body_q` | float32 [B, 7] | Current pose of the body origin |
+| `body_forces`, `body_torques` | float32 [B, 3] each | World force and torque about the center of mass |
+| `particle_q`, `particle_forces` | float32 [P, 3] each | World position and force |
 
 For one particle at position x with inertial target y, the solver writes
 `m (y - x) / dt²` first. It adds elasticity, damping, attachments and contact.
 It then masks kinematic rows. The particle optimizer takes the negative of that
-sum as the gradient (`nedo/kernels.py:45-59`, `nedo/optimizer_kernels.py:296-311`).
+sum as the gradient.
 
 For an attachment, let C be the offset from its anchor to the particle.
 Let C₀ be the offset at the start of the time step. A finite spring contributes
 `−k C − kd (C − C₀) / dt` to the particle. For a hard attachment use `−ρ C`
 with ρ computed once per step. Apply the opposite force and its moment to
-the dynamic body (`nedo/kernels.py:1400-1432`). Neither case uses a multiplier.
+the dynamic body. Neither case uses a multiplier.
 
 For bodies, evaluate translation at the center of mass and use the orientation
 error for the inertial torque. Add joint and interaction loads before masking.
-The optimizer rotates the negated force and torque into the current body frame
-(`nedo/kernels.py:183-216`, `nedo/optimizer_kernels.py:180-201`).
-Keep all feature normalization inside the optimizer.
+The optimizer rotates the negated force and torque into the current body frame.
+Each optimizer normalizes its own features.
 
 ## 2.5 Data structures
 
-`LearnedOptimizer` owns its graph, checkpoint, features and history
-(`nedo/learned.py:90-111, 202-255`). Each instance has its own groups.
+`LearnedOptimizer` owns its graph, checkpoint, features and history. Each instance has its own groups.
 G counts scale groups in the corresponding instance. Shapes below use the
-[packaged checkpoints](plan.md#1-freeze-the-numerical-reference).
+[packaged checkpoints](plan.md#1-models-and-checkpoints).
 
 | Rigid attribute | dtype and shape | Meaning |
 | --- | --- | --- |
@@ -107,32 +106,30 @@ G counts scale groups in the corresponding instance. Shapes below use the
 
 At bind time, build edges from enabled non-free joints with two body endpoints.
 Normalize translation and rotation gradients separately per object. Transport
-stored vectors to the current body frame before packing features
-(`nedo/rigid.py:102-149, 167-210`, `nedo/optimizer_kernels.py:158-178, 204-241`).
-If a proposal survives unchanged, retain its original network direction.
+stored vectors to the current body frame before packing features.
+If the solver applies the full proposal, store the network direction directly.
 Otherwise rotate the applied change back to the proposal frame and divide by
-the corresponding scale (`nedo/optimizer_kernels.py:268-292`).
+the corresponding scale.
 
 | Particle attribute | dtype and shape | Meaning |
 | --- | --- | --- |
 | `_features` | float32 [P, 22] | 3 current gradient entries, three pairs of 3 gradients and 3 displacements, and one gradient magnitude feature |
-| `last_gradient`, `last_update` | float32 [P, 3] each | World gradient and applied world displacement in meters for the update |
+| `last_gradient`, `last_update` | float32 [P, 3] each | World gradient (N) and applied world displacement (m) |
 | `log_scale` | float32 [G, 1] | Displacement scale in log units |
 | `_proposed` | float32 [P, 3] | World displacement in meters |
 
 Build mesh edges and rest frames at bind time. Fit current frames every round.
-Project world history into those frames when packing features. Divide historical
-displacements by the current group scale. Preserve the optional log gradient
-magnitude input (`nedo/deformable.py:150-206, 213-265`, `nedo/optimizer_kernels.py:324-366`).
+Project world history into those frames when packing features. Divide stored
+displacements by the current group scale. Include the log gradient magnitude
+when the checkpoint requests it.
 
-Read history length and input width from the checkpoint. Preserve the existing
-settings checks (`nedo/rigid.py:85-100`, `nedo/deformable.py:133-148`).
-Contact transfers forces between the two graphs. Each network retains its trained edges.
+Read history length and input width from the checkpoint. Validate feature
+widths, output sizes and group scales when loading the network.
 
 ## 2.6 Pseudo code
 
 ```
-_evaluate_forces(state_in, state_out, control, contacts, dt):  # solver_nedo.py:717-929
+_evaluate_forces(state_in, state_out, control, contacts, dt):
     if particle optimizer is active:
         _evaluate_particle_forces(...)                # overwrite with inertia, add element forces
     if rigid optimizer is active:
@@ -143,12 +140,12 @@ _evaluate_forces(state_in, state_out, control, contacts, dt):  # solver_nedo.py:
     if rigid optimizer is active:
         mask_kinematic_body_forces(...)
 
-_evaluate_interaction_forces(...):                    # solver_nedo.py:884-910, 1004-1053
+_evaluate_interaction_forces(...):
     if particles and attachments are active:
         accumulate_attachment_force(...)              # use the step penalty for hard attachments
     _evaluate_contact_forces(...)                     # body-particle, self, body-body
 
-NeDORigid.iterate(data, clear_history):               # nedo/rigid.py:167-210
+NeDORigid.iterate(data, clear_history):
     if clear_history:
         _start_step()                                 # apply history policy and bound carried scales
     transport_rigid_history(...)                      # rotate stored vectors
@@ -160,7 +157,7 @@ NeDORigid.iterate(data, clear_history):               # nedo/rigid.py:167-210
     evaluate_rigid_update(direction, ...)             # scale and rotate into world coordinates
     return _proposed
 
-NeDODeformable.iterate(data, clear_history):          # nedo/deformable.py:213-255
+NeDODeformable.iterate(data, clear_history):
     if clear_history:
         _apply_history_option()
     reset peak and scaled squares
@@ -173,20 +170,18 @@ NeDODeformable.iterate(data, clear_history):          # nedo/deformable.py:213-2
     return _proposed
 ```
 
-The three force helpers are proposed private methods on `SolverNeDO`.
-The other calls exist in `solver_nedo.py:717-929, 1004-1053`,
-`nedo/rigid.py:151-227` and `nedo/deformable.py:197-265`.
-The solver [applies both updates and commits them](refactor.md#16-pseudo-code).
-Each subclass converts its own applied change before calling the shared history
-writer (`nedo/learned.py:280-303`).
+## 2.7 Commit and reset
 
-## 2.7 Forks
+After [both updates](refactor.md#16-pseudo-code), each optimizer converts its
+applied change to the history representation defined above. The history writer
+stores the gradient and converted update, shifts the history window and records
+the group scales. A nonfinite value resets the affected group.
 
-| Fork | Switch | Options | Ablation entry |
-| --- | --- | --- | --- |
-| S21. Attachments | closed | Keep the penalty law and omit the per-round multiplier update | [Attachment probe](inputs/force-probe.md) |
-| S22. Optimizer internals | closed, A | Keep separate `iterate` methods and share utilities in `LearnedOptimizer` | Compare features, proposed changes and committed history |
+On the first round, `clear_history=True` selects the configured step-start policy
+for vectors and scales. An explicit `reset(world_mask)` clears the selected worlds.
+Independent solvers own separate history even when they load identical weights.
 
-## 2.8 Open questions for the reviewer
+## 2.8 Review guide
 
-The [phase-one review](decisions.md#active-review) has settled both questions in this chapter.
+The [verification plan](plan.md#3-verification) covers contact balance, frame
+transformations, truncated steps and isolation of optimizer state.

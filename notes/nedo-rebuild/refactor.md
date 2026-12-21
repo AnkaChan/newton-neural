@@ -1,178 +1,185 @@
-# SolverNeDO design for maximal bodies and particles
+# SolverNeDO
 
-Review draft, 2026-12-21. This chapter covers the first rebuild only.
-See the [iteration example](iteration.md), [plan](plan.md) and [review log](decisions.md).
-The [source review](inputs/solver-review.md) pins newton-neural at `a0099d8` and Newton at 1.8.0.
+`SolverNeDO.step()` advances maximal rigid bodies and deformable particles by
+one time step. It runs one iteration loop for the whole scene. In each round,
+every active optimizer reads the same configuration before any position changes.
 
-## 1.1 Intent
+[Step pseudocode](#16-pseudo-code) · [Forces and optimizers](force-optimizer.md) · [Implementation plan](plan.md)
 
-Build one `SolverNeDO` around one rule. Every active optimizer proposes its update from
-the same positions and forces before the solver moves anything.
-Use maximal coordinates for every rigid body. Run the particle optimizer every round
-when particles are present, including in scenes with no rigid bodies.
+## 1.1 Public interface
 
-Keep the trained objectives, features, weights and history conventions.
-The solver controls the iteration loop, computes forces, applies changes and reports what moved.
-Each optimizer knows how to use that information with its own network.
-See [ADR 0001](../../docs/adr/0001-preserve-nedo-objectives.md).
+`SolverNeDO(SolverVBD)` implements Newton's `SolverBase.step` contract
+(`solvers/solver.py:1162-1185`).
 
-## 1.2 Old and new
+```python
+solver = SolverNeDO(model, iterations=10)
+solver.step(state_in, state_out, control, contacts, dt)
+```
 
-The reference already exports both optimizers and one solver (`newton_neural/nedo.py:4-24`).
-Use it as a numerical reference for a fresh implementation of the iteration.
+```python
+def step(
+    self,
+    state_in: newton.State,
+    state_out: newton.State,
+    control: newton.Control | None,
+    contacts: newton.Contacts | None,
+    dt: float,
+    *,
+    observables: SolverBase.Observables | None = None,
+) -> None: ...
+```
 
-| Component | Today | Rebuild |
-| --- | --- | --- |
-| Step | `_advance` calls the inherited step (`solver_nedo.py:357-371`). | Let `SolverNeDO._advance` run the loop and call the existing phase methods directly. |
-| Proposals | The rigid hook evaluates forces and calls both optimizers (`solver_nedo.py:568-611`). | Call `_evaluate_forces` and `_propose_updates` directly in every round, including cloth alone. |
-| Application | Two hooks update poses and particles in order (`solver_nedo.py:613-669`). | Apply both staged updates in reference order, then commit both applied changes. |
-| Custom optimizers | Binding checks the base class (`solver_nedo.py:314-328`). | Keep the base class check. The constructor argument determines the role. |
+- `state_in` supplies the initial conditions. Its position arrays serve as
+  working memory. Save the start values needed for damping, friction and velocities.
+- `state_out` receives the final poses, positions and velocities.
+- `control=None` selects the model controls. A solver-owned collision pipeline
+  supplies its own contacts. Otherwise the caller can supply a contact array.
+  With neither source, particle self-contact can still run.
+- `dt` is the step duration in seconds. A request for `CONTACT_F` returns the
+  wrench for each contact at the final configuration.
 
-## 1.3 Argument list
+## 1.2 Responsibilities
 
-Constructor excerpt. Keep the remaining detector, contact, joint and collision options
-in their existing order (`solver_nedo.py:127-159`).
+| Owner | Responsibility |
+| --- | --- |
+| `SolverNeDO` | Schedule detection, predict motion, evaluate forces, apply updates, report applied changes and finalize the step. |
+| Newton VBD methods | Provide model attributes, collision queries, inertial prediction, penetration checks and velocity calculations. |
+| `NeuralDynamicsOptimizer` | Define the calls for binding, initialization, proposals, history updates and reset. |
+| `NeDORigid` | Propose a translation of the center of mass and a rotation for each body. |
+| `NeDODeformable` | Propose a displacement for each particle. |
+
+For a box touching cloth, one contact evaluation supplies the particle force
+and the reaction on the box. Both networks finish their proposals before the
+solver moves the box. The next force evaluation sees both updated positions.
+
+## 1.3 Construction
+
+Core constructor arguments follow. The model supplies topology and material data.
 
 ```
 SolverNeDO(
     model: newton.Model,                                       # finalized Newton model
-    *,                                                         # keyword only
-    iterations: int = 10,                                      # shared rounds per time step
+    *,
+    iterations: int = 10,                                      # rounds per time step
+    integrate_with_external_rigid_solver: bool = False,         # caller supplies body motion
     initialization: str = "inertia-adaptive",                  # predictor
     contact_penalty: str = "cubic",                            # contact law
-    particle_optimizer: NeuralDynamicsOptimizer | None = None,  # NeDODeformable when needed
-    rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # NeDORigid when needed
-    rigid_soft_enable_dat: bool = False,                       # optional body truncation
-    precision: Precision | str | None = None,                  # existing precision policy
-    compile: bool | None = None,                               # existing compilation policy
+    particle_optimizer: NeuralDynamicsOptimizer | None = None,  # default NeDODeformable
+    particle_enable_self_contact: bool = False,
+    particle_self_contact_detector: str = "bvh",
+    rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # default NeDORigid
+    rigid_soft_enable_dat: bool = False,                       # body truncation against particles
+    collision_pipeline: newton.CollisionPipeline | None = None,
+    precision: Precision | str | None = None,                  # TF32 on CUDA, FP32 on CPU
+    compile: bool | None = None,                               # enabled by default on CUDA
 )
 ```
 
-Keep optional VBD registration through `SolverNeDO.register_custom_attributes(builder)`.
-Use Newton defaults for missing optional fields and preserve explicit overrides
-(`solvers/vbd/solver_vbd.py:803-817, 2531-2553`). Reject missing required data.
-There is no joint coordinate argument or second iteration count.
+`SolverNeDO.register_custom_attributes(builder)` registers optional VBD attributes
+before the model is built. Use explicit overrides first, then model values, then
+Newton defaults (`solvers/vbd/solver_vbd.py:803-817, 2531-2553`).
+Reject missing required inputs and unsupported tendon models at construction.
 
-## 1.4 Input types
+## 1.4 Optimizer selection
 
-Every optimizer inherits `NeuralDynamicsOptimizer`, directly or through `LearnedOptimizer`
-(`nedo/optimizer.py:59-104`, `nedo/learned.py:46`).
-The constructor argument tells the solver which update to expect. Existing custom
-optimizers need no new class attribute. The packaged optimizers keep their own
-[`iterate` and `commit` methods](force-optimizer.md#21-intent).
+The constructor argument determines the role. A custom optimizer can derive
+directly from `NeuralDynamicsOptimizer`. Validate its type before binding it.
+Load weights and allocate history only for active optimizers.
 
-| Argument | Packaged optimizer | Output in world coordinates |
+| Scene | Rigid optimizer | Particle optimizer |
 | --- | --- | --- |
-| `rigid_optimizer` | `NeDORigid` | [B, 6] center of mass translation (m) and rotation vector (rad) |
-| `particle_optimizer` | `NeDODeformable` | [P, 3] displacement (m) |
+| Rigid chain | Active | Inactive |
+| Cloth | Inactive | Active |
+| Box and cloth | Active | Active |
+| Externally driven bodies and cloth | Inactive | Active |
 
-Keep defaults for omitted arguments. Bind and load weights only for active optimizers
-(`solver_nedo.py:286-287, 314-328`). When an external solver owns rigid motion, NeDO
-still advances active particles (`test_nedo.py:1441-1458`).
+When a caller supplies body motion, body-particle contact uses the supplied end
+pose in `state_out` and the start pose in `state_in`. NeDO writes particle motion only.
 
-## 1.5 Shared step data and persistent state
+## 1.5 Step data and persistent state
 
-Use one `NeDOStateData` per solver. Its tensors view solver or Newton state memory.
-B counts bodies and P counts particles. Unused tensor fields stay empty.
-The solver refreshes these views before the first proposal (`nedo/optimizer.py:24-57`,
-`solver_nedo.py:549-566`).
+One `NeDOStateData` per solver exposes views of the active buffers. Optimizers
+read these views during a round. Absent fields are `None`. B counts bodies and
+P counts particles.
 
-| Attribute | dtype and shape | Meaning |
+| Field | Type and shape | Meaning |
 | --- | --- | --- |
-| `dt`, `contacts` | float, optional Newton contacts | Step duration in seconds and contact records |
-| `body_q_prev`, `body_inertia_q`, `body_q` | float32 [B, 7] each | Start, target and current pose of the body origin |
+| `dt`, `contacts` | float, optional Newton contacts | Step duration and contact records |
+| `body_q_prev`, `body_inertia_q`, `body_q` | float32 [B, 7] each | Start, inertial target and current pose of the body origin |
 | `body_forces`, `body_torques` | float32 [B, 3] each | World force and torque about the center of mass |
-| `particle_q_prev`, `particle_inertia`, `particle_q` | float32 [P, 3] each | Start, target and current particle position |
-| `particle_forces` | float32 [P, 3] | Negative position gradient |
+| `particle_q_prev`, `particle_inertia`, `particle_q` | float32 [P, 3] each | Start, inertial target and current particle position |
+| `particle_forces` | float32 [P, 3] | World force including inertia |
 
-Keep separate storage for pending changes and history. Never use a pending change
-as the next history entry until the solver has applied it.
-
-| Attribute | dtype and shape | Meaning |
-| --- | --- | --- |
-| `_body_update`, `_particle_update` | float32 [B, 6], [P, 3] | Filtered proposals owned by the solver (`solver_nedo.py:584-611`) |
-| `last_gradient`, `last_update` | float32 [B, 6] or [P, 3] | Each optimizer's own history (`nedo/learned.py:223-239`) |
-| Adaptive scales | float32 [B] or [P] | Predictor state owned by the solver (`solver_nedo.py:671-714`) |
-
-Preserve rigid history transport and direction scaling (`nedo/rigid.py:167-174, 212-227`).
-Commit the actual particle displacement after truncation (`solver_nedo.py:645-669`).
-Keep masked reset and rebind after model changes (`solver_nedo.py:373-414`).
+The solver owns separate proposal and applied-change buffers for each role.
+Body updates have shape [B, 6] and particle updates have shape [P, 3].
+The solver owns predictor scales. Each optimizer owns its graph, features,
+step scales and history. Reset selected worlds independently. Rebind affected
+optimizers when the model changes.
 
 ## 1.6 Pseudo code
 
-Keep `SolverNeDO(SolverVBD)` and the public `step` entry through `_work.run`
-(`solver_nedo.py:331-371`). Replace the call to `super().step` with the loop below.
-NeDO calls the relevant Newton methods directly. Neither VBD solve hook runs.
-
-```text
-SolverNeDO._advance
-    resolve contacts, validate observables and apply module options
-    consume the rigid history flag and resolve collision schedules
-    validate truncation schedules and run pre-initialization detection
-    resolve control and initialize bodies, particles and attachments
-    run scheduled post-initialization detection
-    for each iteration
-        run scheduled rigid and particle self-contact detection
-        if first iteration
-            _begin_iterations                 # initialize each active optimizer once
-        _evaluate_forces                      # one pass for both sides
-        _propose_updates(first)               # no position writes
-        _apply_updates                        # body first, then particles
-        _commit_updates                       # actual changes after truncation
-    if contact forces were requested
-        _export_contact_forces                # final positions, before finalization
-    _snapshot_rigid_contact_history
-    _finalize_rigid_bodies                    # also updates particle predictor scales
-    _finalize_particles
 ```
+SolverNeDO.step(state_in, state_out, control, contacts, dt, *, observables=None):
+    resolve contacts and controls, validate observables
+    resolve and validate collision schedules
+    run scheduled detection before prediction
+    save step-start data and predict body poses and particle positions
+    if particle-body attachments exist:
+        compute attachment penalties
+    run scheduled detection after prediction
 
-Preserve Newton's setup, detection and output order
-(`solvers/vbd/solver_vbd.py:2937-2960, 2974-2998, 3037-3048`).
-Initialize attachment penalties once per step. Recompute attachment forces
-each round using the [existing penalty law](inputs/force-probe.md#source-check).
-Use NeDO's existing initialization and finalization overrides
-(`solver_nedo.py:440-548, 671-715`). Keep the current rejection of tendons
-(`solver_nedo.py:181-184`). See the [phase details](iteration.md#step-order).
+    for k in range(iterations):
+        run scheduled rigid and particle self-contact detection
+        if k == 0:
+            bind step views to data
+            for optimizer in active optimizers:
+                optimizer.initialize(data)
 
-The three proposed private methods separate the work in `solver_nedo.py:568-669`.
-Use the round index for `first`. Preserve the existing filtering and truncation rules.
+        _evaluate_forces(state_in, state_out, control, contacts, dt)
+        _propose_updates(data, first=(k == 0))
+        _apply_updates()
+        _commit_updates()
+        if particles are active:
+            copy particle positions to state_out
 
-```text
-_propose_updates(first)
-    if rigid optimizer is active
-        rigid_optimizer.iterate(data, first)
-        filter and store the body update
-    if particle optimizer is active
-        particle_optimizer.iterate(data, first)
-        filter and store the particle update
+    if contact forces were requested:
+        export contact wrenches at the final positions
+    update predictor scales using step-start velocities
+    finalize body and particle state in state_out
 
-_apply_updates
-    if rigid optimizer is active
-        apply the body update and retain the change after optional truncation
-    if particle optimizer is active
-        apply the particle update through truncation and retain the displacement
+_propose_updates(data, first):
+    if rigid optimizer is active:
+        body_update = rigid_optimizer.iterate(data, clear_history=first)
+        filter and store body_update
+    if particle optimizer is active:
+        particle_update = particle_optimizer.iterate(data, clear_history=first)
+        filter and store particle_update
 
-_commit_updates
-    if rigid optimizer is active
+_apply_updates():
+    if rigid optimizer is active:
+        apply the body update and record the change after optional truncation
+    if particle optimizer is active:
+        apply the particle update and record the displacement after truncation
+
+_commit_updates():
+    if rigid optimizer is active:
         rigid_optimizer.commit(applied_body)
-    if particle optimizer is active
+    if particle optimizer is active:
         particle_optimizer.commit(applied_particle)
 ```
 
-Keep the applied changes in separate solver buffers until both commits finish.
-Copy the resulting particle positions to `state_out` after the particle commit.
-With zero rounds, skip optimizer initialization and all three methods.
-Run the normal step setup and finalization. No line search.
+## 1.7 Iteration rules
 
-## 1.7 Forks
+- Evaluate forces once per round, including rounds without collision detection.
+- Filter nonfinite and kinematic updates. Apply the remaining changes directly
+  with the configured penetration checks. There is no line search.
+- Commit once per active optimizer per round, even when the applied change is zero.
+  Each commit sees the results of both position updates.
+- With zero rounds, perform setup and finalization without calling the optimizers.
+- On CUDA, run Torch inference on the Warp stream. Support caller-managed graph
+  capture after warm-up. Prepare all persistent buffers before capture.
 
-| Fork | Switch | Options | Ablation entry |
-| --- | --- | --- | --- |
-| Scope | closed, S18 | Maximal bodies and deformable particles | Rigid chain, cloth and contact |
-| Optimizer role | closed, S20 | Use the constructor argument | Direct custom subclass in each role |
-| Schedule | closed, S14 and S17 | One proposal and commit per active optimizer per round | Count calls and compare histories |
-| Loop ownership | closed, S19 B | NeDO schedules the phases and reuses VBD methods | Trace mixed and cloth-only scenes |
+## 1.8 Review guide
 
-## 1.8 Open questions for the reviewer
-
-The [design decisions](decisions.md#active-review) are recorded. The [implementation plan](plan.md) is ready for final review.
+Review the [force calculations and optimizer methods](force-optimizer.md#26-pseudo-code)
+next. The [plan](plan.md) defines the acceptance checks for each scene.
