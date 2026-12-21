@@ -17,7 +17,7 @@ if HAS_TRITON:
     from g2_inference import FrozenG2, _sparse_forces
 
 
-def build(batch, precision, layout=None):
+def build(batch, precision, layout=None, *, sender=True):
     import mujoco
 
     trees = [("free",), ("free",), ("hinge",) * 7 + ("slide",) * 2, ("free",), ("free",)]
@@ -26,8 +26,9 @@ def build(batch, precision, layout=None):
     finger = '<body><joint type="slide"/><geom type="sphere" size=".05"/></body>'
     bodies = free * 2 + link * 7 + finger * 2 + "</body>" * 7 + free * 2
     mj = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{bodies}</worldbody></mujoco>")
+    variant = "sender" if sender else "expanded"
     checkpoint = (
-        Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_128x192_expanded_500k.pt"
+        Path(__file__).resolve().parents[2] / f"newton_neural/_src/nedo/weights/alphanist_g2_128x192_{variant}_500k.pt"
     )
     width, hidden = layout or (128, 192)
     net = SharedJointOptimizer(
@@ -163,33 +164,34 @@ class TestFrozenG2(unittest.TestCase):
         wp.init()
         with torch.random.fork_rng(devices=[0]):
             torch.cuda.manual_seed(42)
-            for precision, tolerance in (("fp32", 1e-4), ("fp16", 0.03)):
-                with self.subTest(precision=precision):
-                    step = build(257, precision)
-                    net = step.net
-                    ma, smooth, constraint = step.forces
-                    for _ in range(3):
-                        gradient = ma - smooth - constraint
-                        direction, logs = net(gradient)
-                        before = step.acc.clone()
-                        previous = net.history.clone()
-                        step.pack()
-                        step.network()
-                        step.apply()
-                        packed = step.features.view(257, 13, 64)
-                        torch.testing.assert_close(
-                            packed[:, :, :50].float(), net.features, rtol=tolerance, atol=tolerance
-                        )
-                        self.assertEqual(packed[:, :, 50:].count_nonzero(), 0)
-                        predicted = step.direction.view(257, 78).index_select(1, net.slots).tanh()
-                        torch.testing.assert_close(predicted, direction, rtol=0, atol=tolerance)
-                        torch.testing.assert_close(net.log, logs, rtol=0, atol=tolerance)
-                        scale = net.log.exp().index_select(1, net.scale_groups)
-                        torch.testing.assert_close(step.acc, before + predicted * scale)
-                        torch.testing.assert_close(net.history[:, :, 1:], previous[:, :, :-1], rtol=0, atol=0)
-                        torch.testing.assert_close(net.history[:, :, 0, 0], gradient, rtol=0, atol=0)
-                        torch.testing.assert_close(net.history[:, :, 0, 1], (step.acc - before) / scale)
-                        ma.normal_()
+            for sender in (True, False):
+                for precision, tolerance in (("fp32", 1e-4), ("fp16", 0.03)):
+                    with self.subTest(sender=sender, precision=precision):
+                        step = build(257, precision, sender=sender)
+                        net = step.net
+                        ma, smooth, constraint = step.forces
+                        for _ in range(3):
+                            gradient = ma - smooth - constraint
+                            direction, logs = net(gradient)
+                            before = step.acc.clone()
+                            previous = net.history.clone()
+                            step.pack()
+                            step.network()
+                            step.apply()
+                            packed = step.features.view(257, 13, 64)
+                            torch.testing.assert_close(
+                                packed[:, :, :50].float(), net.features, rtol=tolerance, atol=tolerance
+                            )
+                            self.assertEqual(packed[:, :, 50:].count_nonzero(), 0)
+                            predicted = step.direction.view(257, 78).index_select(1, net.slots).tanh()
+                            torch.testing.assert_close(predicted, direction, rtol=0, atol=tolerance)
+                            torch.testing.assert_close(net.log, logs, rtol=0, atol=tolerance)
+                            scale = net.log.exp().index_select(1, net.scale_groups)
+                            torch.testing.assert_close(step.acc, before + predicted * scale)
+                            torch.testing.assert_close(net.history[:, :, 1:], previous[:, :, :-1], rtol=0, atol=0)
+                            torch.testing.assert_close(net.history[:, :, 0, 0], gradient, rtol=0, atol=0)
+                            torch.testing.assert_close(net.history[:, :, 0, 1], (step.acc - before) / scale)
+                            ma.normal_()
 
 
 if __name__ == "__main__":

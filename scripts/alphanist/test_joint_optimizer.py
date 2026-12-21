@@ -69,6 +69,62 @@ class TestSharedJoint(unittest.TestCase):
         self.assertTrue(trainer.complete)
         self.assertTrue(all(s.last_epoch == 1 for s in trainer.schedules))
 
+    def test_sender_messages(self):
+        trees = [("hinge", "slide", "hinge"), ("free",)]
+        opts = {"width": 32, "mlp_width": 48, "scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
+        baseline, _ = build(trees, sender_decoder=False, **opts)
+        sender, _ = build(trees, sender_decoder=True, **opts)
+        net = sender.weights
+        for key, value in baseline.weights.state_dict().items():
+            self.assertTrue(torch.equal(value, net.state_dict()[key]), key)
+        # Compare nonzero heads. The fresh G2 heads intentionally output zeros.
+        with torch.no_grad():
+            for head in (net.direction_head, net.scale_head):
+                head[-1].weight.normal_(std=0.1)
+            baseline.weights.scale_head.load_state_dict(net.scale_head.state_dict())
+        gradient = torch.arange(1, 19, dtype=torch.float32).reshape(2, 9)
+        rows = []
+        hook = net.sender_decoder.register_forward_pre_hook(lambda module, args: rows.append(len(args[0])))
+        direction, scale = sender(gradient)
+        hook.remove()
+        self.assertEqual(rows, [8])
+        torch.testing.assert_close(scale, baseline(gradient)[1], rtol=0, atol=0)
+        params = tuple(net.sender_decoder.parameters())
+        self.assertTrue(all(g is None for g in torch.autograd.grad(scale.sum(), params, allow_unused=True)))
+
+        # Independently transform per edge. Include self edges and a one-joint free tree.
+        x = net.input_encoder(sender.features.flatten(0, 1))
+        block = net.blocks[0]
+        messages = block.norm1(net.sender_decoder(x[sender.source]))
+        mean = torch.stack([messages[sender.target == i].mean(0) for i in range(len(x))])
+        updated = x + block.projection(mean)
+        expected = net.direction_head(net.output_norm(updated + block.mlp(block.norm2(updated))))
+        expected = expected.view(2, -1)[:, sender.slots].tanh()
+        torch.testing.assert_close(direction, expected)
+        got = torch.autograd.grad(direction.sum(), params)
+        ref = torch.autograd.grad(expected.sum(), params)
+        for actual, wanted in zip(got, ref, strict=True):
+            self.assertGreater(actual.abs().max().item(), 0)
+            torch.testing.assert_close(actual, wanted, atol=2e-6, rtol=1e-5)
+
+    def test_sender_checkpoint(self):
+        trees = [("free",)]
+        opts = {"width": 32, "mlp_width": 48, "scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
+        net, _ = build(trees, sender_decoder=True, **opts)
+        self.assertEqual(net.weights.metadata["version"], 11)
+        trainer = Trainer(net.weights, 1)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sender.pt"
+            trainer.save(path, SimpleNamespace(optimizer=net, line_search=False))
+            restored, _ = build(trees, path, **opts)
+            self.assertEqual(restored.weights.metadata, net.weights.metadata)
+            for key, value in net.weights.state_dict().items():
+                self.assertTrue(torch.equal(value, restored.weights.state_dict()[key]))
+            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                build(trees, path, sender_decoder=False, **opts)
+        with self.assertRaisesRegex(ValueError, "direct acceleration"):
+            build(trees, sender_decoder=True, acceleration_scale=False, **opts)
+
     def test_block_width(self):
         opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
         trees = [("hinge", "slide"), ("free",)]
@@ -201,10 +257,11 @@ class TestSharedJoint(unittest.TestCase):
     @torch.no_grad()
     def test_bundled_direct_weights(self):
         weights = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights"
-        for name, width, hidden in (
-            ("alphanist_g2_128x192_expanded_500k.pt", 128, 192),
-            ("alphanist_g2_128x192_500k.pt", 128, 192),
-            ("alphanist_g2_500k.pt", 192, 768),
+        for name, width, hidden, version in (
+            ("alphanist_g2_128x192_sender_500k.pt", 128, 192, 11),
+            ("alphanist_g2_128x192_expanded_500k.pt", 128, 192, 10),
+            ("alphanist_g2_128x192_500k.pt", 128, 192, 10),
+            ("alphanist_g2_500k.pt", 192, 768, 10),
         ):
             with self.subTest(checkpoint=name):
                 path = weights / name
@@ -217,7 +274,7 @@ class TestSharedJoint(unittest.TestCase):
                     absolute_scale=True,
                     previous_scale=True,
                 )
-                self.assertEqual(net.weights.metadata["version"], 10)
+                self.assertEqual(net.weights.metadata["version"], version)
                 self.assertTrue(net.direct_log_feedback)
                 self.assertTrue(net.acceleration_scale)
                 self.assertEqual(net.log.count_nonzero(), 0)
@@ -273,7 +330,7 @@ class TestSharedJoint(unittest.TestCase):
         opts = {"scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
         net, _ = build([("hinge", "slide")], **opts)
         self.assertTrue(net.acceleration_scale)
-        self.assertEqual(net.weights.metadata["version"], 10)
+        self.assertEqual(net.weights.metadata["version"], 11)
         self.assertIsNone(net.weights.metadata["scale_carry_ratio"])
         self.assertEqual(net.log.count_nonzero(), 0)
         self.assertEqual(net.weights.scale_head[-1].bias.count_nonzero(), 0)

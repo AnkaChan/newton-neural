@@ -17,22 +17,45 @@ Setup downloads the pinned public Isaac Lab checkout, the NIST assets and the ro
 To check the runtime, GPU and optimizer checkpoint without starting physics, run
 `bash scripts/alphanist/run.sh --check`.
 
-The default replay uses the [128 × 192 G2 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_expanded_500k.pt)
-trained for 500,000 updates on the expanded dataset. Training combined AlphaNIST with Newton
-asset scenes, insertion tasks and synthetic scenes.
+The default replay uses the [G2 v11 sender checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_sender_500k.pt).
+It runs 256 environments for 14 simulated seconds with 20 iterations per 5 ms substep.
+All joints share a 128 × 192 network with 156,872 parameters. Each articulation has its own
+linear and angular step scales. The network reads the previous log scales and predicts absolute
+log acceleration scales. It carries history across substeps and applies direct updates without line search.
 
-The demo runs 256 environments for 14 simulated seconds, with 20 iterations
-per physical substep. All joints share a version 10 network with 128 latent features and a 192-wide
-MLP hidden layer. Each articulation has its own linear and angular step scales.
-The network reads the previous log scales and predicts absolute log acceleration scales.
-It carries history across substeps and applies direct updates without line search.
+Each iteration encodes each joint once. A shared pair of 128 × 128 linear layers with SiLU
+between them transforms each joint's outgoing direction message. Every neighbor, including
+the joint itself, reuses that message. The receiver keeps its original residual. The scale branch
+uses the original messages. Both branches use the same graph block weights and output normalization.
+The v11 checkpoint names the sender encoder `sender_decoder`.
 
-Setup and replay verify the checkpoint SHA-256 before loading it. The robot policy is a separate
-file downloaded by setup. The first replay can take extra time to compile GPU kernels.
-Each run prints the path to a fresh JSON file in `scripts/alphanist/results/`. Compare
-`first_episode_successes` with `first_episode_completed`. At 20 iterations and 5 ms per substep, the FP32
-evaluation of the expanded checkpoint recorded **968 of 1,280** successful first episodes (75.63%) across five seeds
-(42, 142, 242, 342 and 442). The demo uses seed 42. The simulation is nondeterministic.
+The [training code](https://github.com/AnkaChan/newton-neural/tree/480fcebca08ed498bf958da9eed2553215b788a3/scripts/alphanist)
+used 500,000 accepted updates, seed 43 and eight GPUs. Each GPU combined 128 live AlphaNIST
+worlds with 128 supplemental worlds from interaction, Newton asset, insertion and synthetic scenes.
+Training mixed solver iterations and kept the timestep fixed at 5 ms.
+
+Setup and replay verify the checkpoint SHA-256. The robot policy is a separate file downloaded by setup.
+The first replay can take extra time to compile GPU kernels. Each run prints the path to a fresh JSON file
+in `scripts/alphanist/results/`. Compare `first_episode_successes` with `first_episode_completed`.
+
+The matched FP32 comparison used the same training data, seed, update count and evaluation seeds
+(42, 142, 242, 342 and 442). Each column covers 1,280 first episodes.
+
+| Model | 10 iterations | 15 iterations | 20 iterations |
+|---|---:|---:|---:|
+| v10 matched control | 45.16% | 68.52% | 74.06% |
+| v11 sender | 47.42% | 67.81% | 74.14% |
+
+At 20 iterations, v11 recorded 949 successes and the matched control recorded 948.
+The [previous demo checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_expanded_500k.pt)
+trained on a different mix and recorded 968 successes (75.63%). To replay it, pass these options to
+`replay.py` from the repository root.
+
+```bash
+--nedo-checkpoint "$PWD/newton_neural/_src/nedo/weights/alphanist_g2_128x192_expanded_500k.pt" \
+--embodied joint --latent-size 128 --mlp-width 192 --history carry --scale-scope embodiment \
+--absolute-scale --previous-scale --iterations 20
+```
 
 The [original 128 × 192 checkpoint](../../newton_neural/_src/nedo/weights/alphanist_g2_128x192_500k.pt)
 recorded 988 of 1,280 successful first episodes (77.19%) in the earlier FP32 width study.
@@ -74,7 +97,7 @@ bash scripts/alphanist/run.sh --benchmark
 bash scripts/alphanist/run.sh --fast-inference --benchmark
 ```
 
-The third command uses the same version 10 weights, joint graph, 128 × 192 network, feedback,
+The third command uses the same version 11 weights, joint graph, 128 × 192 network, feedback,
 20 iterations and 5 ms substeps. It uses FP16 for the large matrix products with FP32 accumulation.
 Physics, history, gradient normalization, residual connections and the last layer of each head use FP32.
 The fused path computes the intermediate sparse forces directly. It runs the native constraint
@@ -86,6 +109,13 @@ The JSON field `benchmark.physics_batch_action_median_ms` measures the captured 
 one 40 ms policy action across 256 environments. The field `benchmark.rollout_batch_action_median_ms`
 includes policy inference, environment work and resets. The benchmark warms up for 10 actions after
 the 14-second evaluation and measures the next 100. Compilation and graph capture are excluded.
+
+### L40 results for the v11 sender checkpoint
+
+At 20 iterations with seed 42, the FP32 replay measured 67.22 ms per physics batch action
+and 80.28 ms per full batch action. Fused inference measured 20.96 ms and 33.53 ms respectively.
+The runs recorded 183 and 196 first-episode successes out of 256. A single seed cannot establish
+a quality difference between precisions. The simulation is nondeterministic.
 
 ### Earlier L40 results for the original 128 × 192 checkpoint
 
@@ -364,7 +394,7 @@ Supply the same flags for training and replay.
 | Experiment | Additional flags | Inputs per joint |
 |---|---|---|
 | G1 | None | 48, relative scale update |
-| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped natural log of the previous scales in version 10 |
+| G2 | `--absolute-scale --previous-scale` | 50, including soft-clipped natural log of the previous scales in versions 10 and 11 |
 | G3 | `--absolute-scale --log-rms` | 50, including soft-clipped log10 of the current gradient RMS |
 
 G2 and G3 predict the absolute natural log of each step scale. New G2 runs use acceleration
@@ -411,8 +441,11 @@ The shared decoder predicts new log scales and applies `exp` once. The solver ad
 generalized acceleration. History stores the applied acceleration change divided by the predicted
 scale. Neither training nor inference divides the update by the timestep squared.
 
-Training saves version 10 checkpoints with `scale_units=acceleration`. Use the same model flags
-and `--nedo-checkpoint` for replay. Replay reads units from the checkpoint.
+Fresh direct G2 training enables the sender encoder by default (version 11).
+Add `--no-sender-encoder` to train the version 10 control. Both save `scale_units=acceleration`.
+For replay or resumed training, omit sender flags. The checkpoint specifies the architecture and units.
+The demo trainer uses policy rollouts. The mixed training code linked above uses `--sender-decoder`
+to select the same v11 architecture.
 Version 9 retains its original centered base-10 feedback and carry bound for compatibility. To reproduce version 8
 displacement training or continue from version 8 weights, explicitly add `--displacement-scale`.
 
@@ -427,7 +460,7 @@ Use `--mlp-width` to change only the inner layer of the graph block. For example
 from 768 to 192. For training and custom checkpoints, omitting `--mlp-width` selects four times the latent
 width. Use the same two widths during training and replay. The checkpoint layout records both widths.
 
-For a custom version 10 checkpoint, set the following replay options. Substitute the weights path
+For a custom version 10 or 11 checkpoint, set the following replay options. Substitute the weights path
 and the two widths used in training.
 
 ```bash

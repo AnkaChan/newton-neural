@@ -72,14 +72,15 @@ def replay_optimizer(args):
             args.nedo_checkpoint,
             width=args.latent_size,
             mlp_width=args.mlp_width,
+            sender_decoder=args.sender_encoder,
             acceleration_scale=args.acceleration_scale,
             scale_by=args.scale_scope,
             absolute_scale=args.absolute_scale,
             previous_scale=args.previous_scale,
             log_rms=args.log_rms,
         )
-        if args.fast_inference and optimizer.weights.metadata["version"] != 10:
-            raise ValueError("Fused G2 inference requires a direct version 10 checkpoint")
+        if args.fast_inference and optimizer.weights.metadata["version"] not in (10, 11):
+            raise ValueError("Fused G2 inference requires a direct version 10 or 11 checkpoint")
         return optimizer
     if args.embodied:
         return EmbodiedOptimizer(
@@ -151,6 +152,12 @@ parser.add_argument(
     type=int,
     help="Joint block MLP inner width (192 for the direct G2 demo, otherwise 4 times latent width)",
 )
+parser.add_argument(
+    "--sender-encoder",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help="Transform outgoing direction messages in fresh direct G2 training (default on)",
+)
 parser.add_argument("--line-search", action="store_true", help="Search along each predicted NeDO direction")
 parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))
@@ -211,8 +218,8 @@ if use_g2:
         args.nedo_checkpoint = weights / "alphanist_g2_v8_500k.pt"
         g2_sha256 = "5ecbf139c4a7e0e70d237a9b655db65f79c9b65d9dbcc5aac9706f9a71981510"
     else:
-        args.nedo_checkpoint = weights / "alphanist_g2_128x192_expanded_500k.pt"
-        g2_sha256 = "61595abdc2abca1e2f51860843a12ee0e10817e2216ee26eece7bf0a5163c6f9"
+        args.nedo_checkpoint = weights / "alphanist_g2_128x192_sender_500k.pt"
+        g2_sha256 = "ac69d1df5eb5e4c5f8f19517a3b1ce08a5256ac90a69a34b8e2776319623ea3c"
         if args.latent_size not in (None, 128) or args.mlp_width not in (None, 192):
             parser.error("The bundled direct G2 uses 128x192. Specify --nedo-checkpoint for other widths.")
         args.latent_size, args.mlp_width = 128, 192
@@ -222,6 +229,14 @@ if use_g2:
     args.history = "carry"
     args.absolute_scale = args.previous_scale = True
 g2_model = args.embodied == "joint" and args.scale_scope == "embodiment" and args.absolute_scale and args.previous_scale
+if args.sender_encoder is not None and (
+    args.solver != "nedo"
+    or not g2_model
+    or not args.train_updates
+    or args.nedo_checkpoint
+    or args.acceleration_scale is False
+):
+    parser.error("Sender selection requires fresh direct G2 training. Existing checkpoints specify their architecture.")
 if args.acceleration_scale is not None and not g2_model:
     parser.error("Scale units require G2 with per-articulation scales and previous-scale input")
 if g2_model and args.train_updates and args.acceleration_scale is None:

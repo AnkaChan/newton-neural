@@ -289,7 +289,7 @@ def _linear(x, weight, out, bias=None, activation="none"):
 
 
 class FrozenG2:
-    """Bind the v10 checkpoint and preallocate storage for one shared graph block and both heads."""
+    """Bind a direct G2 checkpoint and preallocate storage for the graph block and both heads."""
 
     def __init__(self, solver, net, precision):
         self.net = net
@@ -298,8 +298,8 @@ class FrozenG2:
         self.forces = tuple(wp.to_torch(t) for t in (data.efc.Ma, data.qfrc_smooth, data.qfrc_constraint))
         self.batch = b = len(self.acc)
         p = net.weights
-        if p.metadata["version"] != 10 or net.nodes != 13 or net.log.shape != (b, 10):
-            raise ValueError("Expected an AlphaNIST version 10 direct G2 checkpoint")
+        if p.metadata["version"] not in (10, 11) or net.nodes != 13 or net.log.shape != (b, 10):
+            raise ValueError("Expected an AlphaNIST version 10 or 11 direct G2 checkpoint")
         if precision == "fp16" and (p.width % 32 or p.mlp_width % 32):
             raise ValueError("FP16 requires latent and MLP widths divisible by 32")
         self.block_width = triton.next_power_of_2(p.width)
@@ -322,6 +322,10 @@ class FrozenG2:
         self.hidden = self.features.new_empty(b * 13, p.width)
         self.normalized = torch.empty_like(self.hidden)
         self.residual = self.acc.new_empty(b * 13, p.width)
+        self.sender = None
+        if p.metadata.get("sender_decoder"):
+            self.sender = tuple(p.sender_decoder[i].weight.detach().to(dtype) for i in (0, 2))
+            self.encoded = torch.empty_like(self.residual)
         self.neighbor_input = torch.empty_like(self.residual)
         self.wide = self.features.new_empty(b * 13, p.mlp_width)
         self.pooled = self.features.new_empty(b * 5, p.width)
@@ -351,7 +355,7 @@ class FrozenG2:
         p = self.net.weights
         width, tile = p.width, self.block_width
         block = p.blocks[0]
-        encode, project, up, down, direction, scale = self.matrices
+        encode, _, _, _, direction, scale = self.matrices
         x, y = self.hidden, self.normalized
         _linear(self.features, self.encoder, x, p.input_encoder[0].bias, "silu")
         _linear(x, encode, y)
@@ -368,6 +372,47 @@ class FrozenG2:
             tile,
             num_warps=1,
         )
+        if self.sender is not None:
+            # Keep the original receiver residual while the scale branch uses its own scratch space.
+            self.encoded.copy_(self.residual)
+        self._graph_block(self.residual)
+        _pool[self.grid](y, self.pooled, width, tile, num_warps=1)
+        if self.sender is not None:
+            # Transform each joint once. All outgoing edges, including self edges, read the same row.
+            first, second = self.sender
+            x.copy_(self.encoded)
+            _linear(x, first, y, p.sender_decoder[0].bias, "silu")
+            _linear(y, second, x)
+            _norm[self.rows](
+                x,
+                p.sender_decoder[2].bias,
+                self.encoded,
+                block.norm1.weight,
+                block.norm1.bias,
+                self.neighbor_input,
+                True,
+                True,
+                width,
+                tile,
+                num_warps=1,
+            )
+            self._graph_block(self.encoded)
+        for data, weight, head, output in (
+            (y, direction, p.direction_head, self.direction),
+            (self.pooled, scale, p.scale_head, self.net.log),
+        ):
+            _linear(data, weight, x[: len(data)])
+            _head[(len(data),)](
+                x, head[0].bias, head[2].weight, head[2].bias, output, head[2].out_features, width, tile, num_warps=1
+            )
+
+    def _graph_block(self, residual):
+        """Aggregate normalized messages and apply the shared residual block."""
+        p = self.net.weights
+        width, tile = p.width, self.block_width
+        block = p.blocks[0]
+        _, project, up, down, _, _ = self.matrices
+        x, y = self.hidden, self.normalized
         _mean[self.rows](
             self.neighbor_input,
             self.neighbors,
@@ -382,7 +427,7 @@ class FrozenG2:
         _norm[self.rows](
             x,
             block.projection.bias,
-            self.residual,
+            residual,
             block.norm2.weight,
             block.norm2.bias,
             y,
@@ -397,7 +442,7 @@ class FrozenG2:
         _norm[self.rows](
             x,
             block.mlp[2].bias,
-            self.residual,
+            residual,
             p.output_norm.weight,
             p.output_norm.bias,
             y,
@@ -407,15 +452,6 @@ class FrozenG2:
             tile,
             num_warps=1,
         )
-        _pool[self.grid](y, self.pooled, width, tile, num_warps=1)
-        for data, weight, head, output in (
-            (y, direction, p.direction_head, self.direction),
-            (self.pooled, scale, p.scale_head, self.net.log),
-        ):
-            _linear(data, weight, x[: len(data)])
-            _head[(len(data),)](
-                x, head[0].bias, head[2].weight, head[2].bias, output, head[2].out_features, width, tile, num_warps=1
-            )
 
     def apply(self):
         _apply[(triton.cdiv(self.batch * 33, 128),)](
