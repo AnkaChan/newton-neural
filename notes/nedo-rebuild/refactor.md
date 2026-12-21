@@ -46,14 +46,15 @@ SolverNeDO(
     particle_optimizer: NeuralDynamicsOptimizer | None = None,  # packaged deformable weights if needed
     rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # packaged maximal weights for compatible layouts
     reduced_optimizer: NeuralDynamicsOptimizer | None = None,   # generalized reduced optimizer only (new)
-    joint_coordinates: str | Mapping[int, str] = "maximal",     # scalar or sparse final joint IDs (new)
+    joint_coordinates_type: str | Mapping[int, str] = "maximal",     # scalar or sparse final joint IDs (new)
     precision: Precision | str | None = None,               # tf32 on CUDA, fp32 on CPU
     compile: bool | None = None,                            # default on for CUDA
 )
 ```
 
+Anka chose the name `joint_coordinates_type` (2026-12-21, chat). Its input forms and default are proposals.
 The two new keywords sit with the rigid settings. Keep the existing step signature (`solver_nedo.py:331-340`).
-Use `joint_coordinates={0: "reduced", 1: "maximal", 2: "reduced"}` for the chain in the [review](inputs/solver-review.md).
+Use `joint_coordinates_type={0: "reduced", 1: "maximal", 2: "reduced"}` for the chain in the [review](inputs/solver-review.md).
 A scalar applies to all enabled joints. In a map, an omitted ID means maximal.
 The proposal uses finalized IDs. Different layouts across worlds may require separate batches.
 Copy and validate the selection once before allocating or capturing work.
@@ -160,10 +161,10 @@ Only the final accepted integration advances physical time. Export joint and bod
 ## 1.6 Pseudo code
 
 ```
-_build_plan(model, joint_coordinates):                           # new, sim/model.py:1491
+_build_plan(model, joint_coordinates_type):                           # new, sim/model.py:1491
     incoming = _empty_incoming(model)                          # start with no claimed children
     for j in model joints:
-        mode[j] = _resolve(j, joint_coordinates)                # validate ID, type, world and enablement
+        mode[j] = _resolve(j, joint_coordinates_type)                # validate ID, type, world and enablement
         if mode[j] == reduced:
             _claim_child(incoming, j)                          # reject duplicate or prescribed child
     order = _topological_order(incoming)                        # fail on a cycle
@@ -207,7 +208,7 @@ The mixed schedule above assumes one proposal per active block per round. F4 is 
 
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
-| F1. Selection | `joint_coordinates` | Scalar or sparse final IDs, or a dense array in model order. Construction time is settled. | Replicate a chain and change one replica. |
+| F1. Selection | `joint_coordinates_type` | Scalar or sparse final IDs, or a dense array in model order. Construction time is settled. | Replicate a chain and change one replica. |
 | F2. Objectives | closed | Anka, 2026-12-21, chat. Preserve the existing objectives and networks. Adapt the wrapper without training. | Replay native traces. |
 | F3. Mixed contacts | Design choice | Use one position contact law on the boundary, or use native rigid contact rows where both endpoints are rigid. | Hand on box and hand on cloth. |
 | F4. Exchange | Design choice | Exchange loads every iteration or between groups of native iterations. | Compare drift, contact work and time. |
@@ -215,7 +216,7 @@ The mixed schedule above assumes one proposal per active block per round. F4 is 
 
 ## 1.8 Open questions for the reviewer
 
-1. F1. Should the selector accept a scalar and sparse map with maximal as the default?
+1. F1. Should `joint_coordinates_type` accept a scalar, a sparse map and an array, with maximal as the default?
 2. F3. Should the position contact law own every contact that crosses objectives?
 3. F5. Should a reduced subtree take the maximal parent's motion as a boundary and return the reaction?
 4. F4. Should both sides exchange loads after each iteration or after a group of iterations?
