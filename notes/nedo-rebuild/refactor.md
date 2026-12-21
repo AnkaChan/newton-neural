@@ -62,15 +62,16 @@ Keep checkpoints and optimizer state out of the parent Newton model.
 
 ## 1.4 Input types
 
-**Optimizer declaration** (proposed). Declare the expected formulation on the optimizer class.
+**Optimizer declaration** (Anka, 2026-12-21, chat). Each optimizer class declares `formulation`.
+`SolverNeDO` reads this class attribute and constructs the corresponding physics once at initialization.
 Read it before `bind` so backend construction can supply the right state views.
 This lets custom optimizers use either convention without a solver-side list of concrete network classes.
 
 | Member | dtype, shape | Reference path | Meaning |
 | --- | --- | --- | --- |
-| `NeDORigid.formulation` | class constant, scalar | `solver_nedo.py:576-611` | Maximal body pose updates. |
-| `NeDOReduced.formulation` | class constant, scalar | `solver_nedo_reduced.py:74-86` | Native generalized acceleration updates. |
-| `NeDODeformable.formulation` | class constant, scalar | `solver_nedo.py:645-669` | Particle position updates. |
+| `NeDORigid.formulation` | `Formulation.MAXIMAL`, scalar | `solver_nedo.py:576-611` | Maximal body pose updates. |
+| `NeDOReduced.formulation` | `Formulation.REDUCED`, scalar | `solver_nedo_reduced.py:74-86` | Native generalized acceleration updates. |
+| `NeDODeformable.formulation` | `Formulation.DEFORMABLE`, scalar | `solver_nedo.py:645-669` | Particle position updates. |
 
 Validate supplied objects against `NeuralDynamicsOptimizer` and their slots.
 Reject incompatible declarations and unsupported model combinations before stepping.
@@ -123,13 +124,16 @@ __init__(model, ...):                                            # solver_nedo.p
     _validate_optimizer_slots(rigid_optimizer, particle_optimizer)  # base class and compatible roles
     if solver integrates bodies and rigid_optimizer is None:
         rigid_optimizer = NeDORigid()                            # packaged default
-    if rigid_optimizer declares reduced coordinates:
+    rigid_kind = _resolve_formulation(rigid_optimizer, rigid slot)   # absent when no rigid solve
+    if rigid_kind == Formulation.REDUCED:
         _validate_reduced_model(model, particle_optimizer)       # rigid-only, supported layouts and device
-        path = _bind_acceleration_path(model, rigid_optimizer)
+        path = _create_acceleration_path(model)
     else:
         if model has particles and particle_optimizer is None:
             particle_optimizer = NeDODeformable()
-        path = _bind_position_path(model, rigid_optimizer, particle_optimizer)
+        particle_kind = _resolve_formulation(particle_optimizer, particle slot)
+        path = _create_position_path(model, rigid_kind, particle_kind)
+    path.optimizers = _active_optimizers(model, rigid_optimizer, particle_optimizer)
     for optimizer in path.optimizers:
         optimizer.bind(self)                                     # local state and caches
 
@@ -168,6 +172,7 @@ The acceleration path keeps the native integration and search semantics.
 | --- | --- | --- | --- |
 | Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
 | Optimizer argument | closed | Anka, 2026-12-21, chat. The supplied `rigid_optimizer` determines the formulation. | Constructor compatibility. |
+| Formulation selection | closed | Anka, 2026-12-21, chat. Read the optimizer class attribute and construct the physics in the solver. | Substitute a custom subclass. |
 | Custom optimizers | Design decision | Allow legacy slot defaults for undeclared optimizers or require an explicit formulation on every custom class. | Existing custom optimizer replay. |
 
 ## 1.8 Open questions for the reviewer
