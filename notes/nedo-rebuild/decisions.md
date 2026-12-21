@@ -8,6 +8,10 @@
 - R4. “I want you to create a plan for a from-ground-up rebuild, not just incremental change on existing framework”
 - R5. “I want to merge them all into a same solver called SolverNeDO”
 - R6. “each optimizer inherits the NeuralDynamicsOptimizer class”
+- R7. “I dont want to retrain the network, the current design is proven effective; the wrapper should adapt to the design not the other way around”
+- R8. “2, B for now” (joint selection at solver construction).
+- R9. “only use the generalized reduced solver trained by NeDO-rigid-reduced. no specialized for now”
+- R10. “4, cool” (the division of responsibilities in round 1).
 
 ## Review decisions
 
@@ -16,10 +20,14 @@
 | D1 | One solver named `SolverNeDO` for all three families | Chapter 1.1 | agreed |
 | D1a | Every optimizer inherits from `NeuralDynamicsOptimizer` | Chapter 1.2 and 1.3 | agreed |
 | D1b | Derive the new solver from `SolverBase` and share the iteration loop | Chapter 1.1 and 1.6 | pending |
-| D2 | Constructor selection by finalized joint ID, maximal default | Chapter 1.3, F1 | pending |
+| D2 | Choose coordinates at solver construction for now | Chapter 1.3 | agreed |
+| D2a | Finalized joint IDs and maximal default | Chapter 1.3, F1 | pending |
 | D3 | Reduced forest, movable roots and maximal closures | Chapter 1.4 and 1.5 | pending |
-| D4 | Position residual and new reduced training contract | Chapter 1.2, F2 and plan step 4 | pending |
-| D5 | Accept or reject by world, commit realized changes | Chapter 1.6, F3 | pending |
+| D4 | Preserve multiple objectives and existing weights without retraining | Chapter 1.2, F2 | agreed |
+| D4a | Use only the generalized reduced optimizer for reduced joints | Chapter 1.3 | agreed |
+| D4b | Solver owns physics and acceptance. Optimizers own features, inference, history and proposals. | Chapter 1.5 | agreed |
+| D5 | Exchange reactions and accept changes across objectives | Chapter 1.6, F3 and F4 | pending |
+| D5a | Represent the moving base of a reduced subtree | Chapter 1.5, F5 | pending |
 | D6 | Milestones, verification and cutover | Rebuild plan | pending |
 
 ## Decisions taken in review
@@ -27,16 +35,16 @@
 - 2026-12-21, Anka, chat. R5 closes D1. Maximal rigid, reduced rigid and deformable dynamics share `SolverNeDO`.
 - 2026-12-21, Anka, chat. R6 closes D1a. Every optimizer must inherit from `NeuralDynamicsOptimizer`.
 
-## Design interview
+- 2026-12-21, Anka, chat, round 1 Q1. D4 replaces the initial common position proposal. See [ADR 0001](../../docs/adr/0001-preserve-nedo-objectives.md).
+- 2026-12-21, Anka, chat, round 1 Q2. D2 fixes selection for the solver lifetime. The selector syntax is open.
+- 2026-12-21, Anka, chat, round 1 Q3. D4a excludes specialized reduced networks. The number of internal batches is independent of the number of weight sets.
+- 2026-12-21, Anka, chat, round 1 Q4. D4b assigns state, detection, residuals, coordinate transforms, acceptance, truncation and integration to the solver. Each optimizer constructs features, runs inference, proposes updates and maintains its history.
 
-The [glossary](../../CONTEXT.md) distinguishes the solver from an optimizer.
-Resolve these independent questions first. The indented decisions depend on the answer above them.
+## Design interview, round 2
 
-1. Which physics must the rebuilt solver preserve? In particular, must existing reduced checkpoints reproduce the native acceleration solve?
-   - Decide the common objective, the units and sign of optimizer inputs, and which weights require training.
-2. When can a joint change its coordinate choice?
-   - Decide how to specify the choice, when to rebuild the graph and how to transfer state and history.
-3. How many optimizer instances can own the same kind of coordinate in one scene?
-   - Decide how to assign optimizers, share weights and isolate histories.
-4. Which parts of the iteration belong to the solver and which belong to the optimizer?
-   - Decide the common method signatures, state views, acceptance rules and reset behavior.
+1. Decide how to express the coordinate choice at construction. This determines resolution and replication rules.
+2. Decide who computes a contact spanning both objectives. This determines the load exchange and collision filters.
+3. Decide how to represent a moving maximal parent in the reduced dynamics. This determines the reduced graph and the parent reaction.
+4. Decide when to exchange loads. This determines iteration budgets and the acceptance protocol.
+
+The [glossary](../../CONTEXT.md) distinguishes solver, optimizer and objective.

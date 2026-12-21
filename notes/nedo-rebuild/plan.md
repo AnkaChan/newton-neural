@@ -2,13 +2,14 @@
 
 **First review:** [Chapter 1, joint ownership and the shared step](refactor.md#16-pseudo-code).
 The [source comparison](inputs/solver-review.md) explains why the reduced optimizer needs a new binding.
-Record answers in [decisions.md](decisions.md). These are proposed implementation milestones, subject to design review.
+See [round 1](decisions.md) for the agreed requirements. The integration details below are proposals.
+Preserve existing networks, checkpoints and physical objectives. Adapt the wrapper without retraining.
 
 ## Target
 
 Build one solver named `SolverNeDO` under `newton_neural/_src` on a clean branch based on `ankac/nedo-solver`.
-Keep the existing solvers runnable as independent references. Do not fork either step loop into the replacement.
-The first end-to-end demonstration is a driven arm with a reduced shoulder, maximal elbow and reduced wrist touching pinned cloth.
+Keep the existing solvers runnable as independent references. Reuse their numerical routines under one step owner.
+The target end-to-end demonstration is a driven arm with a reduced shoulder, maximal elbow and reduced wrist touching pinned cloth.
 The same model must also run with all three joints maximal, all three reduced, or any of the other six assignments.
 A caller changes one constructor argument. No geometry, controls or articulation membership changes.
 
@@ -16,7 +17,7 @@ A caller changes one constructor argument. No geometry, controls or articulation
 | --- | --- | --- |
 | `nedo/coordinates.py` | Validated joint choices, packed coordinate ranges and traversal order | Weights and physics |
 | `nedo/kinematics.py` | Gather, FK, wrench projection, rotation updates and export | Contact detection |
-| `nedo/physics.py` | Inertia, elements, maximal constraints, reduced drives and interaction loads | Network calls |
+| `nedo/physics.py` | Position forces, native acceleration residual and boundary reactions | Network calls |
 | `nedo/blocks.py` | Typed views of accepted state, loads, proposals and accepted changes | Integration and time |
 | `nedo/optimizers/` | Body, joint and particle encoders, weight checks, scale groups and history | Global state writes |
 | `solvers/solver_nedo_unified.py` | Newton entry point, schedule, acceptance, reset and capture | Per-network feature rules |
@@ -58,63 +59,67 @@ Test a branched chain, disabled edge, fixed child, ball, free root, prescribed p
 Reject duplicate parents, an all-reduced cycle, unsupported types and illegal world crossings with joint IDs.
 Check that FK followed by export and reimport preserves the independent coordinates and velocities.
 
-### 2. Establish one coupled residual
+### 2. Reproduce the original solves with the frozen networks
 
-For independent state `z`, let `X(z)` give the body poses at their centers of mass.
-Use a tangent perturbation `dz`. The FK derivative `J` maps it to world translations and rotation vectors.
-At the current iterate, sum inertia, external effects, maximal joint loads, attachments and contact in body space.
-Include gravity and external force in the inertial target exactly once.
-Compute `load_rigid = Jᵀ wrench + direct_joint_load`. Add drives, limits and actuation on reduced axes only in the direct term.
-Compute particle inertia, elasticity, attachments, contact and self-contact in the same scene.
-Use the existing force sign for all three views. Apply any sign convention for a trained network in its encoder.
-For friction and damping, test virtual work at the frozen iterate without assuming a conservative energy.
+Bind the maximal rigid and deformable optimizers to their original position inputs.
+Preserve graph construction, masks, frames, signs, normalization, history transport, truncation and reset.
+Wrap the generalized reduced network in a `NeuralDynamicsOptimizer` subclass.
+Keep the native acceleration objective, warm start, constraint evaluation, integration and checkpoint-specific scale convention.
+Use the same parameter set across mechanisms. Store history separately for each world and tree.
+Match the shared network's graph, slot order, feedback and pooling (`joint_optimizer.py:150-192, 233-279`).
+Use a layout-specific fast path only if it reproduces the generic evaluation on that layout.
+Do not add network inputs or select specialized weights for a mechanism.
 
-**Exit when** a dense CPU Jacobian and the reverse traversal agree on each coordinate.
-Check `dot(J dz, wrench) = dot(dz, Jᵀ wrench)` with centered FK differences.
-With a hand contact, verify the wrist torque and shifted forearm moment. With a loaded elbow, verify the shoulder reaction.
-Count each contact once and compare equal and opposite loads before masking prescribed endpoints.
-Double a child's mass and verify the change reaches the movable root. Test that turning a drive off removes only its term.
+**Exit when** each original path matches its own trace from step 0 with unchanged checkpoint hashes.
+Compare input features, raw outputs, scale, applied update, history and final physical state.
+Test custom subclasses in the position slots and reject objects outside the common base.
+Verify that a reduced scene with multiple trees uses the same weights and independent histories.
 
-### 3. Run the new step with deterministic proposals
+### 3. Prove load exchange across a mixed joint
 
-Implement the chapter's shared loop. Use small known proposals to expose ordering errors before training.
-Keep step-start state, accepted state and trial storage separate. Preserve caller contact ownership and the requested collision schedule.
-Apply a common fraction to a world's independent motion for coupled truncation.
-Check the materialized motion, including swept motion of rotating descendants. Reduce the fraction with a bounded device loop.
-If the bound cannot be satisfied, reject the trial. Clear rejected histories and restore any trial contact caches.
-Compute exported contact forces at the last accepted geometry.
+Test a reduced wrist on a maximal forearm before adding cloth.
+Start with a prescribed forearm trajectory, then let its pose respond to the wrist reaction.
+The native binding requires complete trees (`reduced.py:264-284`).
+Prototype a reduced subtree that sees the moving base through its dynamics without a learned base update.
+Compare against an independent constrained dynamics calculation with the same base motion and loads.
 
-**Exit when** permuting proposal order leaves the state unchanged.
-Check clipped, rejected and non-finite updates, read-only prescribed bodies, pinned particles, two worlds with different assignments and a reset of only one world.
-Compare requested and applied changes after quaternion normalization. Verify that no rejected change enters the next iteration.
+For a partitioned mass matrix, the wrist equation includes the product of the joint-to-base mass block and base acceleration.
+The reaction at the base includes the corresponding base-to-joint term, the subtree's own inertia and bias, and external loads.
+Keep the forearm's own inertia in the maximal calculation only.
+A projected external force cannot account for this coupling on its own.
 
-### 4. Bind and train the three optimizers
+**Exit when** accelerating the forearm with no contact produces the expected wrist motion and reaction.
+Verify a static load, offset centers of mass, a driven wrist and a fixed child.
+Check virtual work for the external wrench with a finite-difference Jacobian.
+Verify that cutting at the elbow removes its native constraint and evaluates its maximal penalty exactly once.
+If a boundary fails, identify the wrapper assumption that failed and revise it with the original weights fixed.
 
-Test the common interface with a minimal custom subclass in each optimizer slot.
-Reject an unrelated module even if it implements a method named `iterate`.
-Reproduce the two position optimizers on their original graphs first.
-For a mixed graph, make independent roots the movable body nodes. Map maximal endpoints to their reduced component roots for feature exchange.
-Keep same-component constraints in physics even when they add no graph edge. Use the actual endpoint geometry for all loads.
-Build joint nodes from the reduced forest and reuse G2's active-axis masks and unit groups (`joint_optimizer.py:155-192`).
-Supply the movable base motion as context at a cut. Keep feature graphs separate from the physical interaction list.
+### 4. Couple all three families
 
-Version the objective, sign, units, frames, feature widths, scale groups, history policy and allowed topology in each checkpoint.
-Train the reduced head on position residuals and tangent changes. Evaluate mixed root graphs separately and retrain the body head if needed.
-Use identical residual and acceptance code for training and deployment.
-Mix joint assignments during training and hold out complete mechanisms, contact patterns and time steps.
+Start with a reduced hand touching a maximal box. Then add pinned cloth.
+Choose a single owner for each contact, attachment and joint row. Exclude duplicate native and penalty rows.
+Keep step-start state, accepted iterates and scratch previews separate.
+Map hand contact loads to generalized forces. Keep the native acceleration residual including inertia and constraints.
+Return reactions to the maximal parent through the boundary calculation without adding the hand force twice.
 
-**Exit when** incompatible weights fail at bind time, homogeneous cases pass their agreed tolerances and held-out mixed scenes improve over the initial predictor.
-Compare residual versus iteration and wall time, joint drift, contact penetration, drive error, rejected steps and long-rollout stability.
-Report each layout separately. A good all-maximal average cannot mask mixed failures.
+Compare load exchange every iteration with exchange between groups of iterations.
+Measure contact penetration, pair forces, net moment, relative joint error, energy drift and elapsed time.
+Record the residual for each objective separately. Preserve the reference acceptance and history policy in homogeneous scenes.
+For mixed scenes, test an invalid proposal, clipped particle motion and partial resets across two worlds.
+Check that a preview never advances the physical state or commits optimizer history.
+
+**Exit when** all eight hinge assignments have one state writer per body and consistent reactions.
+Compare with the independent physical reference under the tolerances agreed for each test.
+Measure stability over long rollouts. A successful homogeneous replay alone does not establish mixed-scene accuracy.
 
 ### 5. Optimize and cut over
 
 Port the verified traversals to preallocated device buffers. Batch by level and layout where useful.
 Check capture and eager parity after warm-up, no host reads or new allocations on replay, and stable memory across resets.
-Rebuild the plan and invalidate capture after changes to topology, enabled edges or coordinate selection.
+Construct a new solver to change the coordinate selection. Rebuild invalidated topology and capture data before reuse.
 Keep a pure reference path for debugging. Specialize inference only after generic parity.
 
-**Exit when** the full scene matrix, checkpoint migration, CPU reference checks, CUDA capture and before/after timing are reviewed.
+**Exit when** the full scene matrix, unchanged checkpoint replay, CPU reference checks, CUDA capture and before/after timing are reviewed.
 Cover the current detector options, external rigid motion, distance constraints, attachments, observables and model refresh
 (`test_nedo.py:1357-1459, 1488-1531, 1701-1737`, `solver_nedo.py:1055-1082`).
 Publish the API example and compatibility table with a changelog fragment.

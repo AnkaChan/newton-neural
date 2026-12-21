@@ -15,3 +15,10 @@ _Avoid_: Solver, integrator
 **Joint coordinate choice**:
 The choice of maximal or reduced coordinates for an individual joint within a mechanism.
 _Avoid_: Articulation mode
+
+**Generalized reduced optimizer**:
+One learned rule for reduced joints across different mechanisms. The same weights can serve multiple mechanisms with separate motion histories.
+_Avoid_: Robot-specific optimizer
+
+**Objective**:
+The physical quantity a solver iteration seeks to minimize. The coordinate choice determines which variables can change, while the objective defines the residual used to propose that change.
