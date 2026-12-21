@@ -2,7 +2,8 @@
 
 Start with the [core iteration design](iteration.md), [solver API](refactor.md) and [decision log](decisions.md).
 The [earlier per-joint plan](https://github.com/AnkaChan/newton-neural/blob/35b437d/notes/nedo-rebuild/plan.md) is paused.
-The milestones below describe future work after review.
+Each solver instance uses one rigid mode, maximal or reduced. Both support active particles.
+[Coupling between rigid modes](#future-plan) is outside the four milestones below.
 
 ## 1. Freeze independent references
 
@@ -87,3 +88,34 @@ Check eager and captured execution after warm-up, no host reads or allocations d
 Report compile time, step time and inference cost separately for each mode.
 Document both standalone modes and their supported scene types. Add a changelog fragment for the public change.
 Propose the reviewed implementation against `ankac/nedo-solver` separately. Archive the frozen references for comparison.
+
+## Future plan
+
+### Couple reduced and maximal bodies through a joint
+
+Defer this work until after the current rebuild. A future design must address articulation
+partitioning and moving bases before extending the single-mode solver.
+
+Consider a reduced arm connected by a compliant hinge to a maximal body. The arm's forward
+kinematics provides one endpoint. The maximal pose provides the other. Evaluate the hinge
+once per iteration. The existing joint kernel computes endpoint forces and torques
+(`nedo/kernels.py:262-278, 318-324`).
+
+Let `w` be the wrench on the maximal body at the joint. Express both sides at the same
+point in the same frame. Let `J_m` and `J_r` map the respective velocities to that point's
+linear and angular velocity. Add the following loads to the two equations of motion.
+
+| Side | Load |
+| --- | --- |
+| Maximal | `J_mᵀ w`, the force and moment about its center of mass |
+| Reduced | `−J_rᵀ w`, the generalized reaction on the reduced tree |
+
+If the kernel already returns moments about each body's COM, use those directly with the
+corresponding COM Jacobian. The lever arm enters only once. This follows the
+[particle reaction projection](reduced-particles.md#33-return-the-reaction-to-generalized-coordinates).
+
+Give each body one pose owner. Exclude the interface hinge from the native reduced tree
+and evaluate its drive and limits only once. An ideal hinge also needs a constraint solve
+to determine its reaction. A motor torque alone cannot keep the anchors together.
+Check a passive hinge with zero motor torque under a transverse load. Measure anchor drift,
+verify free rotation about the hinge axis and check equal and opposite reactions at a common point.

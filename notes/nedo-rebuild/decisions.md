@@ -53,13 +53,11 @@ The original callback remains a comparison target. The conversion code boundary 
 
 Anka, chat. “我不要线搜索，必须把这部分去掉” settles S17 for the entire rebuild. This supersedes the earlier optional solver behavior.
 
-## Mixed rigid modes under discussion
-
-Anka proposed using an interface joint force in place of the shared particle contact force.
-[Section 2.7](iteration.md#27-extension-for-a-joint-between-rigid-regions) describes the two endpoint loads.
-S1 remains the current implementation scope pending review of this extension.
-
 ## Deferred research
+
+Anka, chat. “这一步依然不包含reduced/maximal 耦合” confirms S1.
+The [future plan](plan.md#future-plan) keeps the joint force and torque exchange proposal.
+Active particles still participate in every iteration with either rigid mode.
 
 Anka suggested “per-iter coupling” as a possible direction. Revisit exchange between individual optimizer iterations in a separate design.
 No algorithm, schedule or interface has been selected. Keep the [CPU experiment](inputs/coupling.md) as evidence for that discussion.
