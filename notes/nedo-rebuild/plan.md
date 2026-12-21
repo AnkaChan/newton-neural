@@ -37,8 +37,7 @@ Test stability with increasing stiffness and decreasing time step. Preserve the 
 ### Integration with Newton
 
 Implement `SolverNeDO(SolverVBD)` under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
-For optional builder registration, accept the rigid optimizer class and call the matching Newton registration method.
-Keep the one-argument VBD default. Defer network construction to the caller or solver setup.
+Register VBD and MuJoCo attributes together with `SolverNeDO.register_custom_attributes(builder)`. Defer optimizer selection to solver construction.
 Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
 Retain VBD initialization and preserve phase order under NeDO scheduling. Keep NeDO force and update overrides.
 For reduced motion, prepare the native model and data without installing a step callback. Prepare active particle state in either rigid mode.
@@ -53,12 +52,10 @@ Port only the direct update (`solver_nedo_reduced.py:329-339, 354-357`). Compute
 Retain maximal rigid and deformable updates from the same force pass (`solver_nedo.py:576-611`).
 
 **Exit when** default and explicit maximal calls agree and the generalized reduced optimizer selects the native acceleration path on its own.
-Finalize separate builders for default, explicit maximal and reduced registration. Verify the selected fields
-(`vbd.rigid_joint_linear_ke` and `mujoco.condim`) against direct Newton registration.
+Finalize a builder after one registration call. Verify both `vbd.rigid_joint_linear_ke` and `mujoco.condim` against direct Newton registration.
 Also finalize without registration. Compare missing optional fields with native defaults and verify explicit overrides and scene values.
 Check that a model with only Newton's default equality attributes still accepts maximal mode. Reject missing required data.
-Test an inherited flag and an optimizer whose constructor requires arguments. Registration must never instantiate it.
-Reject instances, missing flags and non-rigid classes before modifying the builder.
+Verify registration requires no optimizer and loads no weights.
 For each flag, test a custom optimizer that subclasses `NeuralDynamicsOptimizer` directly.
 Verify that subclasses inherit the flag. In each argument, test a custom optimizer with no flag.
 Require construction to fail before backend allocation or binding for missing, unknown or incompatible flags.

@@ -49,22 +49,19 @@ Map `iterations` to the reduced path's `neural_iterations` (`solver_nedo_reduced
 Apply each reduced increment directly (`solver_nedo_reduced.py:329-339, 354-357`).
 Keep checkpoints and optimizer state out of the parent Newton model.
 
-**Optional builder registration** (Anka, 2026-12-21, chat). To load backend-specific scene attributes,
-pass the optimizer class before importing the scene. Construct the solver with an instance using the same flag.
+**Optional builder registration.** Register both VBD and MuJoCo attributes before scene import.
+Select the optimizer when constructing the solver. Registration loads no network weights.
 
 ```python
-optimizer_cls = NeDOReduced
 builder = newton.ModelBuilder()
-SolverNeDO.register_custom_attributes(builder, rigid_optimizer=optimizer_cls)
+SolverNeDO.register_custom_attributes(builder)
 # Build or import the scene here.
 model = builder.finalize()
-solver = SolverNeDO(model, rigid_optimizer=optimizer_cls())
+solver = SolverNeDO(model, rigid_optimizer=NeDOReduced())
 ```
 
-The class method accepts `rigid_optimizer: type[NeuralDynamicsOptimizer] = NeDORigid` as a keyword.
-Read the flag without constructing a network. Maximal and particle-only calls use VBD registration by default.
-Reduced calls use MuJoCo registration. Keep backend selection inside `SolverNeDO`
-(`solvers/vbd/solver_vbd.py:2531-2553`, `solver_nedo_reduced.py:99-102`, `solvers/mujoco/solver_mujoco.py:1468-1486`).
+The two methods register separate sets of fields
+(`solvers/vbd/solver_vbd.py:2531-2553`, `solvers/mujoco/solver_mujoco.py:1468-1486`).
 
 Allow models built without registration. Preserve explicit settings and scene values. Let the active backend
 resolve absent optional fields (`solvers/vbd/solver_vbd.py:803-817`, `solvers/mujoco/solver_mujoco.py:7258-7271, 8054-8055`).
@@ -75,7 +72,7 @@ Reject missing required data. Never infer the backend from `model.mujoco`, which
 Each optimizer must declare or inherit a `formulation` class attribute (Anka, 2026-12-21, chat).
 Custom optimizers can inherit directly from `NeuralDynamicsOptimizer`.
 The proposed type is `ClassVar[Literal["maximal", "reduced", "deformable"]]` (`nedo/learned.py:62-68`).
-A missing flag fails validation before registration or solver setup.
+A missing flag fails validation at solver construction.
 
 | Argument | Packaged class | Proposed flag | Calculation |
 | --- | --- | --- | --- |
@@ -155,12 +152,9 @@ Keep the physical acceleration warm start separate from the network history
 ```
 class SolverNeDO(SolverVBD)
 
-register_custom_attributes(builder, *, rigid_optimizer=NeDORigid):
-    require a NeuralDynamicsOptimizer class with a rigid formulation
-    if rigid_optimizer.formulation == "reduced":
-        SolverMuJoCo.register_custom_attributes(builder)
-    else:
-        SolverVBD.register_custom_attributes(builder)
+register_custom_attributes(builder):
+    SolverVBD.register_custom_attributes(builder)
+    SolverMuJoCo.register_custom_attributes(builder)
 
 __init__(model, ...):
     if solver integrates bodies and rigid_optimizer is None:
@@ -234,7 +228,7 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Reduced update | closed | Anka, 2026-12-21, chat. Return `Δqacc`. Keep scale conversion and history normalization in the optimizer. | Compare proposals and committed histories. |
 | Step data | closed | Anka, 2026-12-21, chat. Extend `NeDOStateData` with optional reduced views. | Check shapes, signs and buffer ownership. |
 | Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
-| Builder attributes | closed | Anka, 2026-12-21, chat. Select the registration method from the optimizer class. | Inspect fields after finalization. |
+| Builder attributes | closed | Anka, 2026-12-21, chat. Register both attribute sets in one call. | Inspect fields after finalization. |
 | Missing attributes | closed | Anka, 2026-12-21, chat. Use Newton defaults for missing optional fields. | Compare models built with and without registration. |
 | Particle participation | closed | Run active particles in every iteration for either rigid mode. | Count updates with a reduced body and cloth. |
 | Reduced step | proposed | NeDO owns the loop and calls individual MJWarp functions. | Compare with the callback reference. |
