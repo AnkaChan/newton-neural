@@ -23,13 +23,14 @@
 | D2 | Choose coordinates at solver construction for now | Chapter 1.3 | agreed |
 | D2b | Name the constructor argument `joint_coordinates_type` | Chapter 1.3 | agreed |
 | D2a | Accept a string, dictionary or array | Chapter 1.3, F1 | agreed |
-| D2c | Default for an omitted argument and missing dictionary entries | Chapter 1.3, F1a | pending |
+| D2c | Maximal for an omitted argument and missing dictionary entries | Chapter 1.3, F1a | agreed |
 | D2d | Final joint indices and array encoding | Chapter 1.4 | pending |
 | D3 | Reduced forest, movable roots and maximal closures | Chapter 1.4 and 1.5 | pending |
 | D4 | Preserve multiple objectives and existing weights without retraining | Chapter 1.2, F2 | agreed |
 | D4a | Use only the generalized reduced optimizer for reduced joints | Chapter 1.3 | agreed |
 | D4b | Solver owns physics and acceptance. Optimizers own features, inference, history and proposals. | Chapter 1.5 | agreed |
-| D5 | Exchange reactions and accept changes across objectives | Chapter 1.6, F3 and F4 | pending |
+| D5 | Exchange reactions and accept changes across objectives | Chapter 1.6, F4 | pending |
+| D5b | NeDO maximal evaluates mixed rigid contacts and the solver projects the reduced force with Jᵀ | Chapter 1.5, F3 | agreed |
 | D5a | Represent the moving base of a reduced subtree | Chapter 1.5, F5 | pending |
 | D6 | Milestones, verification and cutover | Rebuild plan | pending |
 
@@ -46,10 +47,13 @@
 - 2026-12-21, Anka, chat, round 2 Q1. D2b records “joint_coordinates_type”.
 - 2026-12-21, Anka, chat, round 2 Q1. “A” closes D2a. Support strings, dictionaries and arrays.
 
+- 2026-12-21, Anka, chat, round 2 Q1. “A” closes D2c. Default to maximal.
+- 2026-12-21, Anka, chat, round 2 Q2. “2: A” closes D5b for reduced and maximal rigid body pairs.
+
 ## Design interview, round 2
 
-1. Confirm the default and indexing rules for the three accepted input forms.
-2. Decide who computes a contact spanning both objectives. This determines the load exchange and collision filters.
+1. Maximal is the default. Indexing and array encoding remain open.
+2. NeDO maximal owns mixed rigid contacts. Exclude duplicate native rows.
 3. Decide how to represent a moving maximal parent in the reduced dynamics. This determines the reduced graph and the parent reaction.
 4. Decide when to exchange loads. This determines iteration budgets and the acceptance protocol.
 

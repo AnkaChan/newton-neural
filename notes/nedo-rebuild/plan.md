@@ -44,6 +44,7 @@ Use them to compare physical behavior and inference cost. Do not require equal r
 ### 1. Prove coordinate ownership without networks
 
 Implement the plan compiler and a small CPU reference for gather, FK and wrench projection.
+Check that omitting the selector matches explicit maximal selection and that sparse overrides preserve maximal on omitted joints.
 Use prescribed changes in each independent coordinate. Include off-center masses and rotated joint frames.
 Use the same compiled order for the forward and reverse passes.
 
@@ -97,7 +98,9 @@ If a boundary fails, identify the wrapper assumption that failed and revise it w
 ### 4. Couple all three families
 
 Start with a reduced hand touching a maximal box. Then add pinned cloth.
-Choose a single owner for each contact, attachment and joint row. Exclude duplicate native and penalty rows.
+Use NeDO maximal for each reduced–maximal rigid contact. Check that the corresponding native row is absent.
+Verify equal and opposite contact forces, the moment on the box and the projected hand load Jᵀ f.
+Choose a single owner for each remaining contact, attachment and joint row.
 Keep step-start state, accepted iterates and scratch previews separate.
 Map hand contact loads to generalized forces. Keep the native acceleration residual including inertia and constraints.
 Return reactions to the maximal parent through the boundary calculation without adding the hand force twice.

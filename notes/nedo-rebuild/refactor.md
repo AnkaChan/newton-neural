@@ -46,21 +46,21 @@ SolverNeDO(
     particle_optimizer: NeuralDynamicsOptimizer | None = None,  # packaged deformable weights if needed
     rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # packaged maximal weights for compatible layouts
     reduced_optimizer: NeuralDynamicsOptimizer | None = None,   # generalized reduced optimizer only (new)
-    joint_coordinates_type: str | Mapping[int, str] | np.ndarray = "maximal",  # proposed array type and default
+    joint_coordinates_type: str | Mapping[int, str] | np.ndarray = "maximal",  # proposed array type
     precision: Precision | str | None = None,               # tf32 on CUDA, fp32 on CPU
     compile: bool | None = None,                            # default on for CUDA
 )
 ```
 
 Anka chose `joint_coordinates_type` with string, dictionary and array inputs (2026-12-21, chat).
-The default and array representation are proposals.
+Omitting the argument or a dictionary entry selects `"maximal"` (Anka, 2026-12-21, chat). The array representation remains a proposal.
 The two new keywords sit with the rigid settings. Keep the existing step signature (`solver_nedo.py:331-340`).
 For the three hinges in the [review](inputs/solver-review.md), the last two examples select the same coordinates.
 
 | Form | Example | Resolution |
 | --- | --- | --- |
 | String | `joint_coordinates_type="reduced"` | Apply to every enabled joint. |
-| Dictionary | `joint_coordinates_type={0: "reduced", 1: "maximal", 2: "reduced"}` | Select by joint ID. Omitted IDs use the proposed default. |
+| Dictionary | `joint_coordinates_type={0: "reduced", 2: "reduced"}` | Select by joint ID. Joint 1 defaults to maximal. |
 | Array | `joint_coordinates_type=np.array(["reduced", "maximal", "reduced"])` | Entry j selects joint j. |
 The proposal uses finalized IDs. Different layouts across worlds may require separate batches.
 Copy and validate the selection once before allocating or capturing work.
@@ -158,7 +158,12 @@ Use consistent joint frames and center-of-mass twists (`sim/articulation.py:366-
 Treat the forearm as a single independent body. Never let a second free-root update move it.
 The existing complete-tree binding (`reduced.py:264-284`) makes this an engineering question that needs a prototype.
 
-For a cloth contact on the hand, evaluate one contact law and apply opposite forces.
+**Mixed rigid contact** (Anka, 2026-12-21, chat, round 2 Q2).
+For a reduced hand grasping a maximal box, evaluate each contact once with the NeDO maximal rigid contact model (`solver_nedo.py:1048-1053`).
+Let f be the force on the hand at the contact point. Apply the opposite force to the box at that point, including its moment.
+Use J at the hand contact point to add Jᵀ f to the reduced generalized forces. Exclude this contact from native MJWarp rows.
+
+**Proposed cloth coupling.** For a cloth contact on the hand, evaluate one contact law and apply opposite forces.
 Map the hand wrench to a generalized load using the transpose of the kinematic Jacobian.
 Include it once in the reduced equations and exclude that contact from native constraint rows.
 The resulting residual still includes native inertia, bias and constraints. A projected force alone cannot replace it.
@@ -216,19 +221,17 @@ The mixed schedule above assumes one proposal per active block per round. F4 is 
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
 | F1. Input forms | closed | Anka, 2026-12-21, chat. Accept a string, dictionary or array. | none |
-| F1a. Default | `joint_coordinates_type` | Use maximal or reduced for an omitted argument and missing dictionary entries. | Replicate a chain and change one replica. |
+| F1a. Default | closed | Anka, 2026-12-21, chat. Use maximal for an omitted argument and missing dictionary entries. | Compare sparse and explicit selections. |
 | F2. Objectives | closed | Anka, 2026-12-21, chat. Preserve the existing objectives and networks. Adapt the wrapper without training. | Replay native traces. |
-| F3. Mixed contacts | Design choice | Use one position contact law on the boundary, or use native rigid contact rows where both endpoints are rigid. | Hand on box and hand on cloth. |
+| F3. Mixed rigid contacts | closed | Anka, 2026-12-21, chat. Use NeDO maximal and project the reduced force with Jᵀ. | Hand on box. |
 | F4. Exchange | Design choice | Exchange loads every iteration or between groups of native iterations. | Compare drift, contact work and time. |
 | F5. Moving base | Design choice | A prescribed moving boundary with returned reactions, or an explicit coupled mass formulation. | Accelerate the forearm with the wrist unactuated. |
 
 ## 1.8 Open questions for the reviewer
 
-1. F1a. Should an omitted argument and missing dictionary entries both default to maximal?
-2. F3. Should the position contact law own every contact that crosses objectives?
-3. F5. Should a reduced subtree take the maximal parent's motion as a boundary and return the reaction?
-4. F4. Should both sides exchange loads after each iteration or after a group of iterations?
+1. F5. Should a reduced subtree take the maximal parent's motion as a boundary and return the reaction?
+2. F4. Should both sides exchange loads after each iteration or after a group of iterations?
 
 Closed in round 1 (2026-12-21). Anka chose multiple objectives, construction-time selection, the generalized reduced optimizer and the division of work in section 1.5.
 
-Closed in round 2 (2026-12-21). Anka chose the keyword `joint_coordinates_type` and all three input forms.
+Closed in round 2 (2026-12-21). Anka chose the keyword `joint_coordinates_type` and all three input forms. Unspecified joints default to maximal. NeDO maximal evaluates mixed rigid contacts.
