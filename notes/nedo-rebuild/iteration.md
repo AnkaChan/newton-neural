@@ -128,3 +128,32 @@ model conversion and state mapping, or also port them into NeDO? Both options pu
 
 **Interaction proposal.** Use the [matched predictor and two-way load](reduced-particles.md).
 Compute one shared contact load per iteration. Apply both updates directly, preserving existing particle truncation.
+
+## 2.7 Extension for a joint between rigid regions
+
+Consider a reduced arm connected by a compliant hinge to a maximal body. The arm's forward
+kinematics provides one endpoint. The maximal pose provides the other. Evaluate the hinge
+once per iteration. The existing joint kernel computes endpoint forces and torques
+(`nedo/kernels.py:262-278, 318-324`).
+
+Let `w` be the wrench on the maximal body at the joint. Express both sides at the same
+point in the same frame. Let `J_m` and `J_r` map the respective velocities to that point's
+linear and angular velocity. Add the following loads to the two equations of motion.
+
+| Side | Load |
+| --- | --- |
+| Maximal | `J_mᵀ w`, the force and moment about its center of mass |
+| Reduced | `−J_rᵀ w`, the generalized reaction on the reduced tree |
+
+If the kernel already returns moments about each body's COM, use those directly with the
+corresponding COM Jacobian. The lever arm enters only once. This follows the
+[particle reaction projection](reduced-particles.md#33-return-the-reaction-to-generalized-coordinates).
+
+Give each body one pose owner. Exclude the interface hinge from the native reduced tree
+and evaluate its drive and limits only once. An ideal hinge also needs a constraint solve
+to determine its reaction. A motor torque alone cannot keep the anchors together.
+Check a passive hinge with zero motor torque under a transverse load. Measure anchor drift,
+verify free rotation about the hinge axis and check equal and opposite reactions at a common point.
+
+This is a candidate extension of the single-mode design. It does not settle how to partition a
+general articulation or represent a moving base.
