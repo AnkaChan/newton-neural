@@ -1,6 +1,6 @@
 # One contact pass per NeDO iteration
 
-S15 proposal for [SolverNeDO](iteration.md). Both optimizers read the same geometry.
+Deferred S15 proposal for the [future reduced solver](plan.md#future-plan). Both optimizers read the same geometry.
 Each computes one update and commits its realized change. Advance time once after the loop.
 
 ## 3.1 Predict the rigid pose

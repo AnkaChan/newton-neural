@@ -1,6 +1,6 @@
 # Move reduced stepping into SolverNeDO
 
-Design proposal for Newton 1.8.0 and MuJoCo Warp 3.17.0. See the [core loop](../iteration.md).
+Deferred under [S18](../plan.md#future-plan). This note targets Newton 1.8.0 and MuJoCo Warp 3.17.0.
 
 ## Control flow
 
@@ -9,7 +9,7 @@ Newton calls it between importing the state and exporting the result
 (`solver_nedo_reduced.py:145-149, 209-230`, `solvers/mujoco/solver_mujoco.py:5157-5177`).
 The reduced solver already runs the neural iterations itself. The replacement controls where they run.
 
-Let `SolverNeDO.step` own the complete time step. Call the [shared loop](../refactor.md#16-pseudo-code)
+Let `SolverNeDO.step` own the complete time step. Call the [shared loop](https://github.com/AnkaChan/newton-neural/blob/4ff97c0527f8f42cdc8daf1578f3be95e37566a9/notes/nedo-rebuild/refactor.md#16-pseudo-code)
 directly. Keep MJWarp model and data arrays available only where the reduced calculation needs them.
 The optimizer reads `NeDOStateData` and returns a change in acceleration. It never advances time.
 
@@ -29,17 +29,12 @@ Keep the existing supported settings, including implicitfast integration and pyr
 
 ## Remaining dependencies
 
-**Recommended first port.** Reuse Newton's model construction and conversion routines. It is acceptable for
-this version to retain a `SolverMuJoCo` instance for that work. Never call its step or replace its methods.
-Concentrate calls to private conversion routines at initialization, input and output. Preserve reset, model
-refresh and native contact mapping. This trades the callback for dependencies on those routines.
-Keep version-specific calls out of the optimizer.
+S16 option B. NeDO owns the conversions. Do not construct a `SolverMuJoCo` instance.
+Port the required model conversion, index maps, control, contact and state conversions.
+Preserve reset, model refresh and native contact mapping. Test free-joint order, frame
+conventions, limits, actuators and world offsets against Newton.
 
-**Larger port.** Remove the Newton solver instance too. Extract only the required model conversion,
-index maps, control, contact and state conversions. Test free-joint order, frame conventions, limits,
-actuators and world offsets against Newton before dropping the shared conversion code.
-
-Both versions still depend on MJWarp for the trained mechanics. The reference uses internal constraint
+The reduced optimizer still depends on MJWarp for the trained mechanics. The reference uses internal constraint
 workspace initialization and row refresh
 (`solver_nedo_reduced.py:165-174, 232-242`). Pin these calls to the tested version.
 Do not replace the reduced objective with a VBD penalty or run a second rigid solve.

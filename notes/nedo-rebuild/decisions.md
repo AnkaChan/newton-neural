@@ -2,13 +2,25 @@
 
 ## Current scope, 2026-12-21
 
-Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate interactions to Newton.
+Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase-one boundary (S18).
 
-- One public `SolverNeDO` chooses the rigid coordinates from `rigid_optimizer.formulation` at construction. Omitting the optimizer argument selects the packaged maximal optimizer when rigid motion is needed.
-- Preserve the existing objectives, checkpoints and optimizer lifecycle. Keep the existing maximal body and particle force pass.
-- Defer all work on interactions between solver instances. No coupling API, retry policy or coupling benchmarks are required for this rebuild.
+- Rebuild one `SolverNeDO` for maximal rigid bodies and deformable particles. Keep the weights and objectives.
+- Use one shared iteration count. Run every active optimizer once per round and commit the applied change. No line search.
+- Keep the optimizer class flag for argument validation. Use VBD registration and defaults in phase one.
+- Defer reduced stepping, MuJoCo attributes, reduced data fields and all interaction between rigid modes or separate solvers.
 
 ## Active review
+
+| ID | Decision | Status |
+| --- | --- | --- |
+| S18 | Maximal rigid bodies and deformable particles only | agreed |
+| S16 | B. Port required conversions into NeDO. Use MJWarp functions without a `SolverMuJoCo` instance. | agreed for later |
+| S19 | [Stage both proposals in one private method called by the first VBD hook](refactor.md#16-pseudo-code), including cloth alone. | proposed |
+
+## Earlier two-mode review
+
+S18 limits the work below to its maximal and particle parts. The [future plan](plan.md#future-plan)
+retains the rest. The previous status of each item is recorded here.
 
 | ID | Decision | Status |
 | --- | --- | --- |
@@ -24,7 +36,7 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 | S13 | How should callers pass native MuJoCo options to the reduced solve? | deferred |
 | S14 | [Core iteration design](iteration.md). Schedule active particles every iteration, regardless of rigid coordinates. | agreed |
 | S15 | [Predict body poses and project the opposite contact wrench once per iteration](reduced-particles.md). | proposed |
-| S16 | NeDO calls MJWarp stages directly. Decide how much Newton model and state conversion to retain. | proposed |
+| S16 | B. Own model and state conversion in NeDO. | agreed for later |
 | S17 | Apply each reduced acceleration increment directly. One proposal and one commit per active optimizer per iteration. | agreed |
 
 2026-12-21, Anka, chat. S4 uses the supplied rigid optimizer to select the calculation.
@@ -49,7 +61,7 @@ Anka, chat. “可以” revises S11. One optional call registers both attribute
 
 2026-12-21, Anka, chat. Anka asked to move reduced stepping into NeDO while reusing selected MuJoCo methods.
 [The proposal](inputs/reduced-step.md) preserves S10 inheritance and moves phase scheduling into `SolverNeDO`.
-The original callback remains a comparison target. The conversion code boundary is open.
+The original callback remains a comparison target. Anka selected B before moving reduced to the future plan.
 
 Anka, chat. “我不要线搜索，必须把这部分去掉” settles S17 for the entire rebuild. This supersedes the earlier optional solver behavior.
 

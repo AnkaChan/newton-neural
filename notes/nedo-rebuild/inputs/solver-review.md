@@ -1,6 +1,6 @@
 # What the three solvers can share
 
-> The source comparison remains relevant. The mixed-joint proposal is paused. See the [current scope](../decisions.md).
+> Phase one uses only the maximal and deformable references. Reduced and mixed joints are deferred. See the [current scope](../decisions.md).
 
 This review compares source at two commits. It makes no performance claims.
 
