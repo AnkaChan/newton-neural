@@ -119,7 +119,7 @@ SolverNeDO._advance
         _apply_updates                        # body first, then particles
         _commit_updates                       # actual changes after truncation
         if particle-body attachments exist
-            update_duals_particle_body_attachments
+            update_duals_particle_body_attachments  # pending S21
     if contact forces were requested
         _export_contact_forces                # final positions, before finalization
     _snapshot_rigid_contact_history
@@ -174,4 +174,4 @@ Run the normal step setup and finalization. No line search.
 
 ## 1.8 Open questions for the reviewer
 
-1. Is this phase-one design ready for implementation? See the [verification plan](plan.md#3-check-a-complete-step).
+1. Review the [force and optimizer proposals](force-optimizer.md#28-open-questions-for-the-reviewer) before implementation.

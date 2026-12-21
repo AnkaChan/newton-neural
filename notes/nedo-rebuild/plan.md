@@ -47,7 +47,7 @@ derived from `NeuralDynamicsOptimizer` that record inputs and return known updat
 
 | Case | What must match the reference |
 | --- | --- |
-| Step order | Detection before and after prediction when due, per-round detection when due, attachment duals after both writes, contact export before finalization |
+| Step order | Detection before and after prediction when due, per-round detection when due, attachment force and penalty timing, contact export before finalization |
 | Rigid chain | Forces, torques, proposed and applied pose changes, transported history |
 | Cloth alone | Particle forces, displacements and history in every round, no rigid weights |
 | Contact and attachment | Same geometry for both proposals, equal and opposite reactions, correct moments and attachment updates |
@@ -61,6 +61,14 @@ Check that the two commits see both applied changes and each receives its own
 buffer. Compare the [commit timing probe](iteration.md#check-of-commit-timing)
 with the rebuilt loop. Check the Newton version error for missing private names
 (`test_nedo.py:866-871`).
+
+Run the [attachment comparison](inputs/force-probe.md) with the new force pass.
+If S21 is accepted, check for zero per-round multiplier launches and keep the
+step-start penalty calculation. Otherwise retain the reference launch order.
+Compare gradients, packed features, network directions, scales and histories for
+each checkpoint. Force a truncated update and verify that rigid history stores
+the applied direction while particle history stores actual displacement
+(`nedo/optimizer_kernels.py:268-292`, `nedo/deformable.py:257-265`).
 
 Compare the first differing intermediate value before comparing trajectories.
 Keep existing joint, self-contact and external rigid tests

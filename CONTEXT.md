@@ -15,6 +15,9 @@ _Avoid_: Solver, integrator
 **NeDOStateData**:
 The solver's per-step view of the inputs to its optimizers. Each solver instance fills only the fields needed for its active calculations.
 
+**Force pass**:
+One evaluation of the implicit step at the current positions. The solver includes inertia, material forces, joints, attachments and contact. The resulting world forces and torques are the negative gradients that the optimizers use to build features.
+
 **Applied update**:
 The change the solver actually made after any filtering, truncation or rounding. After all active updates have been applied, each optimizer receives its own change through `commit(applied)`.
 

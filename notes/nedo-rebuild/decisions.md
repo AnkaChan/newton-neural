@@ -18,6 +18,11 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 | S16 | B. Port required conversions into NeDO. Use MJWarp functions without a `SolverMuJoCo` instance. | agreed for later |
 | S19 | B. [NeDO owns the loop](refactor.md#16-pseudo-code). Evaluate forces, propose both updates, apply both and commit both. | agreed |
 | S20 | A. Omit `formulation` in phase one. Keep the existing base class check. | agreed |
+| S21 | [Force assembly](force-optimizer.md#26-pseudo-code). Keep penalty forces and skip the unused attachment multiplier update. | proposed |
+| S22 | [Optimizer internals](force-optimizer.md#25-data-structures). Keep two feature and history conversions with shared inference and storage. | proposed |
+
+Anka, chat. “B” continues design review with the force pass and optimizer internals.
+Implementation remains pending.
 
 Anka, chat. S20 supersedes the flag requirements in S6, S7 and the S12 note for phase one.
 Revisit the flag when adding reduced dynamics.
