@@ -33,36 +33,53 @@ the loads on all participating dynamic nodes.
 | 4 | Body-particle contact, self-contact and body-body contact | Participating sides |
 | 5 | Zero kinematic rows | All active force and torque arrays |
 
-For a particle contact force f at point p, add −f to the body and
-`(p − center_of_mass) × (−f)` to its torque. For a face contact, distribute f
+For a particle contact force f at point x, add −f to the body and
+`(x − center_of_mass) × (−f)` to its torque. For a face contact, distribute f
 to the face vertices using barycentric weights. The weights sum to one.
-Two networks can thus respond to one contact without sharing graph edges.
+Body-body contact uses the quadratic penalty. For particle contacts with
+penetration p, stiffness k and band width r, the elastic normal load is
+`k p² / r` for `"cubic"` and `k p` for `"quadratic"`.
 
 ## 2.3 Calls within a round
 
-```
-SolverNeDO._evaluate_forces(
-    state_in: newton.State,              # current positions and poses
-    state_out: newton.State,             # may contain externally advanced poses
-    control: newton.Control,             # resolved joint targets
-    contacts: newton.Contacts | None,    # None skips contact records
-    dt: float,                           # seconds
-)
+`NeuralDynamicsOptimizer` defines the following methods. Only `iterate` requires
+a custom implementation. `NeDOStateData` is the solver's internal view of the
+step. The solver creates it and passes it to the optimizer.
 
-NeuralDynamicsOptimizer.iterate(
-    data: NeDOStateData,                 # shared views for this solver
-    clear_history: bool,                 # first round invokes the trained policy
-)
-
-NeuralDynamicsOptimizer.commit(
-    applied: torch.Tensor,               # filtered and truncated world-space change
-)
+```python
+def bind(self, solver: SolverNeDO) -> None: ...
+def initialize(self, data: NeDOStateData) -> None: ...
+def iterate(self, data: NeDOStateData, clear_history: bool) -> torch.Tensor: ...
+def commit(self, applied: torch.Tensor) -> None: ...
+def reset(self, world_mask: wp.array[wp.bool] | None) -> None: ...
 ```
 
-The solver resolves controls and contact detection before the force pass.
-A missing contact array still permits particle self-contact
-when enabled. Body-particle contacts use the [pose owner](refactor.md#14-optimizer-selection)
-selected at construction.
+The packaged `NeDORigid` and `NeDODeformable` classes share this constructor.
+
+```python
+def __init__(
+    self,
+    *,
+    checkpoint: str | os.PathLike[str] | None = None,
+    scale_by: str | None = None,
+    history_at_step_start: str | None = None,
+) -> None: ...
+```
+
+- `checkpoint=None` selects the packaged weights for the class.
+- `scale_by` accepts `"world"` (default) or `"articulation"` for rigid bodies,
+  and `"object"` (default) or `"world"` for particles.
+- `history_at_step_start` defaults to `"carry"` for both. `"clear"` resets
+  vectors and scales. `"keep_scale"` clears only vectors. `"reset_scale"`
+  restores only the starting scales.
+
+Call `bind(solver)` on construction and after a model change. Call
+`initialize(data)` before the first force pass. Call `iterate` and `commit`
+once per active optimizer per round. Each update is a world-space float32
+tensor with shape [B, 6] for bodies or [P, 3] for particles. The solver stages
+each result before the next call can overwrite its buffer. The solver calls
+`_evaluate_forces(state_in, state_out, control, contacts, dt)` once per round
+after resolving any missing control.
 
 ## 2.4 Input types
 
@@ -105,7 +122,8 @@ G counts scale groups in the corresponding instance. Shapes below use the
 | `_proposed` | float32 [B, 6] | Center of mass displacement in meters and rotation vector in radians |
 
 At bind time, build edges from enabled non-free joints with two body endpoints.
-Normalize translation and rotation gradients separately per object. Transport
+Normalize translation and rotation gradients separately per articulation.
+Each body outside an articulation forms its own object. Transport
 stored vectors to the current body frame before packing features.
 If the solver applies the full proposal, store the network direction directly.
 Otherwise rotate the applied change back to the proposal frame and divide by
@@ -123,54 +141,72 @@ Project world history into those frames when packing features. Divide stored
 displacements by the current group scale. Include the log gradient magnitude
 when the checkpoint requests it.
 
-Read history length and input width from the checkpoint. Validate feature
-widths, output sizes and group scales when loading the network.
+Read the history length and input width from the checkpoint. Validate the
+network settings on load. The first deployed inference checks the direction
+and change in log scale against eager FP32. Run it outside graph capture.
 
 ## 2.6 Pseudo code
 
+The solver uses one force pass. Each kernel runs over its own element or
+contact type. Skip empty launches. `_evaluate_contact_forces` processes
+body-particle, self-contact and body-body forces in that order. Self-contact
+depends on its detector and can run without a contact buffer.
+
 ```
 _evaluate_forces(state_in, state_out, control, contacts, dt):
-    if particle optimizer is active:
-        _evaluate_particle_forces(...)                # overwrite with inertia, add element forces
-    if rigid optimizer is active:
-        _evaluate_body_forces(...)                    # overwrite with inertia, add joint loads
-    _evaluate_interaction_forces(...)                 # add to initialized buffers
-    if particle optimizer is active:
+    if particle_optimizer is not None:
+        evaluate_particle_inertia_force(...)       # overwrite particle_forces
+        accumulate_triangle_force(...)
+        accumulate_bending_force(...)
+        accumulate_tet_force(...)
+        accumulate_spring_force(...)
+    if rigid_optimizer is not None:
+        evaluate_body_inertia_force(...)           # overwrite body_forces and body_torques
+        accumulate_joint_force(...)
+        accumulate_distance_joint_force(...)
+    if model.attachment_particle_body_count and particle_optimizer is not None:
+        accumulate_attachment_force(...)
+    _evaluate_contact_forces(state_in, state_out, contacts, dt)
+    if particle_optimizer is not None:
         mask_kinematic_particle_forces(...)
-    if rigid optimizer is active:
+    if rigid_optimizer is not None:
         mask_kinematic_body_forces(...)
-
-_evaluate_interaction_forces(...):
-    if particles and attachments are active:
-        accumulate_attachment_force(...)              # use the step penalty for hard attachments
-    _evaluate_contact_forces(...)                     # body-particle, self, body-body
 
 NeDORigid.iterate(data, clear_history):
     if clear_history:
         _start_step()                                 # apply history policy and bound carried scales
     transport_rigid_history(...)                      # rotate stored vectors
-    reset peak and scaled squares
+    _peak.zero_()
+    _scaled_squares.zero_()
     evaluate_rigid_gradient(...)                      # negate and rotate force and torque
     accumulate_scaled_squares(...)                    # separate translation and rotation
     evaluate_rigid_features(...)
     direction = _network()
-    evaluate_rigid_update(direction, ...)             # scale and rotate into world coordinates
+    evaluate_rigid_update(...)                        # use direction and the two group scales
     return _proposed
 
 NeDODeformable.iterate(data, clear_history):
     if clear_history:
         _apply_history_option()
-    reset peak and scaled squares
+    _peak.zero_()
+    _scaled_squares.zero_()
     evaluate_particle_gradient(...)                   # negate world forces
     accumulate_scaled_squares(...)                    # one value per group
-    fit_frames(...)                                   # use current particle positions
+    fit_frames(_wp_particle_q)                         # use current particle positions
     evaluate_particle_features(...)
     direction = _network()
-    evaluate_particle_update(direction, ...)          # scale and rotate into world coordinates
+    evaluate_particle_update(...)                     # use direction, scale and fitted frames
     return _proposed
 ```
 
 ## 2.7 Commit and reset
+
+Use `filter_body_update` and `filter_particle_update` to zero kinematic and
+nonfinite rows. Apply translations about the center of mass with
+`apply_body_update`. If rigid truncation is active, use `body_pose_change`
+for shortened rows and `keep_update_without_truncation` for full steps.
+Use `add_particle_update` before particle truncation and
+`particle_position_change` afterwards.
 
 After [both updates](refactor.md#16-pseudo-code), each optimizer converts its
 applied change to the history representation defined above. The history writer
@@ -178,7 +214,7 @@ stores the gradient and converted update, shifts the history window and records
 the group scales. A nonfinite value resets the affected group.
 
 On the first round, `clear_history=True` selects the configured step-start policy
-for vectors and scales. An explicit `reset(world_mask)` clears the selected worlds.
+for vectors and scales. The solver passes the normalized mask to `optimizer.reset(world_mask)`.
 Independent solvers own separate history even when they load identical weights.
 
 ## 2.8 Review guide

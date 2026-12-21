@@ -26,8 +26,9 @@ units and frame transformations independently of network inference.
 
 1. **Define the public API.** Implement `SolverNeDO(SolverVBD)` and the
    `NeuralDynamicsOptimizer` contract. Export the solver and optimizers through
-   `newton_neural.nedo`. Test default selection, custom optimizers, optional
-   builder attributes and invalid inputs.
+   `newton_neural.nedo`. Keep `NeDOStateData` and `LearnedOptimizer` internal.
+   Check the [public signatures](refactor.md#11-public-interface) against
+   Newton 1.8.0, including parameter order, keyword-only arguments and defaults.
 2. **Build the step.** Implement [the iteration loop](refactor.md#16-pseudo-code)
    using two test optimizers that return known changes. Verify the call order
    and buffer ownership before adding network inference. Isolate private Newton
@@ -49,16 +50,20 @@ units and frame transformations independently of network inference.
 
 | Case | Acceptance check |
 | --- | --- |
-| Zero, one and several rounds | Run setup and finalization once. Count one force pass, proposal per active optimizer and commit per active optimizer per round. |
+| Scene options | Set `model.vbd.max_solver_iterations` to 7. Expect 7 for omission and `None`, 3 for an explicit 3, and 10 when no scene count is provided. Check all four joint fields with explicit and scene values. |
+| Positive iteration counts | Run setup and finalization once. Count one force pass and one proposal and commit per active optimizer per round. |
+| Explicit zero | Verify no optimizer calls. Seed the output particle positions with a distinct value and check that the iteration loop performs no position write. |
+| Contacts and observables | Check owned and caller-supplied buffers. Reject a second buffer, body-pair-reduced contact records and observables from another solver. Verify `step` returns `None` and writes `contact_f` in rigid then soft order. |
 | Rigid chain | Verify joint drives, limits, distance constraints and torque about each center of mass. Check rotation of history vectors. |
 | Cloth alone | Load only particle weights. Test pinned vertices, elasticity, damping and self-contact. |
 | Body and cloth | Both proposals read identical geometry. A contact produces equal and opposite forces and the correct moment about a common point. |
 | Attachments | Initialize penalties once per step. Check finite stiffness with damping and hard attachments with the computed penalty. Evaluate forces once per round without multiplier updates. |
-| External rigid motion | Read the supplied poses and advance particles without writing body motion. |
+| External rigid motion | Read supplied poses and advance particles without writing body motion. Reject attachments and rigid-soft DAT in this mode. |
 | Truncation | Both commits follow both writes. Rigid history stores the applied direction and particle history stores actual displacement. A zero update still commits. |
 | Nonfinite values | Filter invalid changes and restart affected history groups. Verify unrelated groups continue. |
 | Multiple worlds and solvers | Interleaved execution matches isolated runs. Reset one world and verify the others retain their histories. |
-| Collision schedules | Run detection only when due. Evaluate forces every round. Export requested contact wrenches at the final configuration before finalization. |
+| Collision schedules | With `contact_matching="latest"`, rigid `ITERATIONS` and frequency 2, expect three detections over four rounds. Reject disabled matching for this schedule. Evaluate forces every round. Reject incompatible self-contact and rigid-soft DAT schedules. |
+| Reset and refresh | Check `solver.reset(state, world_mask=mask, flags=0)`. Verify `notify_model_changed(flags)` rebinds active optimizers and requires a fresh warm-up. |
 
 For a numerical failure, inspect forces, packed features, network directions,
 scales, applied changes and histories in order. Check the first differing

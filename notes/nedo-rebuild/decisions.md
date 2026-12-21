@@ -5,6 +5,7 @@
 | Decision | Design rule | Reason |
 | --- | --- | --- |
 | Scope | Solve maximal rigid bodies and deformable particles in one solver. | A scene can have bodies, particles or both. |
+| Public API | Use the Newton 1.8.0 `SolverBase.step` contract and `SolverVBD` names and defaults for shared arguments. | A scene can specify its iteration count and joint parameters through `model.vbd`. |
 | Step | `SolverNeDO.step()` owns the loop and calls individual Newton VBD methods. | One iteration count governs all active optimizers. |
 | Forces | Evaluate both sides of each interaction at the same configuration. | The forces and moments describe one contact or attachment. |
 | Constraints | Use penalty forces. Compute a hard attachment's penalty once per step. | Each round needs only the current geometry, step-start data and penalty parameters. |
