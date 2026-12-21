@@ -12,7 +12,8 @@ The current position path reads one force evaluation for bodies and particles (`
 The reduced path iterates on generalized acceleration before integrating once (`solver_nedo_reduced.py:218-230, 303-339`).
 Both can share an optimizer lifecycle while retaining their numerical rules.
 
-Choose `"maximal"` or `"reduced"` at construction.
+At construction, infer the rigid formulation from `rigid_optimizer` (Anka, 2026-12-21, chat).
+The optimizer states which formulation it expects. The solver evaluates the physics and integrates the state.
 Keep the original weights, features, physical residuals and integration rules (Anka, 2026-12-21, chat).
 Bind only the physics and optimizers needed by the selected mode.
 Keep each instance's history independent, even when weights match.
@@ -37,34 +38,45 @@ SolverNeDO(
     model: newton.Model,                                    # finalized Newton model
     *,                                                      # keyword only
     iterations: int = 10,                                   # neural iterations per step
-    joint_coordinates_type: str = "maximal",                # one string for the instance (new)
     particle_optimizer: NeuralDynamicsOptimizer | None = None,  # packaged deformable when needed
-    rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # packaged maximal when needed
-    reduced_optimizer: NeuralDynamicsOptimizer | None = None,   # generalized reduced weights (new)
+    rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # selects formulation, defaults to NeDORigid when needed
     precision: Precision | str | None = None,                # native path default
     compile: bool | None = None,                             # native path default
 )
 ```
 
-Resolve the mode before loading weights or importing a numerical backend.
-Reject unknown strings, dictionaries and arrays. The earlier per-joint selection is paused.
-The default preserves existing calls to `SolverNeDO(model)`.
-Map `iterations` to the reduced path's `neural_iterations` (`solver_nedo_reduced.py:104-114`).
+Use one rigid optimizer argument. There is no separate mode switch.
+Resolve the optimizer before importing the backend or allocating its buffers.
+Keep the existing defaults and omit unused families (`solver_nedo.py:286-287, 314-328`).
 
-Maximal uses the packaged optimizers for active families when omitted (`solver_nedo.py:314-328`).
-Propose requiring an explicit generalized reduced optimizer until the release checkpoint is pinned.
-Reject an optimizer supplied for the opposite rigid mode. Fail early on an unsupported option.
+| Proposed call | Result |
+| --- | --- |
+| `SolverNeDO(model)` | Use the packaged maximal optimizer for active bodies and the packaged deformable optimizer for particles. |
+| `SolverNeDO(model, rigid_optimizer=NeDORigid())` | Use maximal coordinates. |
+| `SolverNeDO(model, rigid_optimizer=generalized_reduced)` | Use reduced coordinates with the supplied generalized optimizer and its trained weights. |
+| `SolverNeDO(cloth_model, particle_optimizer=cloth)` | Bind the particle optimizer alone for a particle-only scene. |
+
+Map `iterations` to the reduced path's `neural_iterations` (`solver_nedo_reduced.py:104-114`).
 Retain direct reduced updates by default and the compatible search option (`solver_nedo_reduced.py:109-124, 329-357`).
 Keep checkpoints and optimizer state out of the parent Newton model.
 
 ## 1.4 Input types
 
-**Coordinate mode** (new). A single string selects the rigid formulation for the entire instance.
+**Optimizer declaration** (proposed). Declare the expected formulation on the optimizer class.
+Read it before `bind` so backend construction can supply the right state views.
+This lets custom optimizers use either convention without a solver-side list of concrete network classes.
 
 | Member | dtype, shape | Reference path | Meaning |
 | --- | --- | --- | --- |
-| maximal | str, scalar | `solver_nedo.py:576-611` | Position objective with rigid bodies, particles or both. |
-| reduced | str, scalar | `solver_nedo_reduced.py:74-86` | Native acceleration objective for complete rigid mechanisms. |
+| `NeDORigid.formulation` | class constant, scalar | `solver_nedo.py:576-611` | Maximal body pose updates. |
+| `NeDOReduced.formulation` | class constant, scalar | `solver_nedo_reduced.py:74-86` | Native generalized acceleration updates. |
+| `NeDODeformable.formulation` | class constant, scalar | `solver_nedo.py:645-669` | Particle position updates. |
+
+Validate supplied objects against `NeuralDynamicsOptimizer` and their slots.
+Reject incompatible declarations and unsupported model combinations before stepping.
+For existing custom optimizers that predate this declaration, propose retaining the original slot semantics
+(`nedo/optimizer.py:82-93`). An undeclared rigid optimizer then means maximal.
+Never silently substitute another formulation for an explicit reduced declaration.
 
 The reduced reference rejects particles and assumes matching layouts across worlds
 (`solver_nedo_reduced.py:83-86, 119-120`). Check the model before binding.
@@ -108,11 +120,16 @@ Keep the physical acceleration warm start separate from the network history
 class SolverNeDO(SolverBase)
 
 __init__(model, ...):                                            # solver_nedo.py:127
-    _validate_mode_and_options(model, joint_coordinates_type)     # one choice for this instance
-    if joint_coordinates_type == "maximal":
-        path = _bind_position_path(model, rigid_optimizer, particle_optimizer)
+    _validate_optimizer_slots(rigid_optimizer, particle_optimizer)  # base class and compatible roles
+    if solver integrates bodies and rigid_optimizer is None:
+        rigid_optimizer = NeDORigid()                            # packaged default
+    if rigid_optimizer declares reduced coordinates:
+        _validate_reduced_model(model, particle_optimizer)       # rigid-only, supported layouts and device
+        path = _bind_acceleration_path(model, rigid_optimizer)
     else:
-        path = _bind_acceleration_path(model, reduced_optimizer)  # generalized network only
+        if model has particles and particle_optimizer is None:
+            particle_optimizer = NeDODeformable()
+        path = _bind_position_path(model, rigid_optimizer, particle_optimizer)
     for optimizer in path.optimizers:
         optimizer.bind(self)                                     # local state and caches
 
@@ -150,8 +167,11 @@ The acceleration path keeps the native integration and search semantics.
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
 | Solver scope | closed | Anka, 2026-12-21, chat. One mode per instance. Defer coupling. | Standalone replays. |
-| Optimizer argument | API decision | Separate `reduced_optimizer` keyword or share `rigid_optimizer` between both modes. | Constructor compatibility. |
+| Optimizer argument | closed | Anka, 2026-12-21, chat. The supplied `rigid_optimizer` determines the formulation. | Constructor compatibility. |
+| Custom optimizers | Design decision | Allow legacy slot defaults for undeclared optimizers or require an explicit formulation on every custom class. | Existing custom optimizer replay. |
 
 ## 1.8 Open questions for the reviewer
 
-1. Should both rigid modes use the existing `rigid_optimizer` keyword?
+1. Should custom optimizers without a formulation declaration keep their original slot behavior?
+
+Closed in review (2026-12-21). Anka chose one rigid optimizer argument with automatic formulation selection.

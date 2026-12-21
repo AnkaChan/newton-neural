@@ -4,7 +4,7 @@
 
 Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate interactions to Newton.
 
-- One public `SolverNeDO` selects `joint_coordinates_type="maximal"` (default) or `"reduced"` at construction.
+- One public `SolverNeDO` infers the rigid formulation from `rigid_optimizer` at construction. Omission selects the packaged maximal optimizer when rigid motion is needed.
 - Preserve the existing objectives, checkpoints and optimizer lifecycle. Keep the existing maximal body and particle force pass.
 - Defer all work on interactions between solver instances. No coupling API, retry policy or coupling benchmarks are required for this rebuild.
 
@@ -12,8 +12,12 @@ Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate i
 
 | ID | Decision | Status |
 | --- | --- | --- |
-| S1 | One `SolverNeDO`, two string modes | agreed |
-| S4 | Separate reduced optimizer keyword or reuse `rigid_optimizer` | pending |
+| S1 | One `SolverNeDO` with a single rigid formulation per instance | agreed |
+| S4 | Both formulations use `rigid_optimizer`. Remove the separate coordinate selector. | agreed |
+| S6 | How to handle existing custom optimizers with no formulation declaration | pending |
+
+2026-12-21, Anka, chat. “传入什么optimizer就用什么formulation啊” closes S4.
+This supersedes the `joint_coordinates_type` keyword and the proposed `reduced_optimizer` argument.
 
 ## Deferred research
 

@@ -15,14 +15,16 @@ Establish replay tolerances and warm timing on the original configurations. No t
 ## 2. Build the public entry point and the two private paths
 
 Implement one class under `newton_neural/_src/solvers`. Export it through `newton_neural/nedo.py`.
-Select the numerical path at construction. Keep backend imports lazy.
+Infer the numerical path from `rigid_optimizer` before binding. Keep backend imports lazy.
 Share validation, optimizer lifecycle, state notifications, reset and diagnostics.
 Keep position residual evaluation and native acceleration evaluation in separate private modules.
 Adapt the generalized joint network to `NeuralDynamicsOptimizer` using its original feature packing, scales and history.
 Preserve direct updates, search and inference restrictions of the reduced reference (`solver_nedo_reduced.py:117-142, 303-357`).
 Retain maximal rigid and deformable updates from the same force pass (`solver_nedo.py:576-611`).
 
-**Exit when** default and explicit maximal calls agree, both paths reproduce their own traces, and incompatible mode choices produce clear errors.
+**Exit when** default and explicit maximal calls agree and the generalized reduced optimizer selects the native acceleration path on its own.
+Verify that a particle-only scene loads no rigid weights. Reject a particle optimizer in the rigid slot.
+Check that a reduced scene with unsupported particles fails clearly. Both paths must reproduce their reference traces.
 Check the constructor, masks, reset, model refresh, control, observables and contact export for each path.
 
 ## 3. Check independent state and history
