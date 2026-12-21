@@ -2,26 +2,25 @@
 
 ## Current scope, 2026-12-21
 
-Anka paused the mixed-joint design in chat. “目前NeDO就支持binary 选择maximal/reduced，他们的耦合就用newton的官方coupled solver吧”
+Anka, chat. “先不考虑coupling” supersedes the earlier plan to delegate interactions to Newton.
 
-- Keep one public `SolverNeDO`. Choose `joint_coordinates_type="maximal"` (default) or `"reduced"` once per solver instance.
-- Preserve the existing objectives, checkpoints, generalized reduced optimizer and `NeuralDynamicsOptimizer` interface.
-- Delegate coupling between instances to Newton's experimental coupled-solver framework (`solvers/coupled/__init__.py:9-21`).
-  The base class steps entries independently and reconciles state (`solvers/coupled/solver_coupled.py:465-481`).
-  Two maximal entries ran with different settings on CPU. Reduced coupling remains unverified. See the [experiment](inputs/coupling.md).
-- Pause per-joint maps and arrays, mixed trees, custom reaction transfer and the internal exchange schedule. No new implementation work in this round.
+- One public `SolverNeDO` selects `joint_coordinates_type="maximal"` (default) or `"reduced"` at construction.
+- Preserve the existing objectives, checkpoints and optimizer lifecycle. Keep the existing maximal body and particle force pass.
+- Defer all work on interactions between solver instances. No coupling API, retry policy or coupling benchmarks are required for this rebuild.
 
 ## Active review
 
 | ID | Decision | Status |
 | --- | --- | --- |
-| S1 | One `SolverNeDO`, two string modes, Newton owns coupling | agreed |
-| S2 | Implement `SolverBase` and `CouplingInterface` on the public class | agreed in chat, 2026-12-21 |
-| S3 | Restore NeDO history from the physical step start on each coupled retry | proposed |
+| S1 | One `SolverNeDO`, two string modes | agreed |
 | S4 | Separate reduced optimizer keyword or reuse `rigid_optimizer` | pending |
-| S5 | Validate ADMM first, assess proxy support separately | proposed |
 
-Review [section 1.6](refactor.md#16-pseudo-code) for restart handling.
+## Deferred research
+
+Anka suggested “per-iter coupling” as a possible direction. Revisit exchange between individual optimizer iterations in a separate design.
+No algorithm, schedule or interface has been selected. Keep the [CPU experiment](inputs/coupling.md) as evidence for that discussion.
+The [earlier Newton coupling proposal](https://github.com/AnkaChan/newton-neural/blob/12cb935/notes/nedo-rebuild/refactor.md) and its S2, S3 and S5 questions are paused.
+
 The following log records the [archived per-joint design](https://github.com/AnkaChan/newton-neural/blob/35b437d/notes/nedo-rebuild/refactor.md).
 The current scope above supersedes its per-joint decisions.
 

@@ -1,6 +1,6 @@
 # A body shared by maximal and reduced joints
 
-> **Paused design.** The current scope selects one rigid mode per SolverNeDO instance and delegates coupling to Newton. See the [decision log](../decisions.md). The mixed-joint design below is retained for reference.
+> **Paused design.** The current scope selects one rigid mode per SolverNeDO instance and defers coupling. See the [decision log](../decisions.md). The mixed-joint design below is retained for reference.
 
 Round 2 Q3 chose a moving base with returned reactions. Anka confirmed the incoming tree joint rule for bodies with multiple incident joints (2026-12-21, chat).
 The original Newton articulation and body IDs stay intact. The solver builds a separate map of independent coordinates.

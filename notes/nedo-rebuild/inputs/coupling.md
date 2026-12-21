@@ -1,5 +1,7 @@
 # Two NeDO instances in Newton 1.8.0
 
+> Archived experiment. Coupling is outside the [current rebuild](../plan.md).
+
 These are CPU observations on the current maximal path at `a0099d8`.
 No reduced, GPU or proxy coupling result is claimed.
 
