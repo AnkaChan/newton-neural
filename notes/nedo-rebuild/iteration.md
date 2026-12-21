@@ -4,21 +4,20 @@ Review proposal for the [solver design](refactor.md). Source revisions are liste
 
 ## 2.1 What one iteration does
 
-Keep one public `SolverNeDO(SolverVBD)`. Let VBD schedule position iterations.
-Let the MJWarp callback run the reduced iterations before native integration.
-Both use the same optimizer contract. Each solve advances the state exactly once per time step.
+Rigid coordinates and particle participation are independent. If the scene has active particles,
+run their force evaluation, proposal, application and commit on every iteration.
+For N iterations, each active optimizer proposes N updates. A reduced line search can evaluate
+several trials without adding particle iterations or committing history for a trial.
 
-| Stage | Maximal and deformable | Generalized reduced |
+| Active rigid optimizer | Particle optimizer absent | Particle optimizer active |
 | --- | --- | --- |
-| Start the step | VBD predicts poses and positions and schedules detection. | MJWarp evaluates forward dynamics and initializes acceleration. |
-| Evaluate | Compute body and particle forces once at the same iterate. | Evaluate the acceleration residual at the current `qacc`. |
-| Propose | Obtain every active proposal before moving a body or particle. | Obtain one `Δqacc` for all participating worlds and trees. |
-| Apply | Filter updates. Apply the body change, then the particle change, with the original truncation rules. | Apply directly or search along the direction. Roll back rejected worlds. |
-| Record | Each optimizer receives its own applied change. | Commit the realized acceleration change and reset rejected histories. |
-| Finish the step | VBD exports requested forces and finalizes velocities. | MJWarp integrates once using the final acceleration. |
+| None | No learned updates | Particle updates |
+| Maximal | Body pose updates | Body pose and particle updates from one force pass |
+| Reduced | Generalized acceleration updates | Generalized acceleration and particle updates in each round |
 
-The position sequence follows `solvers/vbd/solver_vbd.py:2974-3004, 3036-3048` and `solver_nedo.py:549-669`.
-The reduced sequence follows `solver_nedo_reduced.py:218-230, 277-289, 303-357`.
+The last cell is a rebuild requirement. The reduced reference rejects particle models
+(`solver_nedo_reduced.py:117-120`). Its rigid-only restriction must stay local to the backend.
+The exchange of contact and attachment forces in this cell is open.
 
 ## 2.2 What the solver shares
 
@@ -51,74 +50,79 @@ The position inputs use the negative gradient (`nedo/optimizer.py:36-54`).
 The reduced residual uses the positive gradient (`solver_nedo_reduced.py:43-46`).
 Keep both conventions. A shared sign conversion would change trained inputs.
 
-## 2.4 Proposed execution inside SolverNeDO
+## 2.4 One logical loop in SolverNeDO
 
-VBD calls the first two methods in order on every iteration, including particle-only scenes.
-The reduced callback calls the third method once per step. The pseudocode shows the unfused calculation.
-All three methods belong to the same solver. The two schedules never run together.
+This proposal shows the execution order. Each active optimizer initializes once.
+The particle branch depends only on particle participation. Keep VBD detection and attachment
+updates at their original points (`solvers/vbd/solver_vbd.py:2974-3019`).
 
 ```
-_solve_rigid_body_iteration(...):                       # solver_nedo.py:568-611
-    first = self._first_iteration
-    if first:
-        self._begin_iterations(...)                     # initialize active optimizers once
-        self._first_iteration = False
-    self._evaluate_forces(...)                          # one shared force evaluation
-    if rigid_optimizer is active:
-        body_update = rigid_optimizer.iterate(data, clear_history=first)
-        filter_body_update(body_update)                 # stage valid dynamic rows
-    if particle_optimizer is active:
-        displacement = particle_optimizer.iterate(data, clear_history=first)
-        filter_particle_update(displacement)            # stage for the next VBD callback
-    if rigid_optimizer is active:
-        self._apply_rigid_body_update(...)              # apply, truncate and commit body change
-
-_solve_particle_iteration(...):                         # solver_nedo.py:645-669
-    if particle_optimizer is inactive:
-        return
-    save starting particle positions
-    add_particle_update(staged displacement)
-    self._penetration_free_truncation(...)              # write the accepted positions
-    particle_optimizer.commit(current positions - starting positions)
-    copy accepted positions to state_out
-
-_solve():                                               # solver_nedo_reduced.py:303-357
-    initialize acceleration from native warm start
-    rigid_optimizer.initialize(data)
-    self._objective()                                   # fill initial residual and cost
+_solve(...):
+    if maximal:
+        initialize body predictions
+    elif reduced:
+        initialize qacc from the native warm start
+    if particles:
+        initialize particle predictions, self-contact and truncation buffers
+    for optimizer in active optimizers:
+        optimizer.initialize(data)
+    if reduced:
+        self._objective()                               # initial acceleration residual
     for k in range(iterations):
-        save qacc before the update
-        delta = rigid_optimizer.iterate(data, clear_history=(k == 0))
-        if line_search:
-            preserve the original cost and gradient needed for acceptance and history
-            self._search(delta)                         # mask invalid trials as in the reference
-            self._objective()                           # evaluate trial cost
-            restore qacc for rejected worlds
-        else:
-            qacc += delta
-        rigid_optimizer.commit(qacc - saved qacc)
-        if line_search:
-            rigid_optimizer.reset(rejected worlds)
-        self._objective()                               # refresh reactions at the accepted state
+        refresh scheduled contacts
+        if maximal or particles:
+            self._evaluate_forces(...)                  # active position terms, shared contacts once
+        if rigid_optimizer is active:
+            rigid_update = rigid_optimizer.iterate(data, clear_history=(k == 0))
+        if particles:
+            displacement = particle_optimizer.iterate(data, clear_history=(k == 0))
+
+        if maximal:
+            filter and apply the body update with the original truncation rules
+            rigid_optimizer.commit(applied body change)
+        elif reduced:
+            save qacc before the update
+            apply rigid_update directly or search and roll back rejected worlds
+            rigid_optimizer.commit(qacc - saved qacc)
+            if line_search:
+                rigid_optimizer.reset(rejected worlds)
+        if particles:
+            filter, apply and truncate the staged displacement
+            particle_optimizer.commit(applied particle change)
+        update enabled attachment constraints
+        if reduced:
+            self._objective()                           # refresh reactions at the accepted state
 ```
 
-The position hooks already exist (`solver_nedo.py:549-669`). The proposal moves the reduced reference's
-`_solve` into `SolverNeDO` and calls the shared optimizer interface. Keep integration in the enclosing
-`_mujoco_warp_step` callback (`solver_nedo_reduced.py:218-230`).
-Fused inference must reproduce the same updates and histories without adding a second network evaluation.
+Position phases follow `solver_nedo.py:549-669`. The reduced steps follow
+`solver_nedo_reduced.py:277-289, 303-357`. Preserve the input residual before trial evaluations.
+Keep both proposals ahead of either state update. Finalize particles once and integrate reduced
+rigid state once after the loop (`solvers/vbd/solver_vbd.py:3036-3048`, `solver_nedo_reduced.py:218-230`).
+
+**Loop ownership.** Preserve `SolverVBD` inheritance. For a single physical loop in NeDO,
+reuse VBD phases and schedule them explicitly. Calling the full VBD step inside the loop
+would run its iteration budget again. In reduced mode invoke the loop from the MJWarp callback.
+Set up the particle phases independently and keep the native rigid integration from overwriting particle outputs.
+The existing VBD callbacks can also implement this order for maximal and cloth-only scenes.
+
+**Where particle forces depend on rigid state.** Inertia, elasticity and self-contact use particle data
+(`solver_nedo.py:727-795, 1024-1045`). Attachments and body contacts also read body poses and
+can produce reaction forces and torques (`solver_nedo.py:884-910, 931-966, 1010-1023`).
+Replace the current assumption that any rigid optimizer owns maximal force buffers.
+A reduced iteration changes acceleration. It does not automatically produce an updated contact pose.
+A shared loop alone does not specify how to transfer reactions.
 
 ## 2.5 Checks that distinguish correct schedules
 
-- **Rigid body touching cloth.** Force both optimizers to propose nonzero updates. Verify both saw the original contact geometry. A particle that reads the updated body sees a different physical problem.
-- **Cloth alone.** Run the first VBD hook even when no rigid optimizer exists. Verify one force pass and one particle proposal per iteration.
-- **Two reduced worlds.** Shorten a proposal in one world and reject the other. Check the first world's history against the realized acceleration change. Reset only the rejected world. Recompute constraint forces after rollback.
-- **Two iterations.** Compare inputs, proposals, applied changes, histories and the final state against the independent references. Count one finalization sequence or native integration per step.
+- **Cloth alone.** Run N particle proposals and commits without a rigid optimizer.
+- **Maximal body touching cloth.** Verify that both proposals see the same geometry and the shared contact force is evaluated once.
+- **Reduced mechanism and independent cloth.** Match two separate reference runs. Force rejection in one rigid world. Check that the particle update still commits once and its history survives.
+- **Reduced contact or attachment.** Verify which pose the cloth sees and where the reaction goes. Keep this case open until the interaction rule is selected.
+- **Every case.** Compare two iterations of inputs, proposals, realized changes and histories. Check final velocities and ensure each active state is finalized once.
 
 ## 2.6 Decision for review
 
-**A, recommended.** Share the optimizer contract and state views. Keep the two iteration schedules above.
-VBD remains responsible for mid-step detection and attachments. MJWarp integrates after the acceleration solve.
-
-**B.** Move proposal, application and commit into one `SolverNeDO` iteration method with explicit branches.
-VBD and MJWarp would both call it. The VBD integration must still preserve the particle callback and attachment ordering.
-This adds a shared control point and requires additional checks for phase order and duplicate writes.
+When cloth contacts a dynamic reduced body, should the cloth load act back on the mechanism in the same step?
+Two-way interaction requires a consistent body pose for contact evaluation and a generalized reaction in the rigid solve.
+One-way interaction uses prescribed body motion for the cloth and omits the reaction on the mechanism.
+Neither choice changes how often the particle optimizer runs. This concerns one solver instance only.

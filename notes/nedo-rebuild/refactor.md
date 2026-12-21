@@ -22,7 +22,7 @@ Keep each instance's history independent, even when weights match.
 | --- | --- | --- |
 | Public solver | Maximal inherits VBD (`solver_nedo.py:50`). Reduced wraps MuJoCo (`solver_nedo_reduced.py:74-81, 129-149`). | One `SolverNeDO(SolverVBD)`. Reuse the VBD step for maximal and deformable solves. Initialize reduced solves independently. |
 | Maximal | Bodies and particles read the same force pass (`solver_nedo.py:576-611`). | Retain rigid-only, deformable-only and joint rigid-deformable scenes on this path. |
-| Reduced | Native acceleration solve on CUDA with complete moving trees (`solver_nedo_reduced.py:117-142`, `reduced.py:264-284`). | Preserve that contract. Use only the generalized reduced network. |
+| Reduced | Native acceleration solve on CUDA with complete moving trees (`solver_nedo_reduced.py:117-142`, `reduced.py:264-284`). | Preserve that contract. Use only the generalized reduced network. Schedule particles independently. |
 | Optimizers | Two learned subclasses and a reduced container derived from `nn.Module` (`nedo/learned.py:46`, `reduced.py:209-216`). | Every solver-facing optimizer inherits `NeuralDynamicsOptimizer`. Adapt the existing shared network inside the reduced subclass. |
 | History | The position networks carry gradients and updates (`nedo/learned.py:226-239`). The reduced network keeps history by world and tree (`embodied.py:106-116, 139-152`). | Each optimizer owns its history. Each solver owns its predictor and physical warm start. |
 
@@ -87,8 +87,8 @@ Here `NeDOReduced` denotes the proposed solver-facing class for the generalized 
 The reference class currently inherits `nn.Module` (`reduced.py:209-216`).
 Check that each optimizer inherits `NeuralDynamicsOptimizer`. Reject unknown flag values and values incompatible with the argument before binding.
 
-The reduced reference rejects particles and assumes matching layouts across worlds
-(`solver_nedo_reduced.py:83-86, 119-120`). Check the model before binding.
+The reduced reference rejects particles (`solver_nedo_reduced.py:83-86, 119-120`). In the rebuild,
+scope its checks to the native rigid state. Run the independent particle phases for either rigid mode.
 Preserve the generalized network's joint masks, scale conventions and pooling
 (`joint_optimizer.py:40-61, 150-192, 233-279`).
 A per-tree history buffer does not require separate network weights for each mechanism.
@@ -181,17 +181,18 @@ __init__(model, ...):
         SolverBase.__init__(self, model)
         self._backend = SolverMuJoCo(model, ...)
         self._backend._mujoco_warp_step = self._mujoco_warp_step
-        prepare native acceleration buffers and work for self._solve
+        prepare native rigid buffers and work for the shared iteration schedule
     else:
         super().__init__(model, ...)  # SolverVBD
-        allocate buffers for active bodies and particles
-        prepare work for self._advance
+        prepare VBD work for self._advance
+    if particle_optimizer is active:
+        prepare particle buffers, detection and truncation for either rigid mode
     for optimizer in active optimizers:
         optimizer.bind(self)
 
 step(state_in, state_out, control, contacts, dt, *, observables=None):
     if self._backend is not None:
-        self._backend.step(state_in, state_out, control, contacts, dt, observables=observables)
+        self._backend.step(...)  # MJWarp callback runs reduced and active particle iterations
         return
     self._work.run(state_in, state_out, control, contacts, dt, observables)
 
@@ -207,14 +208,14 @@ Both proposals use the same force evaluation before either update is applied
 for refresh during construction (`solver_nedo.py:373-414`).
 
 **Reduced.** Initialize common Newton state directly, then construct the MuJoCo backend.
-This avoids VBD coloring requirements and VBD buffers
+This skips VBD rigid coloring and rigid buffers. Active particles still require VBD particle setup
 (`solvers/solver.py:592-646`, `solvers/vbd/solver_vbd.py:1593-1598`).
 The existing MJWarp callback evaluates forward dynamics, runs the generalized acceleration
 iterations and integrates once (`solver_nedo_reduced.py:129-149, 209-230, 303-357`).
 Preserve the reference stream and inference contexts, omitted from the pseudocode.
 
-Forward reduced `reset`, `notify_model_changed`, `observables`, `update_contacts` and
-`get_max_contact_count` to the backend (`solver_nedo_reduced.py:193-216`).
+Forward only the rigid parts of reset, model refresh, observables and contact handling to the backend.
+Keep particle state and outputs under NeDO control (`solver_nedo_reduced.py:193-216`).
 Route reduced collision scheduling away from VBD defaults that read VBD-only fields
 (`solvers/vbd/solver_vbd.py:5419-5441`). Guard inherited VBD-only operations such as
 `rebuild_bvh` and `collect_rigid_contact_forces` against access to uninitialized state
@@ -240,9 +241,9 @@ for each active optimizer (`solver_nedo.py:373-390`, `solver_nedo_reduced.py:213
 | Solver base | closed | Anka, 2026-12-21, chat. Inherit from `SolverVBD`. Initialize and step reduced solves independently. | Check both initialization paths and inherited methods. |
 | Builder attributes | closed | Anka, 2026-12-21, chat. Select the registration method from the optimizer class. | Inspect fields after finalization. |
 | Missing attributes | closed | Anka, 2026-12-21, chat. Use Newton defaults for missing optional fields. | Compare models built with and without registration. |
-| Iteration schedule | open | [Compare two native schedules with a shared iteration method](iteration.md#26-decision-for-review). | Trace two iterations per mode. |
+| Particle participation | closed | Run active particles in every iteration for either rigid mode. | Check reduced rejection with cloth. |
 | MuJoCo options | deferred | Group native keywords or expose them individually. | Replay with a custom search limit. |
 
 ## 1.8 Open questions for the reviewer
 
-1. Should VBD and MJWarp keep their own iteration schedules and share the optimizer contract, or call one common iteration method in `SolverNeDO`?
+1. Should cloth loads act back on a reduced body during the same step? See [the iteration design](iteration.md#26-decision-for-review).

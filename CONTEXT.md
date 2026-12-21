@@ -19,7 +19,7 @@ The solver's per-step view of the inputs to its optimizers. Each solver instance
 The change the solver actually made after any filtering, truncation or search. The optimizer receives it through `commit(applied)`. For reduced coordinates it is the realized change in generalized acceleration.
 
 **Rigid coordinate mode**:
-The choice of maximal or reduced coordinates for all rigid dynamics in one solver instance.
+The choice of maximal or reduced coordinates for all rigid dynamics in one solver instance. Active particles advance on every iteration in either mode.
 
 **Optimizer formulation**:
 The `formulation` class attribute tells SolverNeDO which calculation an optimizer supports. A custom optimizer can declare it or inherit it.

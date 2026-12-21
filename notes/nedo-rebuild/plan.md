@@ -26,7 +26,7 @@ For optional builder registration, accept the rigid optimizer class and call the
 Keep the one-argument VBD default. Defer network construction to the caller or solver setup.
 Read and validate the optimizer class attribute `formulation` before binding. Load MuJoCo only for reduced solves.
 Retain VBD initialization and step scheduling for maximal and particle solves. Keep NeDO force and update overrides.
-For reduced solves, initialize common Newton state directly and create only the MuJoCo backend.
+For reduced rigid motion, initialize common Newton state and the MuJoCo backend. Prepare active particle state in either rigid mode.
 Route reset, model refresh, observables and contact export through the active implementation.
 Guard inherited methods that read VBD-only state. Share validation and the optimizer lifecycle.
 Extend `NeDOStateData` with optional reduced views. Retain the scalar step size and existing body and particle fields.
@@ -49,14 +49,15 @@ Verify that subclasses inherit the flag. In each argument, test a custom optimiz
 Require construction to fail before backend allocation or binding for missing, unknown or incompatible flags.
 Verify that omitting an optimizer argument still selects the expected default when needed.
 Verify that a particle-only scene loads no rigid weights. Reject a particle optimizer in the rigid slot.
-Check that a reduced scene with unsupported particles fails clearly. Both paths must reproduce their reference traces.
+Run independent cloth alongside a reduced mechanism and compare both trajectories against their separate references.
+Count one particle proposal and commit per iteration even during reduced search and rollback. Test contact and attachment exchange separately.
 Verify unused fields are empty and both optimizer calls receive the same instance-local data object.
 Test a free joint where position and velocity widths differ. Compare the native position order, residual sign and time step with the reference.
 Compare reduced proposals, realized changes, log scales and next-iteration histories against the reference for each supported scale convention.
 Test a shortened step, a rounded zero change, an invalid scale and a batch with both accepted and rejected worlds.
 Verify that search preserves the original residual for history and resets only rejected worlds.
 Compare VBD phase order and contact export against the original maximal and particle solvers.
-Construct a reduced solver on a supported uncolored rigid model. Check that it never runs VBD initialization or stepping.
+Construct a reduced solver on a supported uncolored rigid model. Check that it skips VBD rigid initialization and stepping.
 Exercise collision schedule queries, reset, model refresh, control, observables and contact export on both paths.
 Verify that unsupported VBD-only operations in reduced mode give a clear error.
 
