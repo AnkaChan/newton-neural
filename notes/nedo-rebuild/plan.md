@@ -31,6 +31,11 @@ derived from `NeuralDynamicsOptimizer` that record inputs and return known updat
   Check that custom optimizers work in both roles without extra class attributes.
   Reject an object outside the base class for an active argument (`test_nedo.py:850-851`).
   Check defaults with optional attributes omitted. Load no unused weights.
+- Keep `SolverVBD` inheritance. Replace the `super().step` call in `_advance`
+  with [NeDO's own schedule](iteration.md#step-order). Remove the two solve hook
+  overrides. Keep private Newton imports and version checks in `vbd_access.py`.
+  Update its method list, attachment fields and kernel imports for the calls NeDO
+  now makes directly (`nedo/vbd_access.py:20-52, 74-87, 142-150`).
 - Build the [shared iteration](refactor.md#16-pseudo-code) with one `NeDOStateData`
   per solver. Reuse the force kernels and trained optimizers. Preserve state views,
   sign conventions, normalization, filters and truncation.
@@ -42,11 +47,20 @@ derived from `NeuralDynamicsOptimizer` that record inputs and return known updat
 
 | Case | What must match the reference |
 | --- | --- |
+| Step order | Detection before and after prediction when due, per-round detection when due, attachment duals after both writes, contact export before finalization |
 | Rigid chain | Forces, torques, proposed and applied pose changes, transported history |
 | Cloth alone | Particle forces, displacements and history in every round, no rigid weights |
 | Contact and attachment | Same geometry for both proposals, equal and opposite reactions, correct moments and attachment updates |
 | All scenes | Final poses, positions, velocities, requested contact output and collision schedule |
 | Two instances | Interleaved steps match standalone replays, including masked reset and model refresh |
+
+Trace zero, one and several rounds. Fail the test if `SolverVBD.step` or either
+inherited solve hook runs. Verify one force pass per round even when detection
+is skipped. Test both caller-supplied contacts and a solver-owned pipeline.
+Check that the two commits see both applied changes and each receives its own
+buffer. Compare the [commit timing probe](iteration.md#check-of-commit-timing)
+with the rebuilt loop. Check the Newton version error for missing private names
+(`test_nedo.py:866-871`).
 
 Compare the first differing intermediate value before comparing trajectories.
 Keep existing joint, self-contact and external rigid tests
@@ -57,8 +71,8 @@ Keep existing joint, self-contact and external rigid tests
 Run the CPU suite and compare eager and captured GPU execution after warm-up.
 Check allocations during replay, reset behavior, compile time, step time and memory.
 Confirm that the checkpoint hashes still match. Document the expected update shape
-for each optimizer argument. Submit the code separately against `ankac/nedo-solver`
-after design review.
+for each optimizer argument and the particle positions visible during rigid
+`commit`. Submit the code separately against `ankac/nedo-solver` after design review.
 
 ## Future plan
 

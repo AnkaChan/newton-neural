@@ -12,7 +12,7 @@ Use maximal coordinates for every rigid body. Run the particle optimizer every r
 when particles are present, including in scenes with no rigid bodies.
 
 Keep the trained objectives, features, weights and history conventions.
-The solver computes forces, applies changes and reports what moved.
+The solver controls the iteration loop, computes forces, applies changes and reports what moved.
 Each optimizer knows how to use that information with its own network.
 See [ADR 0001](../../docs/adr/0001-preserve-nedo-objectives.md).
 
@@ -23,9 +23,9 @@ Use it as a numerical reference for a fresh implementation of the iteration.
 
 | Component | Today | Rebuild |
 | --- | --- | --- |
-| Step | `_advance` calls the inherited step (`solver_nedo.py:357-371`). | Keep the Newton loop, collision schedule and finalization. |
-| Proposals | The rigid hook evaluates forces and calls both optimizers (`solver_nedo.py:568-611`). | Give one private method, `_propose_updates`, responsibility for both proposals. Call it even for cloth alone. |
-| Application | Two hooks update poses and particles in order (`solver_nedo.py:613-669`). | Each hook consumes one staged update and commits its result. |
+| Step | `_advance` calls the inherited step (`solver_nedo.py:357-371`). | Let `SolverNeDO._advance` run the loop and call the existing phase methods directly. |
+| Proposals | The rigid hook evaluates forces and calls both optimizers (`solver_nedo.py:568-611`). | Call `_evaluate_forces` and `_propose_updates` directly in every round, including cloth alone. |
+| Application | Two hooks update poses and particles in order (`solver_nedo.py:613-669`). | Apply both staged updates in reference order, then commit both applied changes. |
 | Custom optimizers | Binding checks the base class (`solver_nedo.py:314-328`). | Keep the base class check. The constructor argument determines the role. |
 
 ## 1.3 Argument list
@@ -99,60 +99,69 @@ Keep masked reset and rebind after model changes (`solver_nedo.py:373-414`).
 
 ## 1.6 Pseudo code
 
-The loop below shows the relevant phases of the inherited step
-(`solvers/vbd/solver_vbd.py:2974-3019, 3036-3048`). Keep Newton's other phases in place.
+Keep `SolverNeDO(SolverVBD)` and the public `step` entry through `_work.run`
+(`solver_nedo.py:331-371`). Replace the call to `super().step` with the loop below.
+NeDO calls the relevant Newton methods directly. Neither VBD solve hook runs.
 
 ```text
-SolverVBD.step
-    initialize bodies, particles and attachments
-    run scheduled detection after initialization
+SolverNeDO._advance
+    resolve contacts, validate observables and apply module options
+    consume the rigid history flag and resolve collision schedules
+    validate truncation schedules and run pre-initialization detection
+    resolve control and initialize bodies, particles and attachments
+    run scheduled post-initialization detection
     for each iteration
-        run scheduled collision detection
-        _solve_rigid_body_iteration          # always entered, including cloth alone
-        _solve_particle_iteration
+        run scheduled rigid and particle self-contact detection
+        if first iteration
+            _begin_iterations                 # initialize each active optimizer once
+        _evaluate_forces                      # one pass for both sides
+        _propose_updates(first)               # no position writes
+        _apply_updates                        # body first, then particles
+        _commit_updates                       # actual changes after truncation
         if particle-body attachments exist
-            update attachment duals
+            update_duals_particle_body_attachments
     if contact forces were requested
-        export forces at the final positions
-    finalize body and particle state
+        _export_contact_forces                # final positions, before finalization
+    _snapshot_rigid_contact_history
+    _finalize_rigid_bodies                    # also updates particle predictor scales
+    _finalize_particles
 ```
 
-The first hook starts the shared work (`solver_nedo.py:549-611`).
-The solver filters inactive and nonfinite rows while staging each result.
+Preserve Newton's setup, detection and output order
+(`solvers/vbd/solver_vbd.py:2937-2960, 2974-3020, 3037-3048`).
+Use NeDO's existing initialization and finalization overrides
+(`solver_nedo.py:440-548, 671-715`). Keep the current rejection of tendons
+(`solver_nedo.py:181-184`). See the [phase details](iteration.md#step-order).
+
+The three proposed private methods separate the work in `solver_nedo.py:568-669`.
+Use the round index for `first`. Preserve the existing filtering and truncation rules.
 
 ```text
-_solve_rigid_body_iteration
-    if first iteration
-        _begin_iterations                   # initialize each active optimizer once
-    _propose_updates
-    if NeDO integrates bodies
-        _apply_rigid_body_update            # apply, truncate if enabled and commit
-
-_propose_updates
-    _evaluate_forces                        # one pass at the current positions
+_propose_updates(first)
     if rigid optimizer is active
         rigid_optimizer.iterate(data, first)
         filter and store the body update
     if particle optimizer is active
         particle_optimizer.iterate(data, first)
         filter and store the particle update
+
+_apply_updates
+    if rigid optimizer is active
+        apply the body update and retain the change after optional truncation
+    if particle optimizer is active
+        apply the particle update through truncation and retain the displacement
+
+_commit_updates
+    if rigid optimizer is active
+        rigid_optimizer.commit(applied_body)
+    if particle optimizer is active
+        particle_optimizer.commit(applied_particle)
 ```
 
-The second hook consumes the stored particle update (`solver_nedo.py:645-669`).
-
-```text
-_solve_particle_iteration
-    if particles are absent
-        return
-    save the current particle positions
-    apply the stored displacement through particle truncation
-    particle_optimizer.commit(applied)      # difference from the saved positions
-    write the particle positions to state_out
-```
-
-Only `_propose_updates` is a new method. The `first` argument is true on the
-first round of each step. Each optimizer handles that flag as trained.
-Apply updates directly with the existing safety filters and truncation. No line search.
+Keep the applied changes in separate solver buffers until both commits finish.
+Copy the resulting particle positions to `state_out` after the particle commit.
+With zero rounds, skip optimizer initialization and all three methods.
+Run the normal step setup and finalization. No line search.
 
 ## 1.7 Forks
 
@@ -161,9 +170,8 @@ Apply updates directly with the existing safety filters and truncation. No line 
 | Scope | closed, S18 | Maximal bodies and deformable particles | Rigid chain, cloth and contact |
 | Optimizer role | closed, S20 | Use the constructor argument | Direct custom subclass in each role |
 | Schedule | closed, S14 and S17 | One proposal and commit per active optimizer per round | Count calls and compare histories |
-| Proposal ownership | proposed | One private method called by the first VBD hook | Trace the cloth-only case |
+| Loop ownership | closed, S19 B | NeDO schedules the phases and reuses VBD methods | Trace mixed and cloth-only scenes |
 
 ## 1.8 Open questions for the reviewer
 
-1. Should the first VBD hook call the shared proposal method even in particle-only scenes?
-   This keeps Newton's loop intact. See the [iteration example](iteration.md).
+1. Is this phase-one design ready for implementation? See the [verification plan](plan.md#3-check-a-complete-step).

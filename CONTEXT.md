@@ -5,7 +5,7 @@ The first rebuild advances maximal rigid bodies and deformable particles in one 
 ## Language
 
 **NeDO solver**:
-One SolverNeDO instance that runs every active optimizer once per iteration.
+SolverNeDO controls the iteration loop. It evaluates forces once per round and runs each active optimizer once.
 _Avoid_: Rigid solver, reduced solver, deformable solver when referring to parts of NeDO
 
 **Neural dynamics optimizer**:
@@ -16,7 +16,7 @@ _Avoid_: Solver, integrator
 The solver's per-step view of the inputs to its optimizers. Each solver instance fills only the fields needed for its active calculations.
 
 **Applied update**:
-The change the solver actually made after any filtering, truncation or rounding. The optimizer receives it through `commit(applied)`.
+The change the solver actually made after any filtering, truncation or rounding. After all active updates have been applied, each optimizer receives its own change through `commit(applied)`.
 
 **Optimizer role**:
 The argument `rigid_optimizer` selects the optimizer for body pose updates.

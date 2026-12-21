@@ -5,6 +5,7 @@
 Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase-one boundary (S18).
 
 - Rebuild one `SolverNeDO` for maximal rigid bodies and deformable particles. Keep the weights and objectives.
+- Let `SolverNeDO._advance` run the loop and call VBD methods directly.
 - Use one shared iteration count. Run every active optimizer once per round and commit the applied change. No line search.
 - Use the optimizer arguments to identify their roles. Use VBD registration and defaults in phase one.
 - Defer reduced stepping, MuJoCo attributes, reduced data fields and all interaction between rigid modes or separate solvers.
@@ -15,11 +16,15 @@ Anka, chat. “先把maximal加入吧，然后再考虑reduced” sets the phase
 | --- | --- | --- |
 | S18 | Maximal rigid bodies and deformable particles only | agreed |
 | S16 | B. Port required conversions into NeDO. Use MJWarp functions without a `SolverMuJoCo` instance. | agreed for later |
-| S19 | [Stage both proposals in one private method called by the first VBD hook](refactor.md#16-pseudo-code), including cloth alone. | proposed |
+| S19 | B. [NeDO owns the loop](refactor.md#16-pseudo-code). Evaluate forces, propose both updates, apply both and commit both. | agreed |
 | S20 | A. Omit `formulation` in phase one. Keep the existing base class check. | agreed |
 
 Anka, chat. S20 supersedes the flag requirements in S6, S7 and the S12 note for phase one.
 Revisit the flag when adding reduced dynamics.
+
+Anka, chat. “B” closes S19. Keep S10 inheritance and replace the first-hook
+proposal. NeDO schedules collisions, attachments and finalization. It calls
+individual VBD methods and skips the inherited step and both solve hooks.
 
 ## Earlier two-mode review
 
