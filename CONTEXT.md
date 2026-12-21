@@ -22,3 +22,6 @@ _Avoid_: Robot-specific optimizer
 
 **Objective**:
 The physical quantity a solver iteration seeks to minimize. The coordinate choice determines which variables can change, while the objective defines the residual used to propose that change.
+
+**Moving base**:
+A body whose motion supplies the boundary condition for one or more reduced branches. Each branch exerts a reaction force and moment on the base.

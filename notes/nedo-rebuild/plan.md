@@ -78,7 +78,7 @@ Verify that a reduced scene with multiple trees uses the same weights and indepe
 
 ### 3. Prove load exchange across a mixed joint
 
-Test a reduced wrist on a maximal forearm before adding cloth.
+Test a reduced wrist on a maximal forearm before adding cloth. Then run the [branched interface checks](inputs/interface.md) with both choices for the incoming joint.
 Start with a prescribed forearm trajectory, then let its pose respond to the wrist reaction.
 The native binding requires complete trees (`reduced.py:264-284`).
 Prototype a reduced subtree that sees the moving base through its dynamics without a learned base update.

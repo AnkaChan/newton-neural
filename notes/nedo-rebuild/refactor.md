@@ -152,10 +152,13 @@ The generalized network reads the same joint masks, connectivity, normalization 
 Decode the checkpoint's scale convention once. Preserve direct updates or the configured search on reference scenes
 (`solver_nedo_reduced.py:319-357`). The optimizer encodes the realized change for its own history.
 
-**Mixed boundary proposal.** For a reduced wrist on a maximal forearm, supply the forearm motion as a boundary condition.
+**Moving base** (Anka, 2026-12-21, chat, round 2 Q3). For a reduced wrist on a maximal forearm, supply the forearm motion as a boundary condition.
 Include base motion in the reduced dynamics. Return the wrist subtree's reaction to the forearm, including inertial effects.
 Use consistent joint frames and center-of-mass twists (`sim/articulation.py:366-399`).
 Treat the forearm as a single independent body. Never let a second free-root update move it.
+For multiple branches, sum their reactions about the forearm center of mass. Count its own inertia once.
+If an incoming reduced joint determines the forearm pose, route maximal endpoint loads into the reduced equations.
+See [two interface examples and the reaction equations](inputs/interface.md).
 The existing complete-tree binding (`reduced.py:264-284`) makes this an engineering question that needs a prototype.
 
 **Mixed rigid contact** (Anka, 2026-12-21, chat, round 2 Q2).
@@ -225,13 +228,12 @@ The mixed schedule above assumes one proposal per active block per round. F4 is 
 | F2. Objectives | closed | Anka, 2026-12-21, chat. Preserve the existing objectives and networks. Adapt the wrapper without training. | Replay native traces. |
 | F3. Mixed rigid contacts | closed | Anka, 2026-12-21, chat. Use NeDO maximal and project the reduced force with Jᵀ. | Hand on box. |
 | F4. Exchange | Design choice | Exchange loads every iteration or between groups of native iterations. | Compare drift, contact work and time. |
-| F5. Moving base | Design choice | A prescribed moving boundary with returned reactions, or an explicit coupled mass formulation. | Accelerate the forearm with the wrist unactuated. |
+| F5. Moving base | closed | Anka, 2026-12-21, chat. Supply the maximal parent motion to the reduced subtree and return its reaction. | Accelerate the forearm with the wrist unactuated. |
 
 ## 1.8 Open questions for the reviewer
 
-1. F5. Should a reduced subtree take the maximal parent's motion as a boundary and return the reaction?
-2. F4. Should both sides exchange loads after each iteration or after a group of iterations?
+1. F4. Should both sides exchange loads after each iteration or after a group of iterations?
 
 Closed in round 1 (2026-12-21). Anka chose multiple objectives, construction-time selection, the generalized reduced optimizer and the division of work in section 1.5.
 
-Closed in round 2 (2026-12-21). Anka chose the keyword `joint_coordinates_type` and all three input forms. Unspecified joints default to maximal. NeDO maximal evaluates mixed rigid contacts.
+Closed in round 2 (2026-12-21). Anka chose the keyword `joint_coordinates_type` and all three input forms. Unspecified joints default to maximal. NeDO maximal evaluates mixed rigid contacts. A moving maximal parent receives the reduced subtree reaction.
