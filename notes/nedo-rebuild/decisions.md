@@ -22,7 +22,9 @@
 | D1b | Derive the new solver from `SolverBase` and share the iteration loop | Chapter 1.1 and 1.6 | pending |
 | D2 | Choose coordinates at solver construction for now | Chapter 1.3 | agreed |
 | D2b | Name the constructor argument `joint_coordinates_type` | Chapter 1.3 | agreed |
-| D2a | Input forms, joint indexing and default | Chapter 1.3, F1 | pending |
+| D2a | Accept a string, dictionary or array | Chapter 1.3, F1 | agreed |
+| D2c | Default for an omitted argument and missing dictionary entries | Chapter 1.3, F1a | pending |
+| D2d | Final joint indices and array encoding | Chapter 1.4 | pending |
 | D3 | Reduced forest, movable roots and maximal closures | Chapter 1.4 and 1.5 | pending |
 | D4 | Preserve multiple objectives and existing weights without retraining | Chapter 1.2, F2 | agreed |
 | D4a | Use only the generalized reduced optimizer for reduced joints | Chapter 1.3 | agreed |
@@ -41,11 +43,12 @@
 - 2026-12-21, Anka, chat, round 1 Q3. D4a excludes specialized reduced networks. The number of internal batches is independent of the number of weight sets.
 - 2026-12-21, Anka, chat, round 1 Q4. D4b assigns state, detection, residuals, coordinate transforms, acceptance, truncation and integration to the solver. Each optimizer constructs features, runs inference, proposes updates and maintains its history.
 
-- 2026-12-21, Anka, chat, round 2 Q1. D2b records “joint_coordinates_type”. Input forms and the default remain open.
+- 2026-12-21, Anka, chat, round 2 Q1. D2b records “joint_coordinates_type”.
+- 2026-12-21, Anka, chat, round 2 Q1. “A” closes D2a. Support strings, dictionaries and arrays.
 
 ## Design interview, round 2
 
-1. Decide how to express the coordinate choice at construction. This determines resolution and replication rules.
+1. Confirm the default and indexing rules for the three accepted input forms.
 2. Decide who computes a contact spanning both objectives. This determines the load exchange and collision filters.
 3. Decide how to represent a moving maximal parent in the reduced dynamics. This determines the reduced graph and the parent reaction.
 4. Decide when to exchange loads. This determines iteration budgets and the acceptance protocol.

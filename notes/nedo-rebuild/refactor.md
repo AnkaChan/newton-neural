@@ -46,16 +46,22 @@ SolverNeDO(
     particle_optimizer: NeuralDynamicsOptimizer | None = None,  # packaged deformable weights if needed
     rigid_optimizer: NeuralDynamicsOptimizer | None = None,     # packaged maximal weights for compatible layouts
     reduced_optimizer: NeuralDynamicsOptimizer | None = None,   # generalized reduced optimizer only (new)
-    joint_coordinates_type: str | Mapping[int, str] = "maximal",     # scalar or sparse final joint IDs (new)
+    joint_coordinates_type: str | Mapping[int, str] | np.ndarray = "maximal",  # proposed array type and default
     precision: Precision | str | None = None,               # tf32 on CUDA, fp32 on CPU
     compile: bool | None = None,                            # default on for CUDA
 )
 ```
 
-Anka chose the name `joint_coordinates_type` (2026-12-21, chat). Its input forms and default are proposals.
+Anka chose `joint_coordinates_type` with string, dictionary and array inputs (2026-12-21, chat).
+The default and array representation are proposals.
 The two new keywords sit with the rigid settings. Keep the existing step signature (`solver_nedo.py:331-340`).
-Use `joint_coordinates_type={0: "reduced", 1: "maximal", 2: "reduced"}` for the chain in the [review](inputs/solver-review.md).
-A scalar applies to all enabled joints. In a map, an omitted ID means maximal.
+For the three hinges in the [review](inputs/solver-review.md), the last two examples select the same coordinates.
+
+| Form | Example | Resolution |
+| --- | --- | --- |
+| String | `joint_coordinates_type="reduced"` | Apply to every enabled joint. |
+| Dictionary | `joint_coordinates_type={0: "reduced", 1: "maximal", 2: "reduced"}` | Select by joint ID. Omitted IDs use the proposed default. |
+| Array | `joint_coordinates_type=np.array(["reduced", "maximal", "reduced"])` | Entry j selects joint j. |
 The proposal uses finalized IDs. Different layouts across worlds may require separate batches.
 Copy and validate the selection once before allocating or capturing work.
 
@@ -74,12 +80,13 @@ The optimizer cannot select the physical coordinates.
 
 ## 1.4 Input types
 
-**Joint coordinate selection** (new). Use ordinary strings and a mapping.
+**Joint coordinate selection** (new). Resolve all three forms into the same mode table before binding.
 
 | Member | dtype, shape | Newton counterpart | Meaning |
 | --- | --- | --- | --- |
-| key | int, scalar | Joint index in `sim/model.py:1482-1494` | Final joint ID in [0, J). Reject a non-integer or out-of-range key. |
-| value | str, scalar | No solver mode in the joint type (`sim/enums.py:174-202`) | Exactly `"maximal"` or `"reduced"`. An unknown mode is an error. |
+| Dictionary key | int, scalar | Joint index in `sim/model.py:1482-1494` | Final joint ID in [0, J). Reject a non-integer or out-of-range key. |
+| Array | str [J] | Joint order in `sim/model.py:1482-1483` | Require one entry per joint including disabled joints. Reject other shapes. |
+| Mode | str, scalar | No solver mode in the joint type (`sim/enums.py:174-202`) | Exactly `"maximal"` or `"reduced"`. An unknown mode is an error. |
 
 Read type, enabled flag, parent, child and world (`sim/model.py:1482-1494, 1544-1545, 1562-1563`).
 Skip disabled edges. Reject an explicit reduced override on a disabled edge.
@@ -208,7 +215,8 @@ The mixed schedule above assumes one proposal per active block per round. F4 is 
 
 | Fork | Switch | Options | Ablation entry |
 | --- | --- | --- | --- |
-| F1. Selection | `joint_coordinates_type` | Scalar or sparse final IDs, or a dense array in model order. Construction time is settled. | Replicate a chain and change one replica. |
+| F1. Input forms | closed | Anka, 2026-12-21, chat. Accept a string, dictionary or array. | none |
+| F1a. Default | `joint_coordinates_type` | Use maximal or reduced for an omitted argument and missing dictionary entries. | Replicate a chain and change one replica. |
 | F2. Objectives | closed | Anka, 2026-12-21, chat. Preserve the existing objectives and networks. Adapt the wrapper without training. | Replay native traces. |
 | F3. Mixed contacts | Design choice | Use one position contact law on the boundary, or use native rigid contact rows where both endpoints are rigid. | Hand on box and hand on cloth. |
 | F4. Exchange | Design choice | Exchange loads every iteration or between groups of native iterations. | Compare drift, contact work and time. |
@@ -216,9 +224,11 @@ The mixed schedule above assumes one proposal per active block per round. F4 is 
 
 ## 1.8 Open questions for the reviewer
 
-1. F1. Should `joint_coordinates_type` accept a scalar, a sparse map and an array, with maximal as the default?
+1. F1a. Should an omitted argument and missing dictionary entries both default to maximal?
 2. F3. Should the position contact law own every contact that crosses objectives?
 3. F5. Should a reduced subtree take the maximal parent's motion as a boundary and return the reaction?
 4. F4. Should both sides exchange loads after each iteration or after a group of iterations?
 
 Closed in round 1 (2026-12-21). Anka chose multiple objectives, construction-time selection, the generalized reduced optimizer and the division of work in section 1.5.
+
+Closed in round 2 (2026-12-21). Anka chose the keyword `joint_coordinates_type` and all three input forms.
