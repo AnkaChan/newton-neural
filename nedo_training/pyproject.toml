@@ -16,4 +16,4 @@ libuipc = ["pyuipc==0.0.29"]
 test = ["pytest>=9.1"]
 
 [tool.setuptools.packages.find]
-include = ["leco*"]
+include = ["leco*", "nedo_placement"]
