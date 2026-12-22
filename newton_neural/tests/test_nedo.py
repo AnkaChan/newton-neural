@@ -927,6 +927,42 @@ def test_mimic_sliders(test: TestSolverNeDO, device: torch.device) -> None:
     torch.testing.assert_close(wp.to_torch(s1.body_q)[:, :3], changes[-1][0])
 
 
+def test_mimic_truncation(test: TestSolverNeDO, device: torch.device) -> None:
+    """The particle DAT pass can shorten the motion of a body again after mimic projection."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joints = []
+    for y in (-0.1, 0.1):
+        pose = wp.transform(wp.vec3(0.0, y, 0.0), wp.quat_identity())
+        link = builder.add_link(xform=pose)
+        builder.add_shape_box(link, hx=0.01, hy=0.01, hz=0.01)
+        joints.append(builder.add_joint_prismatic(-1, link, axis=newton.Axis.X, parent_xform=pose))
+    builder.add_articulation(joints)
+    builder.set_joint_mimic(joints[1], joints[0])
+    _add_cloth(builder, n=2)
+    builder.color()
+    model = builder.finalize(device=str(device))
+    update = torch.zeros(2, 6, device=device)
+    update[0, 0] = 0.1
+    rigid = _FixedUpdate(update)
+    solver = SolverNeDO(
+        model,
+        iterations=3,
+        rigid_optimizer=rigid,
+        particle_optimizer=_FixedUpdate(torch.zeros(model.particle_count, 3, device=device)),
+        rigid_soft_enable_dat=True,
+        collision_pipeline=newton.CollisionPipeline(model, soft_contact_gap=0.01),
+    )
+    with patch.object(vbd_access, "project_joint_mimics", wraps=vbd_access.project_joint_mimics) as project:
+        solver.step(model.state(), model.state(), None, None, 0.01)
+    test.assertEqual(project.call_count, solver.iterations)
+    for (_, before, _), (applied, after, _) in zip(rigid.proposals, rigid.commits, strict=True):
+        torch.testing.assert_close(applied[:, :3], after[:, :3] - before[:, :3], atol=1.0e-8, rtol=1.0e-5)
+    # The follower moved through projection. The DAT motion budget limited the 100 mm proposal.
+    first = rigid.commits[0][0][:, 0]
+    test.assertGreater(first[1].item(), 0.0)
+    test.assertLess(first.sum().item(), 0.1)
+
+
 def test_nonfinite_deployment(test: TestSolverNeDO, device: torch.device) -> None:
     """A nonfinite direction or log-scale change must fail the first deployed call."""
     model = _box_model(device, ground=False)
@@ -2157,6 +2193,7 @@ for _name, _function in (
     ("test_rotational_inertia_gradient", test_rotational_inertia_gradient),
     ("test_rotational_inertia_at_target", test_rotational_inertia_at_target),
     ("test_projected_translation", test_projected_translation),
+    ("test_mimic_truncation", test_mimic_truncation),
     ("test_mimic_sliders", test_mimic_sliders),
     ("test_nonfinite_deployment", test_nonfinite_deployment),
     ("test_shared_iteration", test_shared_iteration),
