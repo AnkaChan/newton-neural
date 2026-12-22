@@ -1109,6 +1109,11 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
 def test_missing_private_name_names_the_version(test: TestSolverNeDO, device: torch.device) -> None:
     """A member of ``SolverVBD`` that a Newton release dropped raises an error with the Newton version."""
     vbd_access.require_solver_methods()
+    with (
+        patch.object(newton.solvers.SolverVBD, "_mid_step_detection", None),
+        test.assertRaisesRegex(RuntimeError, f"Newton {newton.__version__} has no method _mid_step_detection"),
+    ):
+        SolverNeDO(_box_model(device))
     with test.assertRaisesRegex(RuntimeError, f"Newton {newton.__version__} has no attribute body_q_prev"):
         vbd_access.require_solver_attributes(object(), ("body_q_prev",))
 

@@ -90,7 +90,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self.checkpoint = Path(WEIGHTS / self.packaged_checkpoint if checkpoint is None else checkpoint)
         manifest, state = checkpoint_file.read(self.checkpoint)
         holder = NeuralDynamicsOptimizer.registered(str(manifest.get("model")))
-        # A class that derives from the holder, such as a trainable NeDO rigid, takes the weights of the holder.
+        # An optimizer subclass can load the checkpoint of its base class.
         if not isinstance(self, holder):
             raise ValueError(
                 f"{self.checkpoint} holds the weights of {holder.__name__}, and {type(self).__name__} was asked "

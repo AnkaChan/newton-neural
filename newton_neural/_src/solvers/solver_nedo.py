@@ -50,19 +50,17 @@ class SolverNeDO(SolverVBD):
     nothing back to the host and allocates nothing. A capture on the CPU raises an error, because it would record
     the Warp launches only.
 
-    The joints are the joints of ``SolverVBD`` and the distance joint (:attr:`newton.JointType.DISTANCE`), which
-    ``SolverVBD`` does not have: a spring of stiffness ``rigid_joint_linear_ke`` and a damper
-    ``rigid_joint_linear_kd`` on the distance of the two anchors beyond the range of the joint.
+    See :class:`newton.solvers.SolverVBD` for the shared parameters. Its constructor checks the color groups
+    of particles and internally integrated bodies, so call :meth:`newton.ModelBuilder.color` before finalizing
+    the model. NeDO evaluates all nodes together and does not iterate by color.
+
+    An explicit ``iterations=0`` skips the optimizers and leaves output particle positions untouched.
+    An omitted ``particle_self_contact_gap`` is zero. The self-contact margin sets the interaction distance.
+
+    For :attr:`newton.JointType.DISTANCE`, NeDO applies ``rigid_joint_linear_ke`` and ``rigid_joint_linear_kd``
+    to the anchor distance outside the joint limits.
 
     Args:
-        model: The model to step. It must be coloured (``ModelBuilder.color``), as for ``SolverVBD``.
-        iterations: Number of shared iterations per step. ``None`` reads ``model.vbd.max_solver_iterations``
-            and defaults to 10. An explicit zero skips the loop and leaves output particle positions untouched.
-        friction_epsilon: Slip speed below which friction is smoothed [m/s], for every contact kind.
-        dat_conservative_bound_relaxation: Scale in (0, 1) of the bound that Divide and Truncate puts on a
-            displacement.
-        integrate_with_external_rigid_solver: True: another solver moves the bodies, and NeDO moves the particles
-            only.
         initialization: Where the iterate starts in a step. ``"inertia-adaptive"``: at ``x + dt v + dt^2 s g``;
             the adaptive scale ``s`` in [0, 1] is the part of gravity that the node followed in the last step. A
             body also takes its external force and torque, and its ``s`` is 1 in the first step and after a reset.
@@ -77,38 +75,12 @@ class SolverNeDO(SolverVBD):
             NeDO rigid trained with.
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
-        particle_enable_self_contact: Detect and resolve contact between the triangles and edges of the particles.
         particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"bvh"`` for the
             default Newton triangle mesh BVH or ``"spatial_hashing"`` for the Triton grid from standalone NeDO
             on CUDA. This setting is fixed at construction. It has no effect on rigid or body-particle contacts.
-        particle_self_contact_margin: Distance at which a self-contact pair starts to interact [m]; the band ``r``
-            of that contact. ``None`` uses the default of ``SolverVBD``.
-        particle_self_contact_gap: Extra distance for detection only [m]; detection queries margin + gap. ``None``
-            is zero.
-        particle_vertex_contact_buffer_size: Vertex-triangle pairs kept per vertex; more pairs are dropped.
-        particle_edge_contact_buffer_size: Edge-edge pairs kept per edge; more pairs are dropped.
-        particle_edge_parallel_epsilon: Below this value two edges count as parallel in edge-edge contact.
-        particle_topological_contact_filter_threshold: Self-contact pairs closer than this number of mesh rings
-            are ignored.
-        particle_rest_shape_contact_exclusion_radius: Self-contact pairs closer than this in the rest shape are
-            ignored [m].
-        particle_external_vertex_contact_filtering_map: Vertex index to the triangles that never touch it.
-        particle_external_edge_contact_filtering_map: Edge index to the edges that never touch it.
         rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigid` with the weights of the
             package. NeDO rigid is an experiment: it may change drastically at any time, and its performance is
             not guaranteed.
-        rigid_joint_linear_ke: Penalty stiffness of the position constraints of joints [N/m]. ``None`` reads the
-            scene value on the model, else 1e5.
-        rigid_joint_angular_ke: The same for the rotation constraints of joints [N m/rad].
-        rigid_joint_linear_kd: Damping of the position constraints of joints [N s/m]. ``None`` reads the scene
-            value on the model, else 0.
-        rigid_joint_angular_kd: The same for the rotation constraints of joints [N m s/rad].
-        rigid_soft_enable_dat: Truncate the updates of bodies and particles so that a body does not pass through
-            cloth.
-        collision_pipeline: When given, the solver runs collision detection itself and :meth:`step` takes
-            ``contacts=None``.
-        collision_frequency: Per contact kind: detect again every n iterations.
-        collision_frequency_type: Per contact kind: at which point of the step detection runs.
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
             ``None`` is ``"tf32"``, which is ``"fp32"`` on the CPU.
         compile: Run the networks through ``torch.compile``. ``None`` is True on CUDA and False on the CPU.
@@ -163,12 +135,12 @@ class SolverNeDO(SolverVBD):
                 "particle_self_contact_detector must be 'bvh' or 'spatial_hashing', "
                 f"got {particle_self_contact_detector!r}"
             )
-        use_grid = (
+        use_hash_grid = (
             particle_enable_self_contact
             and particle_self_contact_detector == "spatial_hashing"
             and model.particle_count > 0
         )
-        if use_grid:
+        if use_hash_grid:
             if not model.device.is_cuda:
                 raise ValueError('particle_self_contact_detector="spatial_hashing" requires CUDA. Use "bvh" on CPU.')
             # SolverVBD builds a triangle BVH during setup, even when the grid will handle queries.
@@ -178,6 +150,7 @@ class SolverNeDO(SolverVBD):
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
             )
+        # Report incompatible private VBD methods with the Newton version before allocating solver buffers.
         vbd_access.require_solver_methods()
         self.initialization = initialization
         self.contact_penalty = contact_penalty
@@ -237,7 +210,7 @@ class SolverNeDO(SolverVBD):
 
         self._particle_self_contact_detector = particle_self_contact_detector
         self._grid_detector = None
-        if use_grid:
+        if use_hash_grid:
             self._grid_detector = GridDetector(
                 model,
                 self.trimesh_collision_info,

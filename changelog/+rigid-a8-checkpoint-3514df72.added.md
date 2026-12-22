@@ -1,1 +1,1 @@
-Support rigid training and checkpoint conversion at width 256. The packaged rigid network and default training width remain 192.
+Support loading and converting rigid NeDO checkpoints with a hidden width of 192 or 256. The packaged network uses width 192.
