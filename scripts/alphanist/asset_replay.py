@@ -24,7 +24,7 @@ class RecordedProblem:
     _refresh_constraints = SolverNeDOReduced._refresh_constraints
     _commit_direct = SolverNeDOReduced._commit_direct
 
-    def __init__(self, xml, capacity, worlds, network, device):
+    def __init__(self, xml, capacity, worlds, network, device, *, nnz=None):
         import mujoco
         import mujoco_warp as mjw
         from mujoco_warp._src import solver
@@ -46,15 +46,15 @@ class RecordedProblem:
             scale_by="embodiment",
             acceleration_scale=True,
         )
-        if mj.nv > 60:
+        if mj.nv > 60 or nnz is not None:
             mj.opt.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE
         self.mjw_model = mjw.put_model(mj)
         # MJWarp requires sparse storage above 60 DOFs. A full-width row is a valid CSR row.
         sparse = self.mjw_model.is_sparse
         d = self.mjw_data = mjw.make_data(
-            mj, nworld=worlds, nconmax=1, njmax=capacity, njmax_nnz=capacity * mj.nv if sparse else None
+            mj, nworld=worlds, nconmax=1, njmax=capacity, njmax_nnz=(nnz or capacity * mj.nv) if sparse else None
         )
-        if sparse:
+        if sparse and nnz is None:
             wp.to_torch(d.efc.J_rownnz).fill_(mj.nv)
             wp.to_torch(d.efc.J_rowadr)[:, :capacity] = (
                 torch.arange(capacity, device=wp.device_to_torch(device)) * mj.nv
@@ -131,6 +131,10 @@ class AssetPool:
             if not self.interactions or not set(self.interactions) < set(self.newton):
                 raise ValueError("The manifest must name a nonempty subset of Newton layouts for interactions")
             self.newton = sorted(set(self.newton) - set(self.interactions))
+        self.grids = sorted(self.manifest.get("grid_layouts", [])) if interaction_mix else []
+        if self.grids and not set(self.grids) < set(self.interactions):
+            raise ValueError("Linked layouts must be a subset of interactions")
+        self.other_interactions = sorted(set(self.interactions) - set(self.grids))
         self.worlds = worlds
         self.network = network
         self.device = device
@@ -158,6 +162,14 @@ class AssetPool:
         if within < 2:
             layouts = self.interactions
             ordinal = cycle * 6 + group * 2 + within
+            # Reserve two of six interaction slots for the linked-robot training sizes.
+            if self.grids:
+                if group == 0:
+                    layouts = self.grids
+                    ordinal = cycle * 2 + within
+                else:
+                    layouts = self.other_interactions
+                    ordinal = cycle * 4 + 2 * (group - 1) + within
         elif group < 2:
             layouts = self.newton
             ordinal = cycle * 2 + group

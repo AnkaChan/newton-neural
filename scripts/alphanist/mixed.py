@@ -74,6 +74,8 @@ class NativeWindow:
         # _start operates on whole batches. Preserve ongoing iterates and avoid re-rotating their history.
         acceleration = solver._acceleration.clone()
         history = optimizer.history.clone()
+        # The shadow owns the shuffled physical rows, including each world's current contacts.
+        optimizer.constraint_data = solver.mjw_data
         solver._start(optimizer)
         solver._acceleration.copy_(torch.where(starting[:, None], solver._acceleration, acceleration))
         optimizer.history.copy_(torch.where(starting[:, None, None, None], optimizer.history, history))

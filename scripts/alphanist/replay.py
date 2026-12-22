@@ -74,6 +74,7 @@ def replay_optimizer(args):
             width=args.latent_size,
             mlp_width=args.mlp_width,
             sender_decoder=args.sender_decoder,
+            hierarchy=args.hierarchy,
             acceleration_scale=args.acceleration_scale,
             scale_by=args.scale_scope,
             absolute_scale=args.absolute_scale,
@@ -159,6 +160,7 @@ parser.add_argument(
     default=None,
     help="Transform outgoing joint messages for G2 direction only",
 )
+parser.add_argument("--hierarchy", choices=("none", "local", "component", "unet"))
 parser.add_argument("--line-search", action="store_true", help="Search along each predicted NeDO direction")
 parser.add_argument("--fast-inference", action="store_true", help="Use fused G2 or plain inference")
 parser.add_argument("--embodied", choices=("plain", "inertia", "joint"))

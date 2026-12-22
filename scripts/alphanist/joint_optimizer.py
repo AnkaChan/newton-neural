@@ -5,6 +5,7 @@
 
 import math
 
+import articulation_graph as ag
 import torch
 import warp as wp
 from embodied import BatchedOptimizer
@@ -36,12 +37,15 @@ class SharedJointOptimizer(BatchedOptimizer):
         acceleration_scale=None,
         convert_g2=False,
         sender_decoder=None,
+        hierarchy=None,
     ):
         g2 = absolute_scale and previous_scale and scale_by == "embodiment"
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True) if checkpoint else None
+        if hierarchy is None:
+            hierarchy = saved.get("hierarchy", "none") if saved else "none"
         if acceleration_scale is None:
             # Fresh G2 runs train directly in acceleration units. Replay preserves checkpoint units.
-            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10, 11))
+            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10, 11, 12))
         if acceleration_scale and not g2:
             raise ValueError("Acceleration scales require G2 with feedback and per-articulation absolute scales")
         if convert_g2 and (not acceleration_scale or checkpoint is None):
@@ -50,7 +54,7 @@ class SharedJointOptimizer(BatchedOptimizer):
         legacy = convert_g2 or (saved is not None and saved.get("version") == 9)
         self.direct_log_feedback = acceleration_scale and not legacy
         if sender_decoder is None:
-            sender_decoder = saved is not None and saved.get("version") == 11
+            sender_decoder = saved is not None and saved.get("version") in (11, 12)
         if sender_decoder and not self.direct_log_feedback:
             raise ValueError("The sender decoder requires direct acceleration G2")
         if self.direct_log_feedback:
@@ -99,6 +103,10 @@ class SharedJointOptimizer(BatchedOptimizer):
             if sender_decoder:
                 # Allocate last to keep all shared tensors identical at initialization.
                 self.weights.sender_decoder = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width))
+            if hierarchy != "none":
+                if not sender_decoder:
+                    raise ValueError("An articulation graph requires the G2 sender")
+                self.weights.articulation = ag.ArticulationGraph(hierarchy, width)
         self.pending_resets = None
         self.frozen = None
         self.budgets = None
@@ -136,6 +144,8 @@ class SharedJointOptimizer(BatchedOptimizer):
             self.weights.metadata.update(version=9, scale_units="acceleration")
         if sender_decoder:
             self.weights.metadata.update(version=11, sender_decoder=True)
+        if hierarchy != "none":
+            self.weights.metadata.update(version=12, hierarchy=hierarchy, articulation_width=64)
         if saved is not None:
             expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
             if any(saved.get(k) != v for k, v in expected.items()):
@@ -154,6 +164,11 @@ class SharedJointOptimizer(BatchedOptimizer):
         batch = len(self.log)
         joints = [kind for e in self.embodiments for kind in e.joints]
         self.nodes = len(joints)
+        self.constraint_data = solver.mjw_data
+        self.sparse_rows = getattr(getattr(solver, "mjw_model", None), "is_sparse", False)
+        self.dof_owner = torch.tensor(
+            [i for i, e in enumerate(self.embodiments) for _ in range(e.nv)], device=device, dtype=torch.int32
+        )
         # Native DOF order defines both the input scatter and the output gather.
         slots = [6 * j + slot for j, kind in enumerate(joints) for slot in _SLOTS[kind]]
         self.slots = torch.tensor(slots, device=device)
@@ -190,6 +205,12 @@ class SharedJointOptimizer(BatchedOptimizer):
         offsets = self.nodes * torch.arange(batch, device=device)
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()
         self.inv_degree = self.target.bincount(minlength=batch * self.nodes).float().reciprocal()[:, None]
+
+    def initialize(self, qpos):
+        super().initialize(qpos)
+        if hasattr(self.weights, "articulation"):
+            graph = ag.adjacency(self.constraint_data, self.sparse_rows, self.dof_owner, len(self.embodiments))
+            self.articulation_graph = (ag.mean(graph), *ag.hierarchy(graph, self.weights.articulation.mode))
 
     def sample_budgets(self, seed):
         self.frozen = torch.zeros(len(self.log), dtype=torch.bool, device=self.log.device)
@@ -265,6 +286,12 @@ class SharedJointOptimizer(BatchedOptimizer):
             scale_hidden = self._sender_branch(encoded, encoded)
         else:
             scale_hidden = direction_hidden = net.trunk(features, self.source, self.target, self.inv_degree)
+        if hasattr(net, "articulation"):
+            joint = torch.cat((direction_hidden, scale_hidden), dim=-1).view(batch, self.nodes, -1)
+            pooled = self.pool.expand(batch, -1, -1).bmm(joint)
+            direction_delta, scale_delta = net.articulation(pooled, self.articulation_graph)
+            direction_hidden = direction_hidden + direction_delta.index_select(1, self.tree_ids).flatten(0, 1)
+            scale_hidden = scale_hidden + scale_delta.index_select(1, self.tree_ids).flatten(0, 1)
         direction = net.direction_head(direction_hidden).view(batch, -1).index_select(1, self.slots).tanh()
         nodes = scale_hidden.view(batch, self.nodes, -1)
         if self.scale_by == "embodiment":

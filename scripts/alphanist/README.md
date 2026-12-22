@@ -535,3 +535,32 @@ through the shared parameters.
 Pass a version 11 checkpoint to `--nedo-checkpoint` with the original joint model options to
 replay it. The loader detects the sender module from the checkpoint. Use the reference
 inference path for both arms. Fused G2 inference supports version 10 only.
+
+### Experimental cross-articulation ablation
+
+The matched v11 control uses the sender and no hierarchy. For v12 use the same direct joint G2
+training arguments with `--sender-decoder` and one of the following options.
+
+| Mode | Additional propagation |
+| --- | --- |
+| `--hierarchy local` | One weighted neighbor update per articulation |
+| `--hierarchy component` | Neighbor update and connected-component mean |
+| `--hierarchy unet` | Two matching and pooling stages, component mean, two skip-connected upsampling stages |
+
+All graph variants pool the direction and scale features separately within an articulation, concatenate them
+and project to 64 channels. Both branches receive residual updates. Isolated trees retain their G2 features.
+The graph uses assembled Jacobian rows, including candidate contacts. The weight between two trees sums
+the products of their Jacobian block norms times the native diagonal D over shared rows. This proxy stays
+fixed within an inference solve. The native objective still updates active rows every iteration. The mixed
+trainer rebuilds the graph on each shuffled batch of physical frames. Matching picks mutually strongest
+neighbors, breaking exact ties by index. Cluster slots are padded. This is a reference implementation
+for convergence studies and does not use fused inference.
+
+The training catalog includes only the 2, 4 and 8 robot linked layouts. Two of every ten supplemental
+windows use those layouts. Four use the other interaction layouts. The remaining four cover the other
+assets, hammer insertion and live synthetic scenes. The AlphaNIST batch contributes half the training worlds.
+Train and probe files share the same archive, but only names in the training manifest participate in sampling.
+The separate `evaluate_links.py` script replays 32 fresh 12-frame windows for each of 2, 4, 8, 16, 32 and 64
+robots. Its first 11 solves use 20 updates with carried history. The last solve is scored at multiple budgets.
+This measures one-step residual reduction on native-driven states. See the saved report for the individual
+ratios and nonfinite counts. The 16, 32 and 64 robot configurations test generalization across sizes.
