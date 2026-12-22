@@ -17,6 +17,7 @@ write them.
 from __future__ import annotations
 
 import copy
+import math
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -44,7 +45,7 @@ WEIGHTS = Path(__file__).parent / "weights"
 
 
 class LearnedOptimizer(NeuralDynamicsOptimizer):
-    """Base of :class:`NeDORigid` and :class:`NeDODeformable`.
+    """Base of :class:`NeDORigidMaximal` and :class:`NeDODeformable`.
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the file of the package.
@@ -151,11 +152,10 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self._deployed_call = forward
         self._checked = False
 
-    def _network(self) -> wp.array2d[float]:
-        """Run the deployed network on the node inputs ``_features``. Return a Warp view of its direction [N, V]
+    def _network(self, features: Tensor) -> wp.array2d[float]:
+        """Run the deployed network on the node inputs ``features``. Return a Warp view of its direction [N, V]
         and keep its new log step scale [G, S] in ``_new_log_scale`` with the view ``_wp_new_log_scale``."""
         graph = self.graph
-        features = self._features
         inputs = (
             features,
             graph.source,
@@ -189,9 +189,12 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         # the direction is in (-1, 1); the change of the log step scale is of order 1
         for value, expected in ((outputs[0], direction), (outputs[1] - old_log_scale, log_scale - old_log_scale)):
             if value.numel():
-                error = max(error, ((value - expected).abs().max() / expected.abs().max().clamp_min(1.0)).item())
+                current = ((value - expected).abs().max() / expected.abs().max().clamp_min(1.0)).item()
+                if not math.isfinite(current):
+                    raise RuntimeError(f"the deployed network error of {type(self).__name__} is not finite")
+                error = max(error, current)
         tolerance = TOLERANCES[self.precision]
-        if not error <= tolerance:  # fails on NaN as well
+        if error > tolerance:
             raise RuntimeError(
                 f"the deployed network of {type(self).__name__} differs from its eager call in IEEE float32 by "
                 f"{error:.3g} of its output, more than {tolerance:.3g}. The inputs are not finite, or the compiler "

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""``NeDORigid``: the learned optimizer of articulated rigid bodies.
+"""``NeDORigidMaximal``: the learned optimizer of articulated rigid bodies.
 
 One node per body, one edge per body-body joint. The inputs of a body are the current gradient and the (gradient,
 direction) pairs of the last ``history_window`` iterations, each a 6-vector (translation, rotation) in the body
@@ -61,7 +61,7 @@ def body_objects(model: newton.Model) -> np.ndarray:
     return compact.reshape(-1).astype(np.int64)
 
 
-class NeDORigid(LearnedOptimizer):
+class NeDORigidMaximal(LearnedOptimizer):
     """NeDO rigid: the optimizer of the bodies.
 
     .. experimental::
@@ -200,7 +200,7 @@ class NeDORigid(LearnedOptimizer):
             ],
             [self._wp_features],
         )
-        network_direction = self._network()
+        network_direction = self._network(self._features)
         self._launch(
             OK.evaluate_rigid_update,
             body_count,

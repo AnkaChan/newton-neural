@@ -31,7 +31,7 @@ from newton_neural._src.nedo.network import SOFT_CLIP, Graph
 from newton_neural._src.nedo.optimizer import NeDOStateData
 from newton_neural._src.nedo.rigid import body_objects
 from newton_neural.models import Precision
-from newton_neural.nedo import NeDODeformable, NeDONetwork, NeDORigid, NeuralDynamicsOptimizer, SolverNeDO
+from newton_neural.nedo import NeDODeformable, NeDONetwork, NeDORigidMaximal, NeuralDynamicsOptimizer, SolverNeDO
 from newton_neural.tests.fixtures import layered_cloth_model
 from newton_neural.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
@@ -229,11 +229,11 @@ class TestSolverNeDO(unittest.TestCase):
 def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.device) -> None:
     """The two files of the package load into their classes, with the networks of the trainings."""
     for name, digest in (
-        ("nedo_rigid.pt", "1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be"),
+        ("nedo_rigid.pt", "766e5fa603aeee1694c1cf5689e5b7ebd49c48bbf8ee415dde078e636710e53d"),
         ("nedo_deformable.pt", "996f533c008d34505de1a81e0e2b02581ab55c5fdf078156def78f7103ef2e2d"),
     ):
         test.assertEqual(hashlib.sha256((WEIGHTS / name).read_bytes()).hexdigest(), digest)
-    rigid, deformable = NeDORigid(), NeDODeformable()
+    rigid, deformable = NeDORigidMaximal(), NeDODeformable()
     test.assertEqual(
         rigid.network.settings(),
         {
@@ -270,13 +270,13 @@ def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.devi
     )
     test.assertEqual((rigid.scale_by, rigid.history_at_step_start), ("world", "carry"))
     test.assertEqual(deformable.metadata["initialization"], "inertia-velocity-only")
-    test.assertIs(NeuralDynamicsOptimizer.registered("NeDORigid"), NeDORigid)
+    test.assertIs(NeuralDynamicsOptimizer.registered("NeDORigidMaximal"), NeDORigidMaximal)
     test.assertIs(NeuralDynamicsOptimizer.registered("NeDODeformable"), NeDODeformable)
 
 
 def test_optimizer_options(test: TestNeDOCheckpoints, device: torch.device) -> None:
     """An optimizer with options and no checkpoint uses the file of the package; a wrong value raises."""
-    rigid = NeDORigid(scale_by="articulation", history_at_step_start="clear")
+    rigid = NeDORigidMaximal(scale_by="articulation", history_at_step_start="clear")
     test.assertEqual(
         (rigid.scale_by, rigid.history_at_step_start, rigid.checkpoint.name),
         ("articulation", "clear", "nedo_rigid.pt"),
@@ -284,21 +284,21 @@ def test_optimizer_options(test: TestNeDOCheckpoints, device: torch.device) -> N
     deformable = NeDODeformable()
     test.assertEqual((deformable.scale_by, deformable.history_at_step_start), ("object", "carry"))
     with test.assertRaisesRegex(ValueError, "scale_by"):
-        NeDORigid(scale_by="planet")
+        NeDORigidMaximal(scale_by="planet")
     with test.assertRaisesRegex(ValueError, "scale_by"):
         NeDODeformable(scale_by="articulation")
     with test.assertRaisesRegex(ValueError, "history_at_step_start"):
         NeDODeformable(history_at_step_start="sometimes")
     with test.assertRaisesRegex(ValueError, "holds the weights of NeDODeformable"):
-        NeDORigid(checkpoint=WEIGHTS / "nedo_deformable.pt")
+        NeDORigidMaximal(checkpoint=WEIGHTS / "nedo_deformable.pt")
 
     # A class that derives from the holder of a file loads the file; the holder stays the registered class.
-    class Derived(NeDORigid):
+    class Derived(NeDORigidMaximal):
         pass
 
     try:
         test.assertEqual(Derived().checkpoint.name, "nedo_rigid.pt")
-        test.assertIs(NeuralDynamicsOptimizer.registered("NeDORigid"), NeDORigid)
+        test.assertIs(NeuralDynamicsOptimizer.registered("NeDORigidMaximal"), NeDORigidMaximal)
         with test.assertRaisesRegex(ValueError, "holds the weights of NeDODeformable"):
             Derived(checkpoint=WEIGHTS / "nedo_deformable.pt")
     finally:
@@ -324,22 +324,24 @@ def test_unsupported_setting_raises(test: TestNeDOCheckpoints, device: torch.dev
                 NeDODeformable(checkpoint=path)
         manifest, state = checkpoint_file.read(WEIGHTS / "nedo_rigid.pt")
         checkpoint_file.write(
-            path, {"model": "NeDORigid", "settings": {**manifest["settings"], "input_size": 18}}, state
+            path, {"model": "NeDORigidMaximal", "settings": {**manifest["settings"], "input_size": 18}}, state
         )
         with test.assertRaisesRegex(ValueError, "input_size"):
-            NeDORigid(checkpoint=path)
+            NeDORigidMaximal(checkpoint=path)
         for key, value in (
             ("scale_carry_ratio", 0.5),
             ("initial_rotational_scale", 0.0),
             ("scale_size", 6),
             ("scale_response", "linear"),
         ):
-            checkpoint_file.write(path, {"model": "NeDORigid", "settings": {**manifest["settings"], key: value}}, state)
+            checkpoint_file.write(
+                path, {"model": "NeDORigidMaximal", "settings": {**manifest["settings"], key: value}}, state
+            )
             with test.assertRaisesRegex(ValueError, key):
-                NeDORigid(checkpoint=path)
+                NeDORigidMaximal(checkpoint=path)
         checkpoint_file.write(path, {"model": "SolverNeDO", "settings": manifest["settings"]}, state)
         with test.assertRaisesRegex(ValueError, "unknown NeuralDynamicsOptimizer"):
-            NeDORigid(checkpoint=path)
+            NeDORigidMaximal(checkpoint=path)
 
 
 def test_conversion_of_training_files(test: TestNeDOCheckpoints, device: torch.device) -> None:
@@ -392,8 +394,8 @@ def test_conversion_of_training_files(test: TestNeDOCheckpoints, device: torch.d
     with tempfile.TemporaryDirectory() as folder:
         folder = Path(folder)
         for case, kind, name, cls, config in (
-            ("rigid", "rigid", "nedo_rigid.pt", NeDORigid, {"config": rigid_config, "skipped": 3}),
-            ("later", "rigid", "nedo_rigid.pt", NeDORigid, {"config": later_config, "skipped": 3}),
+            ("rigid", "rigid", "nedo_rigid.pt", NeDORigidMaximal, {"config": rigid_config, "skipped": 3}),
+            ("later", "rigid", "nedo_rigid.pt", NeDORigidMaximal, {"config": later_config, "skipped": 3}),
             (
                 "deformable",
                 "deformable",
@@ -465,7 +467,7 @@ def test_rigid_network_parity(test: TestNeDONetwork, device: torch.device) -> No
         for k, v in ref.items()
         if k != "start"
     }
-    net = NeDORigid().network.to(device)
+    net = NeDORigidMaximal().network.to(device)
     world, body_object, kinematic = ref["world"], ref["object"], ref["kinematic"]
     graph = Graph(ref["pairs"], len(world), world, ~kinematic)  # one pair of step scales per world
     features = _rigid_features(
@@ -819,6 +821,130 @@ class _FixedUpdate(NeuralDynamicsOptimizer):
         self.commits.append((applied.clone(), self.data.body_q.clone(), self.data.particle_q.clone()))
 
 
+def _inertia_torque(rotation: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    count, device = len(rotation), rotation.device
+    zero = torch.zeros(count, 3, device=device)
+    mass = _view(torch.ones(count, device=device))
+    inertia = torch.diag(torch.tensor([0.001, 0.003, 0.0035], device=device)).expand(count, -1, -1)
+    torque = _view(zero, wp.vec3)
+    _launch(
+        K.evaluate_body_inertia_force,
+        count,
+        [
+            0.01,
+            _view(torch.cat((zero, rotation), dim=1), wp.transform),
+            _view(torch.cat((zero, target), dim=1), wp.transform),
+            mass,
+            mass,
+            _view(inertia, wp.mat33),
+            _view(zero, wp.vec3),
+        ],
+        [_view(zero, wp.vec3), torque],
+    )
+    return wp.to_torch(torque)
+
+
+def test_rotational_inertia_gradient(test: TestSolverNeDO, device: torch.device) -> None:
+    """Compare the world torque with the negative central difference of the rotation energy at identity."""
+    theta = np.array([0.15, 0.2, 0.0])
+    angle = np.linalg.norm(theta)
+    v = theta * (np.sin(angle / 2) / angle)
+    w = np.cos(angle / 2)
+    inertia = np.diag([0.001, 0.003, 0.0035])
+
+    def energy(axis: np.ndarray, step: float) -> float:
+        # Quaternion product inverse(R(step)) * R_star, evaluated in double precision.
+        u, s = -axis * np.sin(step / 2), np.cos(step / 2)
+        xyz = s * v + w * u + np.cross(u, v)
+        length = np.linalg.norm(xyz)
+        log = xyz * (2 * np.arctan2(length, s * w - u @ v) / length)
+        return log @ inertia @ log / (2 * 0.01**2)
+
+    eps = 1.0e-6
+    expected = [(energy(a, -eps) - energy(a, eps)) / (2 * eps) for a in np.eye(3)]
+    rotation = torch.tensor([[0.0, 0.0, 0.0, 1.0]], device=device)
+    target = torch.tensor([[*v, w]], device=device)
+    np.testing.assert_allclose(_inertia_torque(rotation, target)[0].cpu().numpy(), expected, atol=2.0e-6)
+
+
+def test_rotational_inertia_at_target(test: TestSolverNeDO, device: torch.device) -> None:
+    """The RMS normalization must see exact zeros for identical and sign-flipped orientations."""
+    rng = torch.Generator(device=device).manual_seed(7)
+    rotation = torch.nn.functional.normalize(torch.randn(4096, 4, device=device, generator=rng))
+    for target in (rotation, -rotation):
+        test.assertEqual(_inertia_torque(rotation, target).count_nonzero().item(), 0)
+
+
+def test_projected_translation(test: TestSolverNeDO, device: torch.device) -> None:
+    """Measuring a translation after projection must not add rotation to the optimizer history."""
+    rng = torch.Generator(device=device).manual_seed(17)
+    rotation = torch.nn.functional.normalize(torch.randn(4096, 4, device=device, generator=rng))
+    zero = torch.zeros(4096, 3, device=device)
+    before = _view(torch.cat((zero, rotation), dim=1), wp.transform)
+    after = _view(torch.cat((zero + 0.01, rotation), dim=1), wp.transform)
+    applied = _view(torch.empty(4096, 6, device=device))
+    _launch(K.body_pose_change, len(rotation), [before, after, _view(zero, wp.vec3)], [applied])
+    test.assertEqual(wp.to_torch(applied)[:, 3:].count_nonzero().item(), 0)
+
+
+def test_mimic_sliders(test: TestSolverNeDO, device: torch.device) -> None:
+    """Two sliders share a coordinate. The optimizer must commit the projected motion on every iteration."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joints = []
+    for mass in (1.0, 4.0):
+        link = builder.add_link(mass=mass, inertia=wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+        joint = builder.add_joint_prismatic(-1, link, axis=newton.Axis.X)
+        joints.append(joint)
+    builder.add_articulation(joints)
+    builder.set_joint_mimic(joints[1], joints[0])
+    builder.color()
+    model = builder.finalize(device=str(device))
+    solver = SolverNeDO(model, iterations=10, compile=False)
+    s0, s1 = model.state(), model.state()
+    wp.to_torch(s0.body_qd)[0, 0] = 1.0
+    optimizer = solver.rigid_optimizer
+    iterate, commit = optimizer.iterate, optimizer.commit
+    proposals, changes = [], []
+
+    def propose(data: NeDOStateData, first: bool) -> torch.Tensor:
+        update = iterate(data, first)
+        proposals.append((data.body_q[:, :3].clone(), update[:, :3].clone()))
+        return update
+
+    def record(applied: torch.Tensor) -> None:
+        changes.append((wp.to_torch(s0.body_q)[:, :3].clone(), applied[:, :3].clone()))
+        commit(applied)
+
+    with patch.object(optimizer, "iterate", propose), patch.object(optimizer, "commit", record):
+        solver.step(s0, s1, None, None, 0.01)
+    test.assertEqual(len(changes), 10)
+    for (before, update), (after, applied) in zip(proposals, changes, strict=True):
+        # Projection preserves the mass-weighted position of the proposed pair.
+        x = (before + update)[:, 0]
+        expected = (x[0] + 4.0 * x[1]) / 5.0
+        torch.testing.assert_close(after[:, 0], expected.expand(2), atol=1.0e-8, rtol=1.0e-5)
+        torch.testing.assert_close(applied, after - before, atol=1.0e-8, rtol=1.0e-5)
+    torch.testing.assert_close(wp.to_torch(s1.body_q)[:, :3], changes[-1][0])
+
+
+def test_nonfinite_deployment(test: TestSolverNeDO, device: torch.device) -> None:
+    """A nonfinite direction or log-scale change must fail the first deployed call."""
+    model = _box_model(device, ground=False)
+    solver = SolverNeDO(model, iterations=1, compile=False)
+    optimizer = solver.rigid_optimizer
+    deployed = optimizer._deployed_call
+    for index in (0, 1):
+
+        def poison(*inputs, index=index):
+            outputs = deployed(*inputs)
+            outputs[index].fill_(float("nan"))
+            return outputs
+
+        with patch.object(optimizer, "_deployed_call", poison), test.assertRaisesRegex(RuntimeError, "not finite"):
+            solver.step(model.state(), model.state(), None, None, 0.01)
+        test.assertFalse(optimizer._checked)
+
+
 def test_shared_iteration(test: TestSolverNeDO, device: torch.device) -> None:
     """Both proposals see one configuration. Both commits see the changes after both truncation passes."""
     model = _box_model(device, cloth=True, ground=False)
@@ -1072,14 +1198,14 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
     with test.assertRaisesRegex(ValueError, "contact_penalty"):
         SolverNeDO(model, contact_penalty="linear")
     for invalid in ("newton", "nedo"):
-        with test.assertRaisesRegex(ValueError, "particle_self_contact_detector.*bvh.*spatial_hashing"):
+        with test.assertRaisesRegex(ValueError, "particle_self_contact_detector.*bvh.*hash_grid"):
             SolverNeDO(model, particle_self_contact_detector=invalid)
     if device.type == "cpu":
         with test.assertRaisesRegex(ValueError, "requires CUDA"):
             SolverNeDO(
                 layered_cloth_model(device, 0.003),
                 particle_enable_self_contact=True,
-                particle_self_contact_detector="spatial_hashing",
+                particle_self_contact_detector="hash_grid",
             )
     else:
         builder = newton.ModelBuilder()
@@ -1088,7 +1214,7 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
             SolverNeDO(
                 builder.finalize(device=str(device)),
                 particle_enable_self_contact=True,
-                particle_self_contact_detector="spatial_hashing",
+                particle_self_contact_detector="hash_grid",
             )
     with test.assertRaisesRegex(TypeError, "NeuralDynamicsOptimizer"):
         SolverNeDO(model, rigid_optimizer="nedo_rigid")
@@ -1102,8 +1228,8 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertIsNone(solver.particle_optimizer)
     test.assertEqual(solver.particle_self_contact_detector, "bvh")
     with test.assertRaises(AttributeError):
-        solver.particle_self_contact_detector = "spatial_hashing"
-    test.assertIn("NeDORigid(checkpoint='nedo_rigid.pt'", repr(solver))
+        solver.particle_self_contact_detector = "hash_grid"
+    test.assertIn("NeDORigidMaximal(checkpoint='nedo_rigid.pt'", repr(solver))
 
 
 def test_missing_private_name_names_the_version(test: TestSolverNeDO, device: torch.device) -> None:
@@ -1292,7 +1418,7 @@ def test_rigid_groups(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertEqual(optimizer.log_scale.shape, (1, 2))  # translation [m], rotation [rad]
     test.assertEqual(optimizer.body_object.cpu().tolist(), objects.tolist())
     test.assertEqual(optimizer.object_free_count.cpu().tolist(), [3.0, 1.0, 1.0])
-    solver = SolverNeDO(model, iterations=1, rigid_optimizer=NeDORigid(scale_by="articulation"))
+    solver = SolverNeDO(model, iterations=1, rigid_optimizer=NeDORigidMaximal(scale_by="articulation"))
     test.assertEqual(solver.rigid_optimizer.graph.group_count, 3)
     test.assertEqual(solver.rigid_optimizer.graph.group.cpu().tolist(), objects.tolist())
 
@@ -1408,7 +1534,7 @@ def test_rigid_history_at_step_start(test: TestSolverNeDO, device: torch.device)
         ("keep_scale", True, False),
         ("reset_scale", False, True),
     ):
-        solver = SolverNeDO(model, iterations=3, rigid_optimizer=NeDORigid(history_at_step_start=value))
+        solver = SolverNeDO(model, iterations=3, rigid_optimizer=NeDORigidMaximal(history_at_step_start=value))
         _run(solver, model, 2, 1.0 / 240.0)
         optimizer = solver.rigid_optimizer
         test.assertEqual(optimizer.history_at_step_start, value or "carry")
@@ -1420,7 +1546,7 @@ def test_rigid_history_at_step_start(test: TestSolverNeDO, device: torch.device)
         if not scale_kept:
             test.assertTrue(torch.equal(optimizer.log_scale, optimizer.initial_log_scale))
     # the carry bounds: the start scale times and over the ratio of the checkpoint
-    solver = SolverNeDO(model, iterations=3, rigid_optimizer=NeDORigid())
+    solver = SolverNeDO(model, iterations=3, rigid_optimizer=NeDORigidMaximal())
     optimizer = solver.rigid_optimizer
     radius = math.log(optimizer.network.scale_carry_ratio)
     with torch.inference_mode(False):
@@ -1450,7 +1576,7 @@ def test_rigid_history_stores_the_direction(test: TestSolverNeDO, device: torch.
 def test_non_finite_update_is_zeroed_and_its_group_restarts(test: TestSolverNeDO, device: torch.device) -> None:
     """A row of an update that is not finite is not applied, and the history of its group starts again."""
     model = _chain_model(device, 2, free_boxes=1)
-    solver = SolverNeDO(model, iterations=2, rigid_optimizer=NeDORigid(scale_by="articulation"))
+    solver = SolverNeDO(model, iterations=2, rigid_optimizer=NeDORigidMaximal(scale_by="articulation"))
     optimizer = solver.rigid_optimizer
     original = optimizer.iterate
 
@@ -1743,7 +1869,7 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
     for owned, copies in ((False, 1), (True, 2)):
         model = layered_cloth_model(device, 0.003, copies)
         results = []
-        for detector in ("bvh", "spatial_hashing"):
+        for detector in ("bvh", "hash_grid"):
             solver = SolverNeDO(
                 model,
                 iterations=1,
@@ -1756,13 +1882,13 @@ def test_self_contact_detectors(test: TestSolverNeDO, device: torch.device) -> N
                 collision_pipeline=newton.CollisionPipeline(model) if owned else None,
             )
             test.assertEqual(solver.particle_self_contact_detector, detector)
-            if detector == "spatial_hashing":
-                query = solver._grid_detector.kernels.query_contacts
+            if detector == "hash_grid":
+                query = solver._hash_grid_detector.kernels.query_contacts
                 with patch.object(query, "run", wraps=query.run) as launch:
                     state = _run(solver, model, 1, 1.0 / 300.0)
                     test.assertEqual(launch.call_count, 4)  # VT and EE before and after initialization.
             else:
-                test.assertIsNone(solver._grid_detector)
+                test.assertIsNone(solver._hash_grid_detector)
                 state = _run(solver, model, 1, 1.0 / 300.0)
             info = solver.trimesh_collision_info
             vt = _contact_pairs(info.vertex_colliding_triangles, info.vertex_colliding_triangles_count)
@@ -1789,7 +1915,7 @@ def test_grid_capture(test: TestSolverNeDO, device: torch.device) -> None:
         iterations=1,
         compile=False,
         particle_enable_self_contact=True,
-        particle_self_contact_detector="spatial_hashing",
+        particle_self_contact_detector="hash_grid",
         particle_self_contact_margin=0.005,
         particle_self_contact_gap=0.005,
         collision_pipeline=newton.CollisionPipeline(model),
@@ -1814,7 +1940,7 @@ def test_grid_filters_and_capacity(test: TestSolverNeDO, device: torch.device, f
     """Check the raw counts and distances even when the per-primitive rows overflow."""
     model = layered_cloth_model(device, 0.003)
     results = []
-    for detector in ("bvh", "spatial_hashing"):
+    for detector in ("bvh", "hash_grid"):
         solver = SolverNeDO(
             model,
             iterations=1,
@@ -2028,6 +2154,11 @@ for _name, _function in (
     add_function_test(TestNeDONetwork, _name, _function)
 
 for _name, _function in (
+    ("test_rotational_inertia_gradient", test_rotational_inertia_gradient),
+    ("test_rotational_inertia_at_target", test_rotational_inertia_at_target),
+    ("test_projected_translation", test_projected_translation),
+    ("test_mimic_sliders", test_mimic_sliders),
+    ("test_nonfinite_deployment", test_nonfinite_deployment),
     ("test_shared_iteration", test_shared_iteration),
     ("test_update_shapes", test_update_shapes),
     ("test_scene_options", test_scene_options),
@@ -2087,7 +2218,7 @@ add_function_test(
     "test_cloth_self_contact_grid",
     test_cloth_self_contact,
     devices=get_cuda_test_devices(),
-    detector="spatial_hashing",
+    detector="hash_grid",
 )
 add_function_test(
     TestSolverNeDO, "test_self_contact_detectors", test_self_contact_detectors, devices=get_cuda_test_devices()

@@ -3,14 +3,12 @@
 
 """NeDO, the Neural Dynamics Optimizer: an implicit Newton solver whose iteration is a trained optimizer.
 
-Reach for this module to step rigid bodies, cloth and soft bodies with ``SolverNeDO``, a solver with the step and
-the keywords of ``newton.solvers.SolverVBD``. It evaluates the forces of the implicit time step once per iteration
-and lets two trained optimizers turn them into updates: ``NeDORigid`` for the bodies and ``NeDODeformable`` for the
-particles. Both load the weights that come with the package unless they are given a checkpoint.
-``NeuralDynamicsOptimizer`` is the base class to derive an own optimizer from, and ``NeDONetwork`` is the network
-of the two trained ones.
+Use ``SolverNeDO`` to step rigid bodies, cloth and soft bodies. It shares the step interface and solver options
+of ``newton.solvers.SolverVBD``. Each iteration evaluates forces once. ``NeDORigidMaximal`` uses them to update
+bodies and ``NeDODeformable`` updates particles. Both optimizers use ``NeDONetwork`` and load the packaged weights
+unless you pass a checkpoint. Derive from ``NeuralDynamicsOptimizer`` to supply your own optimizer.
 
-``NeDORigid`` is an experiment: it may change drastically at any time, and its performance is not guaranteed.
+``NeDORigidMaximal`` is experimental. Its behavior and performance may change.
 
 .. experimental::
 """
@@ -18,7 +16,7 @@ of the two trained ones.
 from ._src.nedo.deformable import NeDODeformable
 from ._src.nedo.network import NeDONetwork
 from ._src.nedo.optimizer import NeuralDynamicsOptimizer
-from ._src.nedo.rigid import NeDORigid
+from ._src.nedo.rigid import NeDORigidMaximal
 from ._src.solvers.solver_nedo import SolverNeDO
 
-__all__ = ["NeDODeformable", "NeDONetwork", "NeDORigid", "NeuralDynamicsOptimizer", "SolverNeDO"]
+__all__ = ["NeDODeformable", "NeDONetwork", "NeDORigidMaximal", "NeuralDynamicsOptimizer", "SolverNeDO"]

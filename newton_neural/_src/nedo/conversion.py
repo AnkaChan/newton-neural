@@ -190,7 +190,7 @@ def convert_training_checkpoint(
             scale_carry_ratio=float(config.get("scale_carry_ratio", _RIGID_CARRY_RATIO)),
             scale_response=_RIGID_SCALE_RESPONSE[response],
         )
-        model = "NeDORigid"
+        model = "NeDORigidMaximal"
         if "skipped" in saved:  # training steps that made no weight update
             metadata["skipped_training_steps"] = int(saved["skipped"])
     else:

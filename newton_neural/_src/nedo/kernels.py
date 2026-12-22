@@ -14,6 +14,7 @@ from __future__ import annotations
 import warp as wp
 from newton import ParticleFlags
 
+from .optimizer_kernels import relative_rotation
 from .vbd_access import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     SoftContactFilterData,
@@ -192,8 +193,7 @@ def evaluate_body_inertia_force(
     body_forces: wp.array[wp.vec3],
     body_torques: wp.array[wp.vec3],
 ):
-    """Inertial force and torque of a body (the inertia lines of ``solve_rigid_body``); overwrites, world frame,
-    torque about the centre of mass; 0 on kinematic rows."""
+    """World force and torque about the centre of mass from the NeDO inertial energy. Zero on kinematic rows."""
     b = wp.tid()
     if body_inv_mass[b] == 0.0:
         body_forces[b] = wp.vec3(0.0)
@@ -207,11 +207,17 @@ def evaluate_body_inertia_force(
     com = pos + wp.quat_rotate(rot, body_com[b])
     com_star = pos_star + wp.quat_rotate(rot_star, body_com[b])
     body_forces[b] = (com_star - com) * (body_mass[b] * inv_dt2)
-    q_delta = wp.mul(wp.quat_inverse(rot), rot_star)
-    if q_delta[3] < 0.0:
-        q_delta = wp.quat(-q_delta[0], -q_delta[1], -q_delta[2], -q_delta[3])
-    axis, angle = wp.quat_to_axis_angle(q_delta)
-    tau_body = body_inertia[b] * (axis * angle * inv_dt2)
+    axis, angle = wp.quat_to_axis_angle(relative_rotation(rot, rot_star))
+    theta = axis * angle
+    # Differentiate log(R^T R_star). Apply the inverse transpose of the SO(3) left Jacobian to I theta.
+    # The series avoids cancellation in 1 - (angle / 2) cot(angle / 2) near zero.
+    coefficient = 1.0 / 12.0 + angle * angle / 720.0
+    if angle > 0.1:
+        half = 0.5 * angle
+        coefficient = (1.0 - half / wp.tan(half)) / (angle * angle)
+    inertia_theta = body_inertia[b] * theta
+    turn = wp.cross(theta, inertia_theta)
+    tau_body = (inertia_theta + 0.5 * turn + coefficient * wp.cross(theta, turn)) * inv_dt2
     body_torques[b] = wp.quat_rotate(rot, tau_body)
 
 
@@ -464,11 +470,9 @@ def body_pose_change(
     rot1 = wp.transform_get_rotation(body_q[b])
     com0 = wp.transform_get_translation(body_q_before[b]) + wp.quat_rotate(rot0, body_com[b])
     com1 = wp.transform_get_translation(body_q[b]) + wp.quat_rotate(rot1, body_com[b])
-    dq = wp.mul(rot1, wp.quat_inverse(rot0))
-    if dq[3] < 0.0:
-        dq = wp.quat(-dq[0], -dq[1], -dq[2], -dq[3])
-    axis, angle = wp.quat_to_axis_angle(dq)
-    w = axis * angle
+    # Express the relative rotation in world coordinates. Pure translations keep exactly zero rotation.
+    axis, angle = wp.quat_to_axis_angle(relative_rotation(rot0, rot1))
+    w = wp.quat_rotate(rot0, axis * angle)
     d = com1 - com0
     applied[b, 0] = d[0]
     applied[b, 1] = d[1]

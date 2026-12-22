@@ -218,7 +218,7 @@ def test_grid_replay_rows(test: TestNeDOCollision, device: torch.device) -> None
     """Replay one graph across contact, distant hash collisions, stretching and contact again."""
     radius = 0.01
     model = layered_cloth_model(device, 0.003, cells=3)
-    solver = _solver(model, "spatial_hashing", radius, collision_pipeline=newton.CollisionPipeline(model))
+    solver = _solver(model, "hash_grid", radius, collision_pipeline=newton.CollisionPipeline(model))
     s0, s1, control = model.state(), model.state(), model.control()
     solver.step(s0, s1, control, None, 1.0 / 300.0)
     with wp.ScopedCapture(device=model.device) as capture:
@@ -250,8 +250,8 @@ for name, function in (
     add_function_test(TestNeDOCollision, f"test_{name}_bvh", function, detector="bvh")
     add_function_test(
         TestNeDOCollision,
-        f"test_{name}_spatial_hashing",
+        f"test_{name}_hash_grid",
         function,
-        detector="spatial_hashing",
+        detector="hash_grid",
         devices=get_cuda_test_devices(),
     )

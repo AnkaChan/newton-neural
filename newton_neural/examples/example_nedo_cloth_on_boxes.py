@@ -81,6 +81,6 @@ class Example(ExampleNeDO):
 
 if __name__ == "__main__":
     parser = newton.examples.create_parser()
-    parser.add_argument("--self-contact-detector", choices=("bvh", "spatial_hashing"), default="bvh")
+    parser.add_argument("--self-contact-detector", choices=("bvh", "hash_grid"), default="bvh")
     viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)

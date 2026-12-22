@@ -245,7 +245,7 @@ class NeDODeformable(LearnedOptimizer):
             ],
             [self._wp_features],
         )
-        network_direction = self._network()
+        network_direction = self._network(self._features)
         self._launch(
             OK.evaluate_particle_update,
             count,

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bind the standalone NeDO Triton grid to the self-contact buffers of SolverNeDO.
+"""Bind the standalone NeDO Triton hash grid to the self-contact buffers of SolverNeDO.
 
 The launch sequence follows GridQuery in nedo/collision/hash.py at zhojyu/nedo@7fdfb8c.
 Warp supplies the scan and stable radix sort over preallocated storage. The caller captures
@@ -35,7 +35,7 @@ class _Query:
         self.filter_offsets = wp.to_torch(offsets) if self.filters is not None else None
 
 
-class GridDetector:
+class HashGridDetector:
     """Run NeDO's grid on CUDA and write the contact rows consumed by Newton and NeDO."""
 
     def __init__(

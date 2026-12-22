@@ -45,6 +45,7 @@ try:
         compute_projected_isotropic_friction,
         evaluate_joint_force_hessian,
     )
+    from newton._src.solvers.xpbd.kernels import project_joint_mimics
 except ImportError as error:
     raise RuntimeError(
         f"Newton {newton.__version__} does not have a private name that NeDO builds on ({error}). "
@@ -129,6 +130,8 @@ SELF_CONTACT_ATTRIBUTES = (
 """Attributes that ``SolverVBD`` builds for particle self-contact."""
 
 RIGID_ATTRIBUTES = (
+    "_has_joint_mimics",
+    "_mimic_body_deltas",
     "body_q_prev",
     "body_inertia_q",
     "body_forces",
@@ -215,6 +218,7 @@ __all__ = [
     "get_vertex_colliding_triangles_count",
     "integrate_rigid_body",
     "make_soft_contact_filter_data",
+    "project_joint_mimics",
     "require_solver_attributes",
     "require_solver_methods",
     "self_contact_filters",

@@ -61,7 +61,7 @@ example records one frame into a CUDA graph and replays it.
 
 .. experimental::
 
-   The examples with rigid bodies use :class:`~newton_neural.nedo.NeDORigid`. NeDO rigid is an experiment. It may
+   The examples with rigid bodies use :class:`~newton_neural.nedo.NeDORigidMaximal`. NeDO rigid is an experiment. It may
    change drastically at any time, and its performance is not guaranteed.
 
 .. list-table::
@@ -98,7 +98,7 @@ Particle self-contact in SolverNeDO
 Self-contact is off by default. When you enable it, the solver uses Newton's triangle mesh BVH
 (``"bvh"``). To use the spatial hash grid from
 `standalone NeDO <https://github.com/zhojyu/nedo/tree/7fdfb8c074c44d8257089f992e37cb431ed58933/nedo/collision>`_,
-select ``"spatial_hashing"`` when you construct the solver. The grid requires a particle triangle mesh, CUDA and Triton.
+select ``"hash_grid"`` when you construct the solver. The grid requires a particle triangle mesh, CUDA and Triton.
 The locked Linux environment includes Triton with PyTorch. Use ``"bvh"`` on CPU. To change
 detectors, construct a new solver.
 
@@ -109,7 +109,7 @@ detectors, construct a new solver.
    solver = SolverNeDO(
        model,
        particle_enable_self_contact=True,
-       particle_self_contact_detector="spatial_hashing",
+       particle_self_contact_detector="hash_grid",
        particle_self_contact_margin=0.005,
        particle_self_contact_gap=0.005,
    )
@@ -140,7 +140,7 @@ Run the same scene with each detector using the following commands.
 .. code-block:: console
 
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --viewer null --num-frames 180 --test
-   $ uv run -m newton_neural.examples nedo_cloth_on_boxes --self-contact-detector spatial_hashing --viewer null --num-frames 180 --test
+   $ uv run -m newton_neural.examples nedo_cloth_on_boxes --self-contact-detector hash_grid --viewer null --num-frames 180 --test
 
 CLI options
 -----------

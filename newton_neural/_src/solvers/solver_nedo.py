@@ -27,10 +27,10 @@ from ..core.graph import GraphedWork
 from ..core.precision import Precision
 from ..nedo import kernels as K
 from ..nedo import vbd_access
-from ..nedo.collision import GridDetector
+from ..nedo.collision import HashGridDetector
 from ..nedo.deformable import NeDODeformable
 from ..nedo.optimizer import NeDOStateData, NeuralDynamicsOptimizer
-from ..nedo.rigid import NeDORigid
+from ..nedo.rigid import NeDORigidMaximal
 
 INITIALIZATION = ("inertia-adaptive", "inertia-full", "inertia-velocity-only")
 """Values of ``initialization``; the first is the default."""
@@ -58,7 +58,8 @@ class SolverNeDO(SolverVBD):
     An omitted ``particle_self_contact_gap`` is zero. The self-contact margin sets the interaction distance.
 
     For :attr:`newton.JointType.DISTANCE`, NeDO applies ``rigid_joint_linear_ke`` and ``rigid_joint_linear_kd``
-    to the anchor distance outside the joint limits.
+    to the anchor distance outside the joint limits. Each iteration projects supported mimic joints after
+    the rigid update, as in ``SolverVBD``. Optimizers record the motion after projection and truncation.
 
     Args:
         initialization: Where the iterate starts in a step. ``"inertia-adaptive"``: at ``x + dt v + dt^2 s g``;
@@ -76,9 +77,9 @@ class SolverNeDO(SolverVBD):
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
         particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"bvh"`` for the
-            default Newton triangle mesh BVH or ``"spatial_hashing"`` for the Triton grid from standalone NeDO
+            default Newton triangle mesh BVH or ``"hash_grid"`` for the Triton hash grid from NeDO
             on CUDA. This setting is fixed at construction. It has no effect on rigid or body-particle contacts.
-        rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigid` with the weights of the
+        rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigidMaximal` with the weights of the
             package. NeDO rigid is an experiment: it may change drastically at any time, and its performance is
             not guaranteed.
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
@@ -130,22 +131,19 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
         if contact_penalty not in CONTACT_PENALTY:
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
-        if particle_self_contact_detector not in ("bvh", "spatial_hashing"):
+        if particle_self_contact_detector not in ("bvh", "hash_grid"):
             raise ValueError(
-                "particle_self_contact_detector must be 'bvh' or 'spatial_hashing', "
-                f"got {particle_self_contact_detector!r}"
+                f"particle_self_contact_detector must be 'bvh' or 'hash_grid', got {particle_self_contact_detector!r}"
             )
         use_hash_grid = (
-            particle_enable_self_contact
-            and particle_self_contact_detector == "spatial_hashing"
-            and model.particle_count > 0
+            particle_enable_self_contact and particle_self_contact_detector == "hash_grid" and model.particle_count > 0
         )
         if use_hash_grid:
             if not model.device.is_cuda:
-                raise ValueError('particle_self_contact_detector="spatial_hashing" requires CUDA. Use "bvh" on CPU.')
+                raise ValueError('particle_self_contact_detector="hash_grid" requires CUDA. Use "bvh" on CPU.')
             # SolverVBD builds a triangle BVH during setup, even when the grid will handle queries.
             if not model.tri_count:
-                raise ValueError('particle_self_contact_detector="spatial_hashing" requires a particle triangle mesh.')
+                raise ValueError('particle_self_contact_detector="hash_grid" requires a particle triangle mesh.')
         if int(model.tendon_count) > 0:
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
@@ -209,9 +207,9 @@ class SolverNeDO(SolverVBD):
         )
 
         self._particle_self_contact_detector = particle_self_contact_detector
-        self._grid_detector = None
+        self._hash_grid_detector = None
         if use_hash_grid:
-            self._grid_detector = GridDetector(
+            self._hash_grid_detector = HashGridDetector(
                 model,
                 self.trimesh_collision_info,
                 vbd_access.self_contact_filters(self),
@@ -232,7 +230,8 @@ class SolverNeDO(SolverVBD):
             distance_joints = np.flatnonzero(model.joint_type.numpy() == int(JointType.DISTANCE))
             self._distance_joints = wp.array(distance_joints, dtype=wp.int32, device=device)
             self._body_update = wp.zeros((body_count, 6), dtype=float, device=device)
-            if rigid_soft_enable_dat:
+            self._measure_body_change = self.rigid_soft_enable_dat or self._has_joint_mimics
+            if self._measure_body_change:
                 self._body_applied = wp.empty_like(self._body_update)
                 self._body_q_before = wp.empty_like(model.body_q)
                 self._body_q_proposed = wp.empty_like(model.body_q)
@@ -252,7 +251,7 @@ class SolverNeDO(SolverVBD):
             self._unused_body_forces = wp.zeros(1, dtype=wp.vec3, device=device)
             self._no_body_q = wp.empty(0, dtype=wp.transform, device=device)
 
-        self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeDORigid, self._integrate_bodies)
+        self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeDORigidMaximal, self._integrate_bodies)
         self.particle_optimizer = self._bind_optimizer(particle_optimizer, NeDODeformable, has_particles)
         # Share the Warp stream and use a private Torch pool during caller capture.
         self._work = GraphedWork(None, device, use_cuda_graph=False)
@@ -371,9 +370,9 @@ class SolverNeDO(SolverVBD):
                     self._begin_iterations(state_in, contacts, dt)
                 self._evaluate_forces(state_in, state_out, control, contacts, dt)
                 self._propose_updates(first)
-                self._apply_updates(state_in, contacts)
+                self._apply_updates(state_in, contacts, dt)
                 if self.rigid_optimizer is not None:
-                    applied = self._body_applied if self.rigid_soft_enable_dat else self._body_update
+                    applied = self._body_applied if self._measure_body_change else self._body_update
                     self.rigid_optimizer.commit(wp.to_torch(applied))
                 if self.particle_optimizer is not None:
                     self.particle_optimizer.commit(wp.to_torch(self._particle_applied))
@@ -437,7 +436,7 @@ class SolverNeDO(SolverVBD):
         self, current_state: newton.State, *, reset_reference: bool = True
     ) -> None:
         """Run the selected detector at each self-contact checkpoint of SolverVBD."""
-        if self._grid_detector is None:
+        if self._hash_grid_detector is None:
             super()._collision_detection_penetration_free(current_state, reset_reference=reset_reference)
             return
         if reset_reference:
@@ -450,7 +449,7 @@ class SolverNeDO(SolverVBD):
         else:
             radius = pipeline.soft_self_contact_margin + pipeline.soft_self_contact_gap
             exclusion = pipeline.soft_self_contact_rest_shape_exclusion_radius
-        self._grid_detector.detect(current_state.particle_q, radius, exclusion)
+        self._hash_grid_detector.detect(current_state.particle_q, radius, exclusion)
 
     def _initialize_rigid_bodies(
         self,
@@ -615,13 +614,13 @@ class SolverNeDO(SolverVBD):
                 device=self.device,
             )
 
-    def _apply_updates(self, state_in: newton.State, contacts: newton.Contacts | None) -> None:
+    def _apply_updates(self, state_in: newton.State, contacts: newton.Contacts | None, dt: float) -> None:
         """Measure the changes across the whole iteration. Either DAT pass can move both sides."""
         model = self.model
         if self.particle_optimizer is not None:
             wp.copy(self._particle_q_before, state_in.particle_q)
         if self.rigid_optimizer is not None:
-            if self.rigid_soft_enable_dat:
+            if self._measure_body_change:
                 wp.copy(self._body_q_before, state_in.body_q)
             wp.launch(
                 K.apply_body_update,
@@ -630,9 +629,20 @@ class SolverNeDO(SolverVBD):
                 outputs=[state_in.body_q],
                 device=self.device,
             )
-            if self.rigid_soft_enable_dat:
+            if self._measure_body_change:
                 wp.copy(self._body_q_proposed, state_in.body_q)
+            if self.rigid_soft_enable_dat:
                 self._rigid_penetration_free_truncation(state_in, contacts)
+            if self._has_joint_mimics:
+                vbd_access.project_joint_mimics(
+                    model,
+                    state_in.body_q,
+                    state_in.body_qd,
+                    self.body_inv_mass_effective,
+                    self.body_inv_inertia_effective,
+                    self._mimic_body_deltas,
+                    dt,
+                )
         if self.particle_optimizer is not None:
             wp.launch(
                 K.add_particle_update,
@@ -649,7 +659,7 @@ class SolverNeDO(SolverVBD):
                 outputs=[self._particle_applied],
                 device=self.device,
             )
-        if self.rigid_optimizer is not None and self.rigid_soft_enable_dat:
+        if self.rigid_optimizer is not None and self._measure_body_change:
             wp.launch(
                 K.body_pose_change,
                 dim=model.body_count,
