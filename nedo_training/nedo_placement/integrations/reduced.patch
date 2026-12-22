@@ -1,0 +1,84 @@
+diff --git a/scripts/alphanist/pilot.py b/scripts/alphanist/pilot.py
+index e5a8897..47448ab 100644
+--- a/scripts/alphanist/pilot.py
++++ b/scripts/alphanist/pilot.py
+@@ -274,5 +274,10 @@ class Trainer:
+             trials.append(self._backward_proposal(companion, companion.last_residual.clone(), None, count))
+         if torch.distributed.is_initialized():
++            monitor = getattr(self, "placement_monitor", None)
++            if monitor and monitor.profile:
++                monitor.begin_reduce()
+             average_gradients(opt.optimizer.weights)
++            if monitor and monitor.profile:
++                monitor.end_reduce()
+         if self.joint and active is not None:
+             norm = nn.utils.get_total_norm([p.grad for p in opt.optimizer.weights.parameters()])
+diff --git a/scripts/alphanist/replay.py b/scripts/alphanist/replay.py
+index 4353748..9bb0e0b 100644
+--- a/scripts/alphanist/replay.py
++++ b/scripts/alphanist/replay.py
+@@ -213,4 +213,5 @@ parser.add_argument(
+     default=LAB / "source/isaaclab_tasks/isaaclab_tasks/contrib/nist/checkpoints/model_27000.pt",
+ )
++parser.add_argument("--world-plan", type=Path, help="Global placement JSON for embodied training")
+ parser.add_argument("--num_envs", type=int, default=256)
+ parser.add_argument("--benchmark-steps", type=int, default=100, help="Additional timed actions; 0 disables timing")
+@@ -219,4 +220,18 @@ parser.add_argument("--output", type=Path, required=True)
+ add_launcher_args(parser)
+ args, overrides = setup_preset_cli(parser)
++monitor = None
++if args.world_plan:
++    from nedo_placement import load_plan
++    from nedo_placement.adapters import reduced_layout
++    from nedo_placement.monitor import Monitor
++
++    if not (args.embodied and args.train_updates):
++        parser.error("--world-plan applies only to embodied training")
++    assignments = load_plan(args.world_plan, workers)
++    layouts = reduced_layout(assignments, mixed_iterations=args.mixed_iterations)
++    args.num_envs = layouts[rank]["policy"]
++    args.synthetic_worlds = layouts[rank].get("synthetic", 0)
++    monitor = Monitor(assignments[rank])
++
+ use_g2 = args.solver == "nedo" and not args.train_updates and args.nedo_checkpoint is None and not args.audit_peer
+ if use_g2:
+@@ -387,4 +402,6 @@ identity = {
+     "solver_config": to_dict(cfg.sim.physics.solver_cfg),
+ }
++if monitor:
++    identity["placement"] = layouts
+ print(json.dumps(identity, indent=2, default=str), flush=True)
+ args.output.parent.mkdir(parents=True, exist_ok=True)
+@@ -440,5 +457,5 @@ with launch_simulation(cfg, args):
+                     ).hexdigest(),
+                     workers=workers,
+-                    global_worlds=args.num_envs * workers,
++                    global_worlds=sum(c["policy"] for c in layouts) if monitor else args.num_envs * workers,
+                     rollout_seeds=list(range(args.seed - rank, args.seed - rank + workers)),
+                 )
+@@ -524,5 +541,9 @@ with launch_simulation(cfg, args):
+                         Path(__file__).with_name("synthetic.py").read_bytes()
+                     ).hexdigest()
+-                    identity["global_training_worlds"] = (args.num_envs + args.synthetic_worlds) * workers
++                    identity["global_training_worlds"] = (
++                        sum(c["policy"] + c["synthetic"] for c in layouts)
++                        if monitor
++                        else (args.num_envs + args.synthetic_worlds) * workers
++                    )
+                 if args.asset_bank:
+                     from asset_replay import AssetPool
+@@ -553,4 +574,7 @@ with launch_simulation(cfg, args):
+                         Path(__file__).with_name("asset_replay.py").read_bytes()
+                     ).hexdigest()
++                if monitor:
++                    trainer.placement_monitor = monitor
++                    monitor.sample(0)
+                 opt._experiment = trainer.run
+                 obs = env.get_observations()
+@@ -566,4 +590,6 @@ with launch_simulation(cfg, args):
+                         policy.reset(dones)
+                         steps += 1
++                        if monitor and (monitor.trial or previous == 0 or steps % 10 == 0 or trainer.complete):
++                            monitor.sample(len(trainer.metrics))
+                         if len(trainer.metrics) == previous:
+                             if args.mixed_iterations and trainer.buffered > buffered:

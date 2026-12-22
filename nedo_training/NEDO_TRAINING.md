@@ -36,3 +36,17 @@ not in this repository.
 
 The internal package name is `leco`, not `nedo`. Renaming and integration with
 `newton_neural` are future work.
+
+## Multi-GPU training with a placement plan
+
+The [placement package](nedo_placement/README.md) is included in this checkout. Launch `train.py` with
+`torch.distributed.run` and `--world-plan PLAN.json`. A group specifies `slots` resident episodes,
+`samples` per update and optionally `static` resident slots. Gradient sums use the global selected
+sample count. Logs and checkpoints are separate under `rank-N/`. For a planned run pass the
+run directory to `--resume`. Keep the same rank layout. The single-GPU command without a plan
+still accepts a checkpoint file.
+
+With `nedo-placement` 0.2.0, prefix the two-rank torchrun command with
+`python -m nedo_placement.tune deformable --gpus 2 --limit-mib 38000 --out profile --`.
+Use `--output '{output}'` and omit the step count and plan. Each unit contains two resident
+slots and one sample per GPU. The selected plan is saved to `profile/world-plan.json`.

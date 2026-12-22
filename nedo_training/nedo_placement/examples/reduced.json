@@ -1,0 +1,9 @@
+{
+  "gpus": [
+    {"limit_mib": 38000, "base_mib": 10000},
+    {"limit_mib": 38000, "base_mib": 10000}
+  ],
+  "groups": [
+    {"items": {"policy": 4, "synthetic": 4}, "copies": 2, "memory_mib": 4000, "compute_ms": 10}
+  ]
+}

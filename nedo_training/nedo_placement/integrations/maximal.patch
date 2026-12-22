@@ -1,0 +1,82 @@
+diff --git a/training_runtime/leco/_src/rigid/assets.py b/training_runtime/leco/_src/rigid/assets.py
+index 22b5fbe..e50394d 100644
+--- a/training_runtime/leco/_src/rigid/assets.py
++++ b/training_runtime/leco/_src/rigid/assets.py
+@@ -430,4 +430,6 @@ class AssetPool:
+         if given is not None:           # the number of worlds of each source by name (to rebuild a pool)
+             copies = [int(given[source.name]) for source in sources]
++            if any(n * source.bodies > body_cap for n, source in zip(copies, sources, strict=True)):
++                raise ValueError("Explicit asset copies exceed --body-cap")
+         self.copies = copies
+         builder = newton.ModelBuilder()
+diff --git a/training_runtime/train_rigid.py b/training_runtime/train_rigid.py
+index 04b95c9..fab3d7e 100644
+--- a/training_runtime/train_rigid.py
++++ b/training_runtime/train_rigid.py
+@@ -133,4 +133,5 @@ def main():
+     parser.add_argument("--scale-response", choices=("original", "log-reciprocal", "absolute"), default="original")
+     parser.add_argument("--pose-guess", choices=("full", "velocity", "adaptive-gravity", "mixed"), default="full")
++    parser.add_argument("--world-plan", help="JSON file describing per-GPU budgets and global workload")
+     args = parser.parse_args()
+     stop_after = args.steps if args.stop_after is None else args.stop_after
+@@ -141,5 +142,16 @@ def main():
+         parser.error("--dt-range requires two finite, positive, increasing timesteps")
+     rank, size = multigpu.initialize()
+-    global_worlds = multigpu.shard(args, rank, size)
++    monitor = copies = None
++    if args.world_plan:
++        from nedo_placement import load_plan
++        from nedo_placement.adapters import maximal_shard
++        from nedo_placement.monitor import Monitor
++
++        assignments = load_plan(args.world_plan, size)
++        multigpu.shard(args, 0, 1)  # Validate the unsharded recipe and set its variant offsets.
++        global_worlds, copies = maximal_shard(args, assignments, rank)
++        monitor = Monitor(assignments[rank])
++    else:
++        global_worlds = multigpu.shard(args, rank, size)
+     wp.config.verify_cuda = args.verify_cuda
+     saved = torch.load(args.resume, map_location="cuda") if args.resume else None
+@@ -243,9 +255,13 @@ def main():
+             names = [name for name in (names or listed) if name not in args.asset_exclude]
+         limits = dict(k_lin=tuple(args.k_lin), k_ang=tuple(args.k_ang), k_contact=tuple(args.k_contact)) if args.asset_limits else {}
+-        pools["assets"] = AssetPool(network, args.assets, worlds=args.asset_worlds, seed=seed + 1, names=names, body_cap=args.body_cap,
++        pools["assets"] = AssetPool(network, args.assets, worlds=args.asset_worlds, seed=seed + 1, names=names, body_cap=args.body_cap, copies=copies,
+                                     authored_share=args.authored_share, wide_joint_share=args.wide_joint_share,
+                                     spread=args.asset_spread, damping=args.damping, damping_time=tuple(args.damping_time),
+                                     budgets=tuple(args.budgets), **sampling, **limits)
+     worlds = sum(pool.model.worlds for pool in pools.values())
++    if monitor:
++        if worlds != args.worlds + args.asset_worlds:
++            raise RuntimeError("Built world count differs from the assignment")
++        monitor.check()
+     # B14 replaces one batch in five. Preserve batch size, learning rate, and every V2 asset.
+     if args.rigid_data == "equilibrium":
+@@ -289,4 +305,6 @@ def main():
+     for pool in pools.values():
+         pool.collider.keep_last = args.verify_cuda or args.record_collision_inputs
++    if monitor:
++        monitor.sample(step - skipped if baseline else step)
+     while (step - skipped if baseline else step) < stop_after:
+         step += 1
+@@ -310,5 +328,10 @@ def main():
+             else:
+                 all_valid = False
+-        if multigpu.synchronize(network, all_valid, global_worlds):
++        if monitor and monitor.profile:
++            monitor.begin_reduce()
++        update = multigpu.synchronize(network, all_valid, global_worlds)
++        if monitor and monitor.profile:
++            monitor.end_reduce()
++        if update:
+             for optimizer in optimizers.values():
+                 optimizer.step()
+@@ -386,4 +409,8 @@ def main():
+             if step % (10 * args.log_every) == 0 or step == first:
+                 print(json.dumps(record), flush=True)
++        if monitor:
++            updates = step - skipped if baseline else step
++            if logging or (monitor.trial and updates == 10) or updates == stop_after:
++                monitor.sample(updates)
+         if step % args.save_every == 0 or (step - skipped if baseline else step) == stop_after:
+             if rank == 0:
