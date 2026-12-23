@@ -75,7 +75,7 @@ Use the same data, model and physics flags for the sweep and training.
 
 | Trainer | One unit per GPU | Trial length |
 |---|---|---|
-| maximal | one recipe, 122 worlds with Data V2 | 50 updates, first 10 for warmup |
+| maximal | one recipe, 122 worlds with Data V2 or 244 with the optional diverse recipe | 50 updates, first 10 for warmup |
 | deformable | two resident slots and one selected sample | 50 iterations, first 10 for warmup |
 | reduced | four policy and four synthetic environments with mixed iterations | 285 updates, first reporting window for warmup |
 
@@ -109,6 +109,39 @@ as item keys. Each rank must receive chains and at least one asset. The total co
 asset must match the global number of chain batches. For example, with two assets named
 `big` and `small`, one group can have `{"chains": 1, "big": 1}` and another `{"small": 1}`.
 Use the same global copy count for both groups. The gradient divisor is the global world count.
+
+#### Optional interaction scenes
+
+For the external maximal trainer at `387e433`, apply the
+[interaction patch](integrations/maximal-interactions.patch) **after** `maximal.patch`.
+If the placement patch from #12 is already present, apply only the interaction patch.
+The existing `absolute-data-v2` command keeps its original mix.
+
+```bash
+git -C "$RIGID_CHECKOUT" apply --check "$PLACEMENT/integrations/maximal-interactions.patch"
+git -C "$RIGID_CHECKOUT" apply "$PLACEMENT/integrations/maximal-interactions.patch"
+cd "$RIGID_CHECKOUT/training_runtime"
+uv run --no-project -- "$TRAINER_PYTHON" -m pytest -q tests/test_interaction_worlds.py
+NEIO_PYTHON="$TRAINER_PYTHON" NEIO_RANKS=4 bash run.sh absolute-diverse NEW_OUTPUT \
+  --world-plan "$PLACEMENT/examples/maximal-diverse.json" --body-cap 16000 \
+  --sender-only --rigid-gradient asinh-h4 --scale-scope world --step-history carry \
+  --scale-feedback raw --record-collision-inputs --stop-after 100
+```
+
+Each `absolute-diverse` recipe uses the same 61 assets and 61 original synthetic slots, plus
+122 interaction slots. The example runs two recipes per rank for 488 worlds on each GPU
+and 1,952 in total. The asset share falls from half to one quarter. To change the mix,
+`--worlds` sets the total synthetic count and `--interaction-worlds` reserves part of it.
+Use the same recipe when tuning and training.
+
+The 24 families include closed linkages, branching trees, hanging panels, rolling and
+stacking problems, and eight carriers. Each carrier supports five cargo layouts and three
+mounts. The 120 combinations span 15 rounds of the sampler. One recipe includes 40 of
+them. Ranks use consecutive interaction indices so the four-GPU example covers all 120.
+Alternate rounds replace three repeated impact layouts with a new tree, panel network
+and linkage. A pool fixes the body shapes and joint graph at construction. Resets sample
+motion and physical parameters. Each interaction runs for at least eight physical steps
+unless the solver reports a failure.
 
 ### Deformable
 
