@@ -1,0 +1,11 @@
+{
+  "gpus": [
+    {"limit_mib": 38000, "base_mib": 578},
+    {"limit_mib": 38000, "base_mib": 578},
+    {"limit_mib": 38000, "base_mib": 578},
+    {"limit_mib": 38000, "base_mib": 578}
+  ],
+  "groups": [
+    {"items": {"recipe": 2}, "copies": 4, "memory_mib": 5000, "compute_ms": 200}
+  ]
+}
