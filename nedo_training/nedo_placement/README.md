@@ -55,6 +55,30 @@ git -C "$RIGID_CHECKOUT" apply "$PLACEMENT/integrations/$TRAINER.patch"
 Set `TRAINER` to `maximal` or `reduced` and `RIGID_CHECKOUT` to that repository root.
 Run the maximal commands below from its `training_runtime` directory.
 
+### Optional maximal training optimizations
+
+For LearnedClothOptimizer at `387e433`, apply the [throughput patch](integrations/maximal-throughput.patch)
+after `maximal.patch`. If you also use the optional interaction scenes, apply that patch before
+the throughput patch. The throughput patch works with either scene mix.
+
+```bash
+git -C "$RIGID_CHECKOUT" apply --check "$PLACEMENT/integrations/maximal-throughput.patch"
+git -C "$RIGID_CHECKOUT" apply "$PLACEMENT/integrations/maximal-throughput.patch"
+(cd "$RIGID_CHECKOUT/training_runtime" && uv run --no-project -- "$TRAINER_PYTHON" -m pytest -q tests)
+```
+
+The patch reuses joint coordinates at reset and overlaps gradient reduction with simulation.
+With explicit collision pairs, only worlds starting a new physics step need new contacts.
+Newton's shape filters determine which pairs can collide. This removes the older trainer's
+extra joint-based exclusion, so a body attached to the world can contact the ground if Newton allows it.
+
+With `--graph-energy`, the trainer replays rigid motion calculations in CUDA graphs.
+With `--graph-contacts`, a Warp kernel computes FP32 margin contact energies and their first
+derivatives for the frozen contacts. Use `--no-graph-contacts` to compare against PyTorch
+autograd. The trainer also uses autograd when the contact count exceeds graph capacity.
+Inertia and joint energies still use autograd. The training command and world plan stay the same.
+Recheck timing and peak memory on your hardware before selecting a larger batch.
+
 ## Automatic batch selection
 
 With version 0.2.0 use one short sweep on matching GPUs. The sweep measures the full scene mix.

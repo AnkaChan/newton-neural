@@ -1,0 +1,886 @@
+diff --git a/training_runtime/leco/_src/rigid/assets.py b/training_runtime/leco/_src/rigid/assets.py
+index e50394d..2d6aff6 100644
+--- a/training_runtime/leco/_src/rigid/assets.py
++++ b/training_runtime/leco/_src/rigid/assets.py
+@@ -25,3 +25,2 @@ import newton.viewer
+ from .contact import NewtonCollider
+-from .energy import dof_coordinates, joint_coordinates
+ from .lie import quat_rotate, quat_rotate_inv
+@@ -473,3 +472,3 @@ class AssetPool:
+                          kd=read("joint_target_kd") + read("joint_damping"), armature=read("joint_armature") * uses_armature)
+-        self.world_mass = world_mass(model).to(device)
++        self.world_mass = world_mass(model)  # used only by the CPU reset sampler
+         model.dof_armature = torch.zeros_like(model.dof_ke)
+@@ -542,2 +541,3 @@ class AssetPool:
+         log_uniform = lambda low, high: float(np.exp(rng.uniform(math.log(low), math.log(high))))
++        # Write Python scalars with fill_ to avoid a blocking host copy for each CUDA assignment.
+         for world in worlds:
+@@ -551,3 +551,3 @@ class AssetPool:
+             if "contacts_on" in bank:
+-                self.collider.world_collides[world] = bool(bank["contacts_on"][frame])
++                self.collider.world_collides[world].fill_(bool(bank["contacts_on"][frame]))
+             self.frame_hits[self.world_source[world]][frame] += 1
+@@ -581,9 +581,13 @@ class AssetPool:
+                     values[key] = log_uniform(*self.ranges[key])
+-            model.k_lin[world], model.k_ang[world], model.k_contact[world] = values["k_lin"], values["k_ang"], values["k_contact"]
++            for field, value in values.items():
++                getattr(model, field)[world].fill_(value)
+             if model.kd_lin is not None:
+-                model.kd_lin[world], model.kd_ang[world], model.kd_contact[world] = sample_damping(
++                kd_lin, kd_ang, kd_contact = sample_damping(
+                     rng, self.ranges["damping"], self.ranges["damping_time"], **values)
+-            self.collider.friction_scale[world] = rng.uniform(*self.ranges["friction_scale"])
++                model.kd_lin[world].fill_(kd_lin)
++                model.kd_ang[world].fill_(kd_ang)
++                model.kd_contact[world].fill_(kd_contact)
++            self.collider.friction_scale[world].fill_(rng.uniform(*self.ranges["friction_scale"]))
+             dt_range = self.ranges["dt_range"]
+-            model.timestep[world] = float(rng.uniform(*dt_range) if dt_range else rng.choice(self.ranges["timesteps"]))
++            dt = float(rng.uniform(*dt_range) if dt_range else rng.choice(self.ranges["timesteps"]))
+             dof = slice(self.dof_offsets[world], self.dof_offsets[world + 1])
+@@ -605,15 +609,17 @@ class AssetPool:
+                     model.dof_armature[dof] = single * (log_uniform(1.0e-3, 0.1) if rng.random() < 0.5 else 0.0)
+-            sim.time[world] = 0.0
+-            sim.budget[world] = int(rng.choice(self.budgets))
++            sim.time[world].fill_(0.0)
++            budget = int(rng.choice(self.budgets))
+             if point:
+                 self.authored_resets += 1
+-                sim.budget[world] = point["budget"]
++                budget = point["budget"]
+                 if dt_range is None:
+-                    model.timestep[world] = point["dt"]
++                    dt = point["dt"]
+                 for field in ("k_lin", "k_ang", "k_contact", "kd_lin", "kd_ang", "kd_contact"):
+-                    getattr(model, field)[world] = point[field]
+-                self.collider.friction_scale[world] = 1.
++                    getattr(model, field)[world].fill_(point[field])
++                self.collider.friction_scale[world].fill_(1.)
+                 model.dof_ke[dof], model.dof_kd[dof] = self.base["ke"][dof], self.base["kd"][dof]
+                 model.dof_armature[dof] = self.base["armature"][dof]
+-            key = (int(sim.budget[world]), round(float(model.timestep[world]), 4 if dt_range else 9))
++            sim.budget[world].fill_(budget)
++            model.timestep[world].fill_(dt)
++            key = (int(budget), round(float(np.float32(dt)), 4 if dt_range else 9))
+             self.operating_hits[key] = self.operating_hits.get(key, 0) + 1
+@@ -622,9 +628,10 @@ class AssetPool:
+         mask[torch.as_tensor(worlds, device=device)] = True
+-        fresh_start(sim, mask)
+         self.resets += len(worlds)
++        return fresh_start(sim, mask)
+
+
+-def fresh_start(sim: RigidSim, worlds: torch.Tensor):
++def fresh_start(sim: RigidSim, worlds: torch.Tensor, raw: torch.Tensor | None = None):
+     """After new states were written for `worlds` (bool [W]): a fresh optimizer state, joint coordinates read anew,
+-    and each rotation target moved to the turn count of its joint coordinate."""
++    and each rotation target moved to the turn count of its joint coordinate.
++    Return the full pool's raw coordinates for prepare() at this same pose."""
+     model = sim.model
+@@ -636,3 +643,4 @@ def fresh_start(sim: RigidSim, worlds: torch.Tensor):
+         dofs = worlds[model.joint_world[model.dof_joint]]
+-        raw = dof_coordinates(model, *joint_coordinates(model, sim.x, sim.q))
++        if raw is None:
++            raw = sim.coordinates(sim.x, sim.q)
+         turn = 2.0 * math.pi
+@@ -642 +650,2 @@ def fresh_start(sim: RigidSim, worlds: torch.Tensor):
+             sim.dof_value = torch.where(dofs, torch.nan, sim.dof_value)
++    return raw
+diff --git a/training_runtime/leco/_src/rigid/baseline.py b/training_runtime/leco/_src/rigid/baseline.py
+index 54cd9f4..b1f6f13 100644
+--- a/training_runtime/leco/_src/rigid/baseline.py
++++ b/training_runtime/leco/_src/rigid/baseline.py
+@@ -74,2 +74,9 @@ def baseline_features(gradient, history, kinematic, object_ids, object_count, *,
+
++def solve_inertia(inertia, rhs):
++    # Model construction floors all principal moments. Resets only scale by positive mass.
++    # During capture we cannot synchronize to check the solve status on the CPU.
++    check = not (inertia.is_cuda and torch.cuda.is_current_stream_capturing())
++    return torch.linalg.solve_ex(inertia, rhs.unsqueeze(-1), check_errors=check).result.squeeze(-1)
++
++
+ def full_inertia_pose(model, q, omega, target_x, target_q, h, gravity=None):
+@@ -83,3 +90,3 @@ def full_inertia_pose(model, q, omega, target_x, target_q, h, gravity=None):
+         torque = torque + quat_rotate_inv(q, model.body_wrench[:, 3:])
+-    alpha = torch.linalg.solve(model.inertia, torque.unsqueeze(-1)).squeeze(-1)
++    alpha = solve_inertia(model.inertia, torque)
+     half_turn = 0.5 * h * (omega + h * alpha)
+diff --git a/training_runtime/leco/_src/rigid/contact.py b/training_runtime/leco/_src/rigid/contact.py
+index f611f1e..0a3ab44 100644
+--- a/training_runtime/leco/_src/rigid/contact.py
++++ b/training_runtime/leco/_src/rigid/contact.py
+@@ -1,2 +1,3 @@
+ """Collision detection by Newton's collision pipeline, once per time step."""
++import numpy as np
+ import torch
+@@ -30,2 +31,3 @@ class NewtonCollider:
+         self.world_collides = None
++        self.pair_runs = None
+         self.shape_friction = None
+@@ -37,9 +39,6 @@ class NewtonCollider:
+             self.friction_cap = friction_cap
+-        # Newton's rule: two bodies that share a joint do not collide (the world counts as body index `bodies`).
+-        low, high = torch.minimum(model.joint_parent, model.joint_child), torch.maximum(model.joint_parent, model.joint_child)
+-        self.joined = torch.unique(low * (model.bodies + 1) + high)
+
+     @torch.no_grad()
+-    def detect(self, x: torch.Tensor, q: torch.Tensor) -> Contacts:
+-        model, bodies = self.model, self.model.bodies
++    def detect(self, x: torch.Tensor, q: torch.Tensor, worlds: torch.Tensor | None = None) -> Contacts:
++        model = self.model
+         self.body_q[:, :3] = (x - quat_rotate(q, model.com)).float()
+@@ -48,6 +47,29 @@ class NewtonCollider:
+             self.last_body_q = self.body_q.cpu().numpy().copy()
+-        self.pipeline.collide(self.state, self.contacts)
++        pairs = self.pipeline.shape_pairs_filtered
++        if worlds is None or pairs is None or not len(pairs):
++            self.pipeline.collide(self.state, self.contacts)
++        else:
++            # Keep Newton's shape filters. Only worlds starting a new step need fresh contacts.
++            if self.pair_runs is None:
++                # A global ground plane has world -1. Its partner gives the world of the pair.
++                # Cache views of consecutive runs so we needn't scan millions of pairs each step.
++                shape_world = self.pipeline.model.shape_world.numpy()
++                a, b = pairs.numpy().T
++                owner = np.maximum(shape_world[a], shape_world[b]).clip(min=0)
++                starts = np.r_[0, np.flatnonzero(owner[1:] != owner[:-1]) + 1]
++                sizes = np.diff(np.append(starts, len(owner)))
++                runs = wp.to_torch(pairs).split(sizes.tolist())
++                self.pair_runs = list(zip(owner[starts].tolist(), runs, strict=True))
++            active = worlds if self.world_collides is None else worlds & self.world_collides
++            enabled = active.tolist()
++            parts = [rows for world, rows in self.pair_runs if enabled[world]]
++            selected = torch.cat(parts) if parts else wp.to_torch(pairs)[:0]
++            self.pipeline.shape_pairs_filtered = wp.from_torch(selected, dtype=wp.vec2i)
++            try:
++                self.pipeline.collide(self.state, self.contacts)
++            finally:
++                self.pipeline.shape_pairs_filtered = pairs
+         return self.unpack(self.contacts, x.dtype)
+
+-    def unpack(self, contacts, dtype, *, filter_joined=True):
++    def unpack(self, contacts, dtype, *, filter_joined=False):
+         """Read frozen contact geometry and the authored material of each contacting pair."""
+@@ -75,2 +97,3 @@ class NewtonCollider:
+             friction = friction * self.friction_scale[world].to(dtype)
++        # Newton already filtered shape pairs. A joint to the world need not exclude the ground.
+         keep = body0 != body1
+@@ -79,6 +102,9 @@ class NewtonCollider:
+         if filter_joined:
+-            keep &= ~torch.isin(torch.minimum(body0, body1) * (bodies + 1) + torch.maximum(body0, body1), self.joined)
++            # Only callers explicitly requesting a body-pair exclusion need this extra mask.
++            low = torch.minimum(model.joint_parent, model.joint_child)
++            high = torch.maximum(model.joint_parent, model.joint_child)
++            pairs = torch.minimum(body0, body1) * (bodies + 1) + torch.maximum(body0, body1)
++            keep &= ~torch.isin(pairs, low * (bodies + 1) + high)
+         rows = keep.nonzero().flatten()
+-        if not filter_joined:
+-            self.contact_rows = rows
++        self.contact_rows = rows
+         ke = None if self.shape_ke is None else 0.5 * (self.shape_ke[shape0] + self.shape_ke[shape1])
+diff --git a/training_runtime/leco/_src/rigid/contact_kernel.py b/training_runtime/leco/_src/rigid/contact_kernel.py
+new file mode 100644
+index 0000000..e32369c
+--- /dev/null
++++ b/training_runtime/leco/_src/rigid/contact_kernel.py
+@@ -0,0 +1,122 @@
++"""FP32 energy and first derivatives for the training graph's frozen margin contacts."""
++import torch
++import warp as wp
++
++# Preserve cancellation at rest in the same operations as lie.quat_rotate.
++wp.set_module_options({"enable_backward": False, "fuse_fp": False})
++
++
++# Match torch.linalg.cross on CUDA. Other multiply-adds must remain separate
++# because the slip is a difference of two nearly equal world-space positions.
++@wp.func_native("return fmaf(a, b, -c * d);")
++def _sub_product(a: float, b: float, c: float, d: float) -> float: ...
++
++
++@wp.func
++def _cross(a: wp.vec3, b: wp.vec3):
++    return wp.vec3(_sub_product(a[1], b[2], a[2], b[1]),
++                   _sub_product(a[2], b[0], a[0], b[2]),
++                   _sub_product(a[0], b[1], a[1], b[0]))
++
++
++@wp.func
++def _dot(a: wp.vec3, b: wp.vec3):
++    # CUDA torch.sum over three contiguous elements combines lanes 0 and 2 first.
++    return (a[0] * b[0] + a[2] * b[2]) + a[1] * b[1]
++
++
++@wp.func
++def _point(x: wp.array(dtype=wp.vec3), q: wp.array(dtype=wp.vec4), body: int, r: wp.vec3):
++    if body == x.shape[0]:
++        return r
++    rot = q[body]
++    u = wp.vec3(rot[0], rot[1], rot[2])
++    t = 2.0 * _cross(u, r)
++    return x[body] + (r + rot[3] * t + _cross(u, t))
++
++
++@wp.func
++def _rotation_grad(rot: wp.vec4, r: wp.vec3, g: wp.vec3):
++    # Transpose derivative of the rotated point, including the scalar quaternion component.
++    u = wp.vec3(rot[0], rot[1], rot[2])
++    t = 2.0 * _cross(u, r)
++    du = _cross(t, g) + 2.0 * _cross(r, rot[3] * g + _cross(g, u))
++    return wp.vec4(du[0], du[1], du[2], _dot(t, g))
++
++
++@wp.kernel
++def _margin(
++    x: wp.array(dtype=wp.vec3), q: wp.array(dtype=wp.vec4),
++    x0: wp.array(dtype=wp.vec3), q0: wp.array(dtype=wp.vec4),
++    body0: wp.array(dtype=wp.int64), body1: wp.array(dtype=wp.int64), world: wp.array(dtype=wp.int64),
++    point0: wp.array(dtype=wp.vec3), point1: wp.array(dtype=wp.vec3),
++    anchor0: wp.array(dtype=wp.vec3), anchor1: wp.array(dtype=wp.vec3),
++    normal: wp.array(dtype=wp.vec3), margin: wp.array(dtype=float),
++    ke: wp.array(dtype=float), kd: wp.array(dtype=float), mu: wp.array(dtype=float),
++    dt: wp.array(dtype=float), velocity: float,
++    energy: wp.array(dtype=wp.vec3), dx: wp.array(dtype=wp.vec3), dq: wp.array(dtype=wp.vec4),
++):
++    i = wp.tid()
++    a, b, w = int(body0[i]), int(body1[i]), int(world[i])
++    n = normal[i]
++    distance = _dot(n, _point(x, q, b, point1[i]) - _point(x, q, a, point0[i])) - margin[i]
++    if distance >= 0.0:
++        return
++    depth = -distance
++    load = ke[i] * depth
++    start = _dot(n, _point(x0, q0, b, point1[i]) - _point(x0, q0, a, point0[i])) - margin[i]
++    approach = wp.max(start - distance, 0.0)
++    travel = wp.min(depth, approach)
++    damper = kd[i] / dt[w] if load > 0.0 else 0.0
++
++    move_a = _point(x, q, a, anchor0[i]) - _point(x0, q0, a, anchor0[i])
++    move_b = _point(x, q, b, anchor1[i]) - _point(x0, q0, b, anchor1[i])
++    slip = move_b - move_a
++    tangent = slip - _dot(slip, n) * n
++    size = wp.sqrt(_dot(tangent, tangent) + 1.0e-24)
++    eps = velocity * dt[w]
++    ratio = wp.min(size / eps, 1.0)
++    work = size * ratio * (1.0 - ratio / 3.0) if size < eps else size - eps / 3.0
++    friction = mu[i] * load
++    wp.atomic_add(energy, w, wp.vec3(0.5 * load * depth, 0.5 * damper * travel * (2.0 * approach - travel),
++                                     friction * work))
++
++    # The derivative with respect to depth is kd / dt * approach on both loaded branches.
++    # Treat the Coulomb load as frozen, as in _contact_energies.
++    gp = (load + damper * approach) * n
++    slope = (2.0 - ratio) / eps if size < eps else 1.0 / size
++    gt = (friction * slope) * tangent
++    ga = gt - _dot(gt, n) * n
++    if a < x.shape[0]:
++        wp.atomic_add(dx, a, gp - ga)
++        wp.atomic_add(dq, a, _rotation_grad(q[a], point0[i], gp) - _rotation_grad(q[a], anchor0[i], ga))
++    if b < x.shape[0]:
++        wp.atomic_add(dx, b, ga - gp)
++        wp.atomic_add(dq, b, _rotation_grad(q[b], anchor1[i], ga) - _rotation_grad(q[b], point1[i], gp))
++
++
++class MarginEnergy(torch.autograd.Function):
++    """Only x and q are differentiable. Each body belongs to exactly one world."""
++
++    @staticmethod
++    def forward(ctx, x, q, model, step):
++        c = step.contacts
++        ke = model.k_contact[c.world] if c.ke is None else c.ke
++        kd = model.kd_contact[c.world] if c.kd is None and model.kd_contact is not None else c.kd
++        mu = model.friction[c.world] if c.friction is None else c.friction
++        a, b = (c.point0, c.point1) if c.anchor0 is None else (c.anchor0, c.anchor1)
++        energy = x.new_zeros((model.worlds, 3))
++        dx, dq = torch.zeros_like(x), torch.zeros_like(q)
++        wp.launch(_margin, dim=len(c.world), inputs=[
++            x.detach(), q.detach(), step.start_x, step.start_q, c.body0, c.body1, c.world, c.point0, c.point1, a, b,
++            c.normal, c.margin, ke * step.contact_scale,
++            torch.zeros_like(ke) if kd is None else kd * step.contact_scale, mu, model.timestep, model.friction_velocity,
++            energy, dx, dq], stream=wp.stream_from_torch(torch.cuda.current_stream(x.device)))
++        ctx.save_for_backward(dx, dq, model.world)
++        return energy.sum(1)
++
++    @staticmethod
++    def backward(ctx, weight):
++        dx, dq, world = ctx.saved_tensors
++        scale = weight[world, None]
++        return dx * scale, dq * scale, None, None
+diff --git a/training_runtime/leco/_src/rigid/energy.py b/training_runtime/leco/_src/rigid/energy.py
+index 54c31c3..c44029d 100644
+--- a/training_runtime/leco/_src/rigid/energy.py
++++ b/training_runtime/leco/_src/rigid/energy.py
+@@ -6,3 +6,3 @@ import torch
+
+-from .lie import quat_exp, quat_relative, quat_log, quat_mul, quat_rotate, quat_rotate_inv
++from .lie import quat_conj, quat_relative, quat_log, quat_mul, quat_rotate, quat_rotate_inv
+ from .model import RigidModel
+@@ -56,6 +56,8 @@ def joint_relative(model: RigidModel, x, q):
+     parent, child = model.joint_parent, model.joint_child
+-    q_parent = quat_mul(qe[parent], model.joint_qp)
+-    x_parent = xe[parent] + quat_rotate(qe[parent], model.joint_xp)
+-    q_child = quat_mul(qe[child], model.joint_qc)
+-    x_child = xe[child] + quat_rotate(qe[child], model.joint_xc)
++    # Row gathers use index_add in backward, avoiding a sort of repeated body indices.
++    parent_q, child_q = qe.index_select(0, parent), qe.index_select(0, child)
++    q_parent = quat_mul(parent_q, model.joint_qp)
++    x_parent = xe.index_select(0, parent) + quat_rotate(parent_q, model.joint_xp)
++    q_child = quat_mul(child_q, model.joint_qc)
++    x_child = xe.index_select(0, child) + quat_rotate(child_q, model.joint_xc)
+     return quat_rotate_inv(q_parent, x_child - x_parent), quat_relative(q_parent, q_child)
+@@ -81,3 +83,3 @@ def rod_measure(model: RigidModel, linear, relative):
+     between the material x axes after the parent axis is carried to the child tangent without twist)."""
+-    rel = relative[model.rod_joint]
++    rel = relative.index_select(0, model.rod_joint)
+     basis = torch.eye(3, dtype=rel.dtype, device=rel.device)
+@@ -92,3 +94,3 @@ def rod_measure(model: RigidModel, linear, relative):
+     twist = torch.atan2((t1 * torch.linalg.cross(carried, m1)).sum(-1), (carried * m1).sum(-1))
+-    return torch.cat((linear[model.rod_joint], binormal[:, :2], twist[:, None]), -1)
++    return torch.cat((linear.index_select(0, model.rod_joint), binormal[:, :2], twist[:, None]), -1)
+
+@@ -115,3 +117,4 @@ def rod_strain(model: RigidModel, x, q):
+ def dof_coordinates(model: RigidModel, linear, angular):
+-    value = torch.where(model.dof_angular[:, None], angular[model.dof_joint], linear[model.dof_joint])
++    value = torch.where(model.dof_angular[:, None],
++                        angular.index_select(0, model.dof_joint), linear.index_select(0, model.dof_joint))
+     return (value * model.dof_axis).sum(-1)
+@@ -131,4 +134,4 @@ def contact_points(contacts: Contacts, x, q):
+     xe, qe = _extended(x, q)
+-    return (xe[contacts.body0] + quat_rotate(qe[contacts.body0], contacts.point0),
+-            xe[contacts.body1] + quat_rotate(qe[contacts.body1], contacts.point1))
++    return (xe.index_select(0, contacts.body0) + quat_rotate(qe.index_select(0, contacts.body0), contacts.point0),
++            xe.index_select(0, contacts.body1) + quat_rotate(qe.index_select(0, contacts.body1), contacts.point1))
+
+@@ -140,4 +143,4 @@ def contact_anchors(contacts: Contacts, x, q):
+     xe, qe = _extended(x, q)
+-    return (xe[contacts.body0] + quat_rotate(qe[contacts.body0], contacts.anchor0),
+-            xe[contacts.body1] + quat_rotate(qe[contacts.body1], contacts.anchor1))
++    return (xe.index_select(0, contacts.body0) + quat_rotate(qe.index_select(0, contacts.body0), contacts.anchor0),
++            xe.index_select(0, contacts.body1) + quat_rotate(qe.index_select(0, contacts.body1), contacts.anchor1))
+
+@@ -326,8 +329,11 @@ def body_gradient(model: RigidModel, x, q, context: StepContext, objective=energ
+     with torch.enable_grad():
+-        step = x.new_zeros((len(x), 6), requires_grad=True)
+-        # Differentiate on the tangent at the supplied pose. Renormalizing the base quaternion
+-        # here can create a spurious torque at the exact inertia target.
+-        q = q.detach()
+-        value = objective(model, x.detach() + quat_rotate(q, step[:, :3]), quat_mul(q, quat_exp(step[:, 3:])), context)
+-        gradient, = torch.autograd.grad(value.sum(), step)
+-    return gradient, value.detach()
++        pos = x.detach().requires_grad_()
++        rot = q.detach().requires_grad_()
++        value = objective(model, pos, rot, context)
++        dx, dq = torch.autograd.grad(value.sum(), (pos, rot), materialize_grads=True)
++    # At zero the pose is unchanged. Apply the transpose Jacobian of the local
++    # translation and right quaternion increment directly, without renormalizing q.
++    frame = q.detach()
++    local_dx = quat_rotate_inv(frame, dx)
++    local_dw = 0.5 * quat_mul(quat_conj(frame), dq)[:, :3]
++    return torch.cat((local_dx, local_dw), -1).detach(), value.detach()
+diff --git a/training_runtime/leco/_src/rigid/scenes.py b/training_runtime/leco/_src/rigid/scenes.py
+index f8d4fbb..ef79d7e 100644
+--- a/training_runtime/leco/_src/rigid/scenes.py
++++ b/training_runtime/leco/_src/rigid/scenes.py
+@@ -633,2 +633,7 @@ class Pool:
+         log_uniform = lambda low, high: float(np.exp(rng.uniform(math.log(low), math.log(high))))
++
++        def as_tensor(value):
++            return torch.from_numpy(np.asarray(value, dtype=np.float32)).to(device, non_blocking=True)
++
++        # Write Python scalars with fill_ to avoid a blocking host copy for each CUDA assignment.
+         for world in worlds:
+@@ -650,3 +655,3 @@ class Pool:
+                 wrench = amplitude * rng.normal(size=(len(x), 6))
+-                model.body_wrench[rows] = torch.as_tensor(wrench, device=device, dtype=torch.float32)
++                model.body_wrench[rows] = as_tensor(wrench)
+             elif world < self.pulse_worlds:
+@@ -663,3 +668,3 @@ class Pool:
+                     effort = weight * half.max() * log_uniform(0.1, 2.0)
+-                    self.motor_effort[world - self.pulse_worlds] = float(rng.choice([-effort, effort]))
++                    self.motor_effort[world - self.pulse_worlds].fill_(float(rng.choice([-effort, effort])))
+             dt = float(rng.uniform(*dt_range) if dt_range else rng.choice(self.ranges["timesteps"]))
+@@ -677,3 +682,2 @@ class Pool:
+             rows = slice(self.offsets[world], self.offsets[world + 1])
+-            as_tensor = lambda value: torch.as_tensor(value, dtype=torch.float32, device=device)
+             sim.x[rows], sim.q[rows], sim.v[rows], sim.w[rows] = as_tensor(x), as_tensor(q), as_tensor(v), as_tensor(w)
+@@ -684,11 +688,17 @@ class Pool:
+                     as_tensor(amplitude), as_tensor(frequency), as_tensor(phase)
+-            model.timestep[world] = dt
+-            model.k_lin[world] = log_uniform(*self.ranges["k_lin"])
+-            model.k_ang[world] = log_uniform(*self.ranges["k_ang"])
+-            model.k_contact[world] = log_uniform(*contact_range)
+-            model.friction[world] = rng.uniform(*self.ranges["friction"])
++            model.timestep[world].fill_(dt)
++            # Sample damping from the FP32 stiffnesses without reading three GPU scalars back.
++            k_lin = float(np.float32(log_uniform(*self.ranges["k_lin"])))
++            k_ang = float(np.float32(log_uniform(*self.ranges["k_ang"])))
++            k_contact = float(np.float32(log_uniform(*contact_range)))
++            model.k_lin[world].fill_(k_lin)
++            model.k_ang[world].fill_(k_ang)
++            model.k_contact[world].fill_(k_contact)
++            model.friction[world].fill_(rng.uniform(*self.ranges["friction"]))
+             if model.kd_lin is not None:
+-                model.kd_lin[world], model.kd_ang[world], model.kd_contact[world] = sample_damping(
+-                    rng, self.ranges["damping"], self.ranges["damping_time"],
+-                    float(model.k_lin[world]), float(model.k_ang[world]), float(model.k_contact[world]))
++                kd_lin, kd_ang, kd_contact = sample_damping(
++                    rng, self.ranges["damping"], self.ranges["damping_time"], k_lin, k_ang, k_contact)
++                model.kd_lin[world].fill_(kd_lin)
++                model.kd_ang[world].fill_(kd_ang)
++                model.kd_contact[world].fill_(kd_contact)
+             dof = slice(self.dof_offsets[world], self.dof_offsets[world + 1])
+@@ -706,6 +716,6 @@ class Pool:
+                 model.dof_ke[dof], model.dof_kd[dof], model.dof_armature[dof] = torch.where(hard, ke, self.rod_ke[dof]), kd, armature
+-                offset = torch.as_tensor(rng.uniform(-0.3, 0.3, dof.stop - dof.start), dtype=torch.float32, device=device)
++                offset = as_tensor(rng.uniform(-0.3, 0.3, dof.stop - dof.start))
+                 self.target_offset[dof] = torch.where(angular, offset, 0.1 * offset) * hard
+-            sim.time[world] = 0.0
+-            sim.budget[world] = int(rng.choice(self.budgets))
++            sim.time[world].fill_(0.0)
++            sim.budget[world].fill_(int(rng.choice(self.budgets)))
+             self.steps_left[world] = 1 if self.distribution == "equilibrium" else int(rng.choice(horizons))
+@@ -721,3 +731,3 @@ class Pool:
+                 self.pulse[world, 3:] = model.inertia[world] @ as_tensor(rng.normal(0, 15, 3))
+-                model.body_wrench[world] = 0
++                model.body_wrench[world].fill_(0)
+         if len(worlds):
+@@ -725,6 +735,6 @@ class Pool:
+             mask[torch.as_tensor(list(worlds), device=device)] = True
++            raw = None
+             if self.drives > 0.0 and len(model.dof_joint):
+-                from .energy import dof_coordinates, joint_coordinates
+                 dofs = mask[model.joint_world[model.dof_joint]]
+-                raw = dof_coordinates(model, *joint_coordinates(model, sim.x, sim.q))
++                raw = sim.coordinates(sim.x, sim.q)
+                 target = torch.maximum(torch.minimum(raw + self.target_offset, model.dof_hi), model.dof_lo)
+@@ -732,3 +742,3 @@ class Pool:
+             from .assets import fresh_start
+-            fresh_start(sim, mask)
+             self.resets += len(worlds)
++            return fresh_start(sim, mask, raw)
+diff --git a/training_runtime/leco/_src/rigid/solver.py b/training_runtime/leco/_src/rigid/solver.py
+index d5329f8..68f4456 100644
+--- a/training_runtime/leco/_src/rigid/solver.py
++++ b/training_runtime/leco/_src/rigid/solver.py
+@@ -8,3 +8,3 @@ from ..nn.features import packed_node_features
+ from ..sim.state import History
+-from .baseline import baseline_features, full_inertia_pose, soft_clip
++from .baseline import baseline_features, full_inertia_pose, soft_clip, solve_inertia
+ from .energy import (StepContext, _wrap, body_gradient, continuous_coordinates, dahl_advance, dof_coordinates, energy, energy_terms,
+@@ -164,16 +164,14 @@ class RigidSim:
+
+-    @torch.no_grad()
+-    def prepare(self, worlds: torch.Tensor | None = None, *, pose_guess: str | None = None):
+-        """Start a time step at the inertial pose and detect the contacts of this step.
++    def coordinates(self, x, q):
++        return dof_coordinates(self.model, *joint_coordinates(self.model, x, q))
+
+-        `worlds` (bool [W]) limits this to some worlds; the others stay inside their current step."""
++    def inertial_target(self, x, q, v, w, time, h):
+         model = self.model
+-        h = model.timestep[model.world][:, None]
+-        angular_momentum = (model.inertia @ self.w[:, :, None]).squeeze(-1)
++        angular_momentum = (model.inertia @ w[:, :, None]).squeeze(-1)
+         # Evaluate the free spin midway through the step in the rotating body frame.
+-        mid_momentum = quat_rotate_inv(quat_exp(0.5 * h * self.w), angular_momentum)
+-        spin = torch.linalg.solve(model.inertia, mid_momentum.unsqueeze(-1)).squeeze(-1)
+-        target_x = self.x + h * self.v
+-        target_q = quat_normalize(quat_mul(self.q, quat_exp(h * spin)))
+-        target_q = torch.where((spin == 0).all(-1, keepdim=True), self.q, target_q)
++        mid_momentum = quat_rotate_inv(quat_exp(0.5 * h * w), angular_momentum)
++        spin = solve_inertia(model.inertia, mid_momentum)
++        target_x = x + h * v
++        target_q = quat_normalize(quat_mul(q, quat_exp(h * spin)))
++        target_q = torch.where((spin == 0).all(-1, keepdim=True), q, target_q)
+         fixed = model.kinematic
+@@ -181,6 +179,31 @@ class RigidSim:
+             driver = self.driver
+-            kin_x, kin_q = driver.pose((self.time + model.timestep)[model.world[driver.bodies]])
++            kin_x, kin_q = driver.pose((time + model.timestep)[model.world[driver.bodies]])
+             target_x[driver.bodies], target_q[driver.bodies] = kin_x, kin_q
+             fixed = fixed.clone()
+-            fixed[driver.bodies] = False
++            fixed.index_fill_(0, driver.bodies, False)
++        return target_x, target_q, fixed
++
++    def full_pose(self, q, w, target_x, target_q, h, gravity):
++        return full_inertia_pose(self.model, q, w, target_x, target_q, h, gravity=gravity)
++
++    def end_spin(self, q, w, new_q, target_q, h):
++        model = self.model
++        turn = quat_relative(q, new_q)
++        # Free rotation carries constant world angular momentum. The optimized rotation
++        # relative to the inertia target contributes the impulse from the step objective.
++        start_momentum = (model.inertia @ w.unsqueeze(-1)).squeeze(-1)
++        end_momentum = quat_rotate_inv(turn, start_momentum)
++        free_spin = solve_inertia(model.inertia, end_momentum)
++        correction = quat_log(quat_relative(target_q, new_q)) / h
++        return torch.where(model.kinematic[:, None], quat_log(turn) / h, free_spin + correction)
++
++    @torch.no_grad()
++    def prepare(self, worlds: torch.Tensor | None = None, *, pose_guess: str | None = None,
++                raw_dof: torch.Tensor | None = None):
++        """Start a time step at the inertial pose and detect the contacts of this step.
++
++        `worlds` (bool [W]) limits this to some worlds; the others stay inside their current step."""
++        model = self.model
++        h = model.timestep[model.world][:, None]
++        target_x, target_q, fixed = self.inertial_target(self.x, self.q, self.v, self.w, self.time, h)
+         if self.kinematic_target is not None:
+@@ -190,3 +213,4 @@ class RigidSim:
+             fixed[bodies] = False
+-        target_x[fixed], target_q[fixed] = self.x[fixed], self.q[fixed]
++        target_x = torch.where(fixed[:, None], self.x, target_x)
++        target_q = torch.where(fixed[:, None], self.q, target_q)
+         start_dof = start_rate = None
+@@ -195,3 +219,3 @@ class RigidSim:
+             # first step when a joint starts beyond half a turn.
+-            raw = dof_coordinates(model, *joint_coordinates(model, self.x, self.q))
++            raw = raw_dof if raw_dof is not None else self.coordinates(self.x, self.q)
+             last = self.dof_value
+@@ -261,3 +285,3 @@ class RigidSim:
+                     gravity = gravity * weight
+-                guess_x, guess_q = full_inertia_pose(model, self.q, self.w, target_x, target_q, h, gravity=gravity)
++                guess_x, guess_q = self.full_pose(self.q, self.w, target_x, target_q, h, gravity)
+             if mode == "velocity" or modes is not None:
+@@ -286,3 +310,3 @@ class RigidSim:
+         if self.collider is not None:
+-            new = self.collider.detect(pose_x, pose_q)
++            new = self.collider.detect(pose_x, pose_q, worlds)
+             keep = (~worlds[old.contacts.world]).nonzero().flatten()
+@@ -349,13 +373,12 @@ class RigidSim:
+         bad_body = ~torch.isfinite(update).all(-1) | (new_x.abs().amax(-1) > self.position_limit)
+-        bad_world = torch.zeros(model.worlds, dtype=torch.bool, device=after.device).index_fill_(0, model.world[bad_body], True)
+-        if self.baseline:
+-            valid = torch.isfinite(after) & ~bad_world
+-        elif self.local_scale:
+-            bad_world = bad_world.index_fill(0, model.world[~torch.isfinite(log_scale).all(-1)], True)
+-            valid = torch.isfinite(after) & ~bad_world
+-        else:
+-            valid = torch.isfinite(after) & torch.isfinite(log_scale).all(dim=(1, 2)) & ~bad_world
+         if self.baseline:
+             scale_ok = torch.isfinite(scale) & torch.isfinite(body_log_scale) & torch.isfinite(stored_update)
+-            valid &= torch.segment_reduce(scale_ok.all(-1).to(x.dtype), "min", lengths=model.lengths).bool()
++            bad_body |= ~scale_ok.all(-1)
++        elif self.local_scale:
++            bad_body |= ~torch.isfinite(log_scale).all(-1)
++        # Reduce the fixed body rows without materializing a variable-length list of failed bodies.
++        bad_world = torch.segment_reduce(bad_body.to(x.dtype), "max", lengths=model.lengths, unsafe=True, initial=0.).bool()
++        valid = torch.isfinite(after) & ~bad_world
++        if not self.baseline and not self.local_scale:
++            valid &= torch.isfinite(log_scale).all(dim=(1, 2))
+         history = History(raw_gradient, stored_update, log_scale.detach(), self.history.shifted())
+@@ -415,10 +438,3 @@ class RigidSim:
+             self.dahl = (strain, change, dahl_advance(change, last_change, stress, limit, model.rod_dahl_tau[:, None]))
+-        turn = quat_relative(self.q, new_q)
+-        # Free rotation carries constant world angular momentum. The optimized rotation
+-        # relative to the inertia target contributes the impulse from the step objective.
+-        start_momentum = (model.inertia @ self.w.unsqueeze(-1)).squeeze(-1)
+-        end_momentum = quat_rotate_inv(turn, start_momentum)
+-        free_spin = torch.linalg.solve(model.inertia, end_momentum.unsqueeze(-1)).squeeze(-1)
+-        correction = quat_log(quat_relative(self.context.target_q, new_q)) / h
+-        w = torch.where(model.kinematic[:, None], quat_log(turn) / h, free_spin + correction)
++        w = self.end_spin(self.q, self.w, new_q, self.context.target_q, h)
+         if worlds is None:
+diff --git a/training_runtime/leco/_src/rigid/training_graph.py b/training_runtime/leco/_src/rigid/training_graph.py
+index 5d68bdd..d414ecc 100644
+--- a/training_runtime/leco/_src/rigid/training_graph.py
++++ b/training_runtime/leco/_src/rigid/training_graph.py
+@@ -8,2 +8,22 @@ from .energy import _body_terms, _contact_terms
+
++def capture_training_motion(sim):
++    """Replay the fixed-size calculations between iterations on a training pool.
++
++    Pose and velocity storage changes on each step. The driver and model buffers
++    stay in place. Random sampling and variable-length contact queries stay eager.
++    """
++    def capture(fn, *args):
++        samples = tuple(x.detach().clone() for x in args)
++        return torch.cuda.make_graphed_callables(fn, samples, num_warmup_iters=1)
++
++    x, q = sim.x, sim.q
++    h = sim.model.timestep[sim.model.world, None]
++    sim.inertial_target = capture(sim.inertial_target, x, q, sim.v, sim.w, sim.time, h)
++    sim.end_spin = capture(sim.end_spin, q, sim.w, q, q, h)
++    if len(sim.model.dof_joint):
++        sim.coordinates = capture(sim.coordinates, x, q)
++    if sim.network.pose_guess != "velocity":
++        sim.full_pose = capture(sim.full_pose, q, sim.w, x, q, h, sim.model.gravity[sim.model.world])
++
++
+ class _ContactGraph:
+@@ -33,2 +53,5 @@ class _ContactGraph:
+             ctx = replace(template, start_x=start_x, start_q=start_q)
++            if pos.dtype == torch.float32:
++                from .contact_kernel import MarginEnergy
++                return (MarginEnergy.apply(pos, rot, model, ctx),)
+             return tuple(_contact_terms(model, pos, rot, ctx).values())
+@@ -64,3 +87,3 @@ class _ContactGraph:
+ def capture_training_energy(sim, *, graph_contacts=True):
+-    """Reuse the eager FP32 kernels and their backward pass across solver iterations.
++    """Replay body energies and the frozen contact objective across solver iterations.
+
+diff --git a/training_runtime/multigpu.py b/training_runtime/multigpu.py
+index c33b964..e9f6728 100644
+--- a/training_runtime/multigpu.py
++++ b/training_runtime/multigpu.py
+@@ -40,4 +40,4 @@ def shard(args, rank, size):
+
+-def synchronize(network, valid, worlds):
+-    """Reduce sums before the global mean. All ranks take the same skip decision."""
++def begin_gradient_sync(network, valid, worlds):
++    """Launch a summed reduction and return the function that installs the global mean."""
+     import torch
+@@ -50,9 +50,14 @@ def synchronize(network, valid, worlds):
+     pieces = [p.grad.flatten() if valid else torch.zeros_like(p).flatten() for p in params]
+-    flat = torch.cat([*pieces, params[0].new_tensor([float(not valid)])])
+-    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+-    if flat[-1].item() or not flat[:-1].isfinite().all().item():
+-        return False
+-    grads = flat[:-1].div_(worlds).split([p.numel() for p in params])
+-    for p, g in zip(params, grads, strict=True):
+-        p.grad = g.view_as(p)
+-    return True
++    flat = torch.cat([*pieces, params[0].new_full((1,), float(not valid))])
++    work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, async_op=True)
++
++    def finish():
++        work.wait()
++        if not ((flat[-1] == 0) & flat[:-1].isfinite().all()).item():
++            return False
++        grads = flat[:-1].div_(worlds).split([p.numel() for p in params])
++        for p, g in zip(params, grads, strict=True):
++            p.grad = g.view_as(p)
++        return True
++
++    return finish
+diff --git a/training_runtime/tests/test_partial_steps.py b/training_runtime/tests/test_partial_steps.py
+new file mode 100644
+index 0000000..d908d47
+--- /dev/null
++++ b/training_runtime/tests/test_partial_steps.py
+@@ -0,0 +1,70 @@
++"""Regression cases for partial steps, resets and Newton contact filters."""
++import unittest
++
++import newton
++import numpy as np
++import torch
++import warp as wp
++
++from leco._src.nn.network import LearnedOptimizer
++from leco._src.rigid.contact import NewtonCollider
++from leco._src.rigid.model import from_newton, newton_poses
++from leco._src.rigid.scenes import JointSpec, Pool, WorldSpec, build_model
++
++
++def network():
++    return LearnedOptimizer(width=32, rigid_baseline=True, history_window=3, vector_size=6,
++                            scale_split=True, use_pin_feature=False)
++
++
++class RigidInvariantsTest(unittest.TestCase):
++    def test_partial_detection_keeps_active_ground_contacts(self):
++        hinge = WorldSpec([np.full(3, .1)], [JointSpec("revolute")], root_position=np.array([0., 0., .08]))
++        native, model = build_model([hinge] * 3, device="cpu")
++        collider = NewtonCollider(native, model)
++        x, q = newton_poses(native, device="cpu")
++        pairs = collider.pipeline.shape_pairs_filtered
++        full = collider.detect(x, q)
++        self.assertEqual(full.world.bincount().tolist(), [4, 4, 4])
++        collider.world_collides = torch.tensor([True, False, True])
++        for active in ([False, True, True], [False, True, False], [True, True, True]):
++            contacts = collider.detect(x, q, torch.tensor(active))
++            keep = (torch.tensor(active) & collider.world_collides)[full.world]
++            self.assertIs(collider.pipeline.shape_pairs_filtered, pairs)
++            for key, value in vars(full).items():
++                if value is not None:
++                    torch.testing.assert_close(getattr(contacts, key), value[keep])
++        collider.world_collides.fill_(True)
++        self.assertEqual(len(collider.detect(x, q).world), 12)
++
++    def test_reset_coordinates_match_recomputation(self):
++        pool = Pool(network(), worlds=6, seed=311, device="cpu", joints=("revolute",), drives=1.)
++        sim = pool.sim
++        pool.reset(range(6), (1,))
++        sim.prepare()
++        raw = pool.reset([0, 3], (2,))
++        self.assertIsNotNone(raw)
++        mask = torch.tensor([True, True, False, True, False, False])
++        previous = sim.dof_value.clone()
++        sim.prepare(mask, raw_dof=raw)
++        cached = sim.context
++        sim.dof_value = previous
++        sim.prepare(mask)
++        torch.testing.assert_close(cached.start_dof, sim.context.start_dof, rtol=0, atol=0)
++        torch.testing.assert_close(cached.start_dof_rate, sim.context.start_dof_rate, rtol=0, atol=0)
++
++    def test_parent_and_shape_filters_follow_newton(self):
++        for parent_filter, pair_filter, count in [(False, False, 1), (True, False, 0), (False, True, 0)]:
++            with self.subTest(parent_filter=parent_filter, pair_filter=pair_filter):
++                builder = newton.ModelBuilder()
++                a, b = [builder.add_link(xform=wp.transform((x, 0., 0.), wp.quat_identity())) for x in (0., .18)]
++                shapes = [builder.add_shape_sphere(body, radius=.1) for body in (a, b)]
++                root = builder.add_joint_free(a)
++                hinge = builder.add_joint_revolute(a, b, collision_filter_parent=parent_filter)
++                builder.add_articulation([root, hinge])
++                if pair_filter:
++                    builder.add_shape_collision_filter_pair(*shapes)
++                native = builder.finalize(device="cpu")
++                collider = NewtonCollider(native, from_newton(native, device="cpu"))
++                contacts = collider.detect(*newton_poses(native, device="cpu"))
++                self.assertEqual(len(contacts.world), count)
+diff --git a/training_runtime/tests/test_training_motion.py b/training_runtime/tests/test_training_motion.py
+new file mode 100644
+index 0000000..ae4206f
+--- /dev/null
++++ b/training_runtime/tests/test_training_motion.py
+@@ -0,0 +1,93 @@
++"""Cross-check training shortcuts against the eager rigid objective and motion."""
++from types import SimpleNamespace
++import unittest
++
++import torch
++
++from leco._src.nn.network import LearnedOptimizer
++from leco._src.rigid.energy import Contacts, StepContext, _contact_terms, body_gradient
++from leco._src.rigid.lie import quat_exp, quat_mul, quat_normalize, quat_rotate
++from leco._src.rigid.scenes import Pool
++from leco._src.rigid.training_graph import capture_training_motion
++
++
++def test_local_gradient_matches_differentiating_the_increment():
++    rng = torch.Generator().manual_seed(7)
++    x, force, torque = [torch.randn(50, 3, generator=rng, dtype=torch.float64) for _ in range(3)]
++    q = quat_normalize(torch.randn(50, 4, generator=rng, dtype=torch.float64))
++
++    def objective(model, pos, rot, context):
++        return (pos * force).sum(-1) + (quat_rotate(rot, force) * torque).sum(-1)
++
++    delta = x.new_zeros((len(x), 6), requires_grad=True)
++    pos = x + quat_rotate(q, delta[:, :3])
++    rot = quat_mul(q, quat_exp(delta[:, 3:]))
++    expected, = torch.autograd.grad(objective(None, pos, rot, None).sum(), delta)
++    actual, _ = body_gradient(None, x, q, None, objective)
++    torch.testing.assert_close(actual, expected, rtol=1.e-12, atol=1.e-12)
++    # A pure translation objective must give exactly zero torque.
++    linear, _ = body_gradient(None, x, q, None, lambda m, pos, rot, ctx: pos.sum(1))
++    assert not linear[:, 3:].any() and not linear.requires_grad
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "CUDA training kernels")
++class TrainingMotionTest(unittest.TestCase):
++    def test_motion_replay_reads_reset_values(self):
++        net = LearnedOptimizer(width=32, rigid_baseline=True, history_window=3, vector_size=6,
++                               scale_split=True, use_pin_feature=False, pose_guess="mixed").cuda()
++        pool = Pool(net, worlds=16, seed=311, joints=("revolute",), drives=1., dt_range=(.001, .020))
++        sim = pool.sim
++        pool.reset(range(16), (1,))
++        sim.prepare()
++        capture_training_motion(sim)
++        for indices in ([0, 3, 5], [2, 4, 6, 8]):
++            pool.reset(indices, (2,))
++            h = sim.model.timestep[sim.model.world, None]
++            x, q = sim.candidate
++            for name, args in [
++                ("coordinates", (sim.x, sim.q)),
++                ("inertial_target", (sim.x, sim.q, sim.v, sim.w, sim.time, h)),
++                ("end_spin", (sim.q, sim.w, q, sim.context.target_q, h)),
++                ("full_pose", (sim.q, sim.w, x, q, h, sim.model.gravity[sim.model.world])),
++            ]:
++                expected = getattr(type(sim), name)(sim, *args)
++                torch.testing.assert_close(getattr(sim, name)(*args), expected, atol=0, rtol=0)
++            mask = torch.ones_like(sim.frozen)
++            sim.finish(mask)
++            sim.prepare(mask)
++
++    def test_contact_derivative_with_frozen_load(self):
++        from leco._src.rigid.contact_kernel import MarginEnergy
++
++        # Include static and dynamic endpoints, shared bodies, both slip branches,
++        # separating and closing contacts, and unequal upstream weights.
++        rng = torch.Generator(device="cuda").manual_seed(87)
++        rand = lambda n, k: torch.randn(n, k, device="cuda", generator=rng)
++        n = 64
++        world = torch.arange(n, device="cuda") // 2
++        model = SimpleNamespace(world=world, worlds=n//2, bodies=n, friction_velocity=.01,
++                                timestep=torch.full((n//2,), .01, device="cuda"),
++                                k_contact=torch.full((n//2,), 1.e4, device="cuda"),
++                                kd_contact=None, friction=torch.full((n//2,), .4, device="cuda"))
++        x = .01 * rand(n, 3)
++        q = quat_normalize(rand(n, 4))
++        ids = torch.arange(4*n, device="cuda") % n
++        other = torch.where(ids % 3 == 0, n, ids ^ 1)
++        normal = torch.nn.functional.normalize(rand(4*n, 3), dim=1)
++        r, s = .01 * rand(4*n, 3), .01 * rand(4*n, 3)
++        c = Contacts(ids, other, r, s, normal, .02 * rand(4*n, 1).flatten(), world[ids])
++        for shift in (1.e-5, .03):
++            if shift == .03:
++                c.anchor0, c.anchor1 = 1.1 * r, .9 * s
++                c.kd = 100. * torch.ones_like(c.margin)
++                c.ke, c.friction = model.k_contact[c.world], model.friction[c.world]
++            start = x + shift * rand(n, 3)
++            step = StepContext(x, q, start, q, c, .7, margin_contact=True)
++            weights = rand(n//2, 1).flatten()
++            pos, rot = x.detach().requires_grad_(), q.detach().requires_grad_()
++            expected = sum(_contact_terms(model, pos, rot, step).values())
++            actual = MarginEnergy.apply(pos, rot, model, step)
++            torch.testing.assert_close(actual, expected, atol=1.e-4, rtol=2.e-5)
++            ref = torch.autograd.grad(expected, (pos, rot), weights)
++            got = torch.autograd.grad(actual, (pos, rot), weights)
++            torch.testing.assert_close(got, ref, atol=.005, rtol=1.e-4)
+diff --git a/training_runtime/train_rigid.py b/training_runtime/train_rigid.py
+index fab3d7e..e1917ed 100644
+--- a/training_runtime/train_rigid.py
++++ b/training_runtime/train_rigid.py
+@@ -296,3 +296,4 @@ def main():
+         if baseline and args.graph_energy:
+-            from leco._src.rigid.training_graph import capture_training_energy
++            from leco._src.rigid.training_graph import capture_training_energy, capture_training_motion
++            capture_training_motion(pool.sim)
+             pool.sim.objective = capture_training_energy(pool.sim, graph_contacts=args.graph_contacts)
+@@ -331,12 +332,11 @@ def main():
+             monitor.begin_reduce()
+-        update = multigpu.synchronize(network, all_valid, global_worlds)
++        finish_sync = multigpu.begin_gradient_sync(network, all_valid, global_worlds)
++        # Profiling measures the isolated collective. In training, advance the detached
++        # simulation while NCCL reduces the gradients on its own stream.
++        update = None
+         if monitor and monitor.profile:
++            update = finish_sync()
+             monitor.end_reduce()
+-        if update:
+-            for optimizer in optimizers.values():
+-                optimizer.step()
+-        else:
+-            skipped += 1
+         logging = step % args.log_every == 0 or step == first
+-        record = dict(rank=rank, step=step, effective_updates=step - skipped)
++        record = dict(rank=rank, step=step)
+         for name, pool in active:
+@@ -372,3 +372,3 @@ def main():
+                     horizons = (1, 1, 2, 2, 4, 8) + horizons
+-                pool.reset(reset, horizons)
++                raw_dof = pool.reset(reset, horizons)
+                 if name == "chains" and args.link_variant_worlds:
+@@ -378,3 +378,3 @@ def main():
+                 try:
+-                    sim.prepare(done)
++                    sim.prepare(done, raw_dof=raw_dof)
+                 except RuntimeError:
+@@ -391,2 +391,9 @@ def main():
+                     record[name].update(variant_resets=variant_resets, variant_failures=variant_failures)
++        if update is None:
++            update = finish_sync()
++        if update:
++            for optimizer in optimizers.values():
++                optimizer.step()
++        else:
++            skipped += 1
+         if logging:
+@@ -398,3 +405,4 @@ def main():
+                 record["equilibrium_batches"] = (step + 3) // 5
+-            record.update(rate=rate, contact_scale=contact_scale, skipped=skipped, horizons=list(active_horizons(step, unlock)),
++            record.update(effective_updates=step - skipped, rate=rate, contact_scale=contact_scale,
++                          skipped=skipped, horizons=list(active_horizons(step, unlock)),
+                           seconds=round(time.monotonic() - started, 1))
