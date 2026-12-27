@@ -142,12 +142,12 @@ class BatchedOptimizer(NeDOReduced):
             # Keep each world's last valid iterate while other worlds finish their budgets.
             self.log.copy_(torch.where(self.active[:, None], logs, self.log))
             pair = torch.stack((self.previous, applied), dim=-1).unsqueeze(2)
-            shifted = torch.cat((pair, h[:, :, :2]), dim=2)
+            shifted = torch.cat((pair, h[:, :, :-1]), dim=2)
             h.copy_(torch.where(self.active[:, None, None, None], shifted, h))
             return
         self.log.copy_(logs)
-        h[:, :, 2].copy_(h[:, :, 1])
-        h[:, :, 1].copy_(h[:, :, 0])
+        for i in range(h.shape[2] - 1, 0, -1):
+            h[:, :, i].copy_(h[:, :, i - 1])
         h[:, :, 0, 0].copy_(self.previous)
         h[:, :, 0, 1].copy_(applied)
 

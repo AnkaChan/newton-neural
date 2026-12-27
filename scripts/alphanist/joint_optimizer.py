@@ -10,6 +10,7 @@ import torch
 import warp as wp
 from embodied import BatchedOptimizer
 from torch import nn
+from transfer import bind_transfer, configure_transfer, encode_transfer, radial_direction
 
 from newton_neural._src.nedo.network import NeDONetwork
 from newton_neural.nedo import NeuralReducedOptimizer
@@ -45,7 +46,7 @@ class SharedJointOptimizer(BatchedOptimizer):
             hierarchy = saved.get("hierarchy", "none") if saved else "none"
         if acceleration_scale is None:
             # Fresh G2 runs train directly in acceleration units. Replay preserves checkpoint units.
-            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10, 11, 12))
+            acceleration_scale = g2 and (saved is None or saved.get("version") in (9, 10, 11, 12, 13))
         if acceleration_scale and not g2:
             raise ValueError("Acceleration scales require G2 with feedback and per-articulation absolute scales")
         if convert_g2 and (not acceleration_scale or checkpoint is None):
@@ -54,7 +55,7 @@ class SharedJointOptimizer(BatchedOptimizer):
         legacy = convert_g2 or (saved is not None and saved.get("version") == 9)
         self.direct_log_feedback = acceleration_scale and not legacy
         if sender_decoder is None:
-            sender_decoder = saved is not None and saved.get("version") in (11, 12)
+            sender_decoder = saved is not None and saved.get("version") in (11, 12, 13)
         if sender_decoder and not self.direct_log_feedback:
             raise ValueError("The sender decoder requires direct acceleration G2")
         if self.direct_log_feedback:
@@ -147,6 +148,8 @@ class SharedJointOptimizer(BatchedOptimizer):
         if hierarchy != "none":
             self.weights.metadata.update(version=12, hierarchy=hierarchy, articulation_width=64)
         if saved is not None:
+            if saved.get("version") == 13:
+                configure_transfer(self.weights, **saved["transfer"])
             expected = {**self.weights.metadata, "root_weights": "shared", "scope": scale_by}
             if any(saved.get(k) != v for k, v in expected.items()):
                 raise ValueError("Incompatible shared joint checkpoint")
@@ -206,6 +209,10 @@ class SharedJointOptimizer(BatchedOptimizer):
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()
         self.inv_degree = self.target.bincount(minlength=batch * self.nodes).float().reciprocal()[:, None]
 
+        self.transfer = self.weights.metadata.get("transfer")
+        if self.transfer:
+            bind_transfer(self)
+
     def initialize(self, qpos):
         super().initialize(qpos)
         if hasattr(self.weights, "articulation"):
@@ -254,29 +261,32 @@ class SharedJointOptimizer(BatchedOptimizer):
     def forward(self, gradient):
         self.previous = gradient
         batch = len(gradient)
-        tiny = torch.finfo(gradient.dtype).tiny
-        zeros = gradient.new_zeros(batch, len(self.counts))
-        peaks = zeros.scatter_reduce(1, self.groups, gradient.abs(), "amax").clamp_min(tiny)
-        scaled = gradient / peaks.gather(1, self.groups)
-        rms = peaks * (zeros.scatter_add(1, self.groups, scaled.square()) / self.counts).sqrt()
-        if self.previous_scale or self.log_rms:
-            if self.previous_scale:
-                # Restore empty slots for trees with only one active physical unit.
-                previous = self.log.detach()
-                if not self.direct_log_feedback:
-                    previous = (previous - self._initial_log_scale) / math.log(10)
-                units = zeros.index_copy(1, self._selection, previous)
-            else:
-                units = torch.where(self.active_units, rms.log10(), 0.0)
-            feedback = 10 * torch.tanh(units / 10)
-            self.features[:, :, 48:].copy_(feedback.view(batch, -1, 2).index_select(1, self.tree_ids))
-        rms = rms.gather(1, self.groups).clamp_min(tiny)
-        pairs = torch.stack((self.history[..., 0] / rms.unsqueeze(-1), self.history[..., 1]), -1)
-        values = torch.cat(((gradient / rms).unsqueeze(-1), pairs.flatten(2)), 2)
-        self.padded.index_copy_(1, self.slots, 10 * torch.tanh(values / 10))
-        self.features[:, :, :42].view(batch, self.nodes, 7, 6).copy_(
-            self.padded.view(batch, self.nodes, 6, 7).transpose(2, 3)
-        )
+        if self.transfer:
+            encode_transfer(self, gradient)
+        else:
+            tiny = torch.finfo(gradient.dtype).tiny
+            zeros = gradient.new_zeros(batch, len(self.counts))
+            peaks = zeros.scatter_reduce(1, self.groups, gradient.abs(), "amax").clamp_min(tiny)
+            scaled = gradient / peaks.gather(1, self.groups)
+            rms = peaks * (zeros.scatter_add(1, self.groups, scaled.square()) / self.counts).sqrt()
+            if self.previous_scale or self.log_rms:
+                if self.previous_scale:
+                    # Restore empty slots for trees with only one active physical unit.
+                    previous = self.log.detach()
+                    if not self.direct_log_feedback:
+                        previous = (previous - self._initial_log_scale) / math.log(10)
+                    units = zeros.index_copy(1, self._selection, previous)
+                else:
+                    units = torch.where(self.active_units, rms.log10(), 0.0)
+                feedback = 10 * torch.tanh(units / 10)
+                self.features[:, :, 48:].copy_(feedback.view(batch, -1, 2).index_select(1, self.tree_ids))
+            rms = rms.gather(1, self.groups).clamp_min(tiny)
+            pairs = torch.stack((self.history[..., 0] / rms.unsqueeze(-1), self.history[..., 1]), -1)
+            values = torch.cat(((gradient / rms).unsqueeze(-1), pairs.flatten(2)), 2)
+            self.padded.index_copy_(1, self.slots, 10 * torch.tanh(values / 10))
+            self.features[:, :, :42].view(batch, self.nodes, 7, 6).copy_(
+                self.padded.view(batch, self.nodes, 6, 7).transpose(2, 3)
+            )
         net = self.weights
         features = self.features.flatten(0, 1)
         # Native and replayed training worlds all share this network, including the optional sender.
@@ -292,9 +302,15 @@ class SharedJointOptimizer(BatchedOptimizer):
             direction_delta, scale_delta = net.articulation(pooled, self.articulation_graph)
             direction_hidden = direction_hidden + direction_delta.index_select(1, self.tree_ids).flatten(0, 1)
             scale_hidden = scale_hidden + scale_delta.index_select(1, self.tree_ids).flatten(0, 1)
-        direction = net.direction_head(direction_hidden).view(batch, -1).index_select(1, self.slots).tanh()
+        logits = net.direction_head(direction_hidden).view(batch, self.nodes, 6)
+        if self.transfer and self.transfer["radial"]:
+            direction = radial_direction(logits, self.features[:, :, 42:48]).flatten(1).index_select(1, self.slots)
+        else:
+            direction = logits.flatten(1).index_select(1, self.slots).tanh()
         nodes = scale_hidden.view(batch, self.nodes, -1)
-        if self.scale_by == "embodiment":
+        if self.transfer and self.transfer["joint_scale"]:
+            raw = net.scale_head(nodes).flatten(1).index_select(1, self._selection)
+        elif self.scale_by == "embodiment":
             pooled = torch.bmm(self.pool.expand(batch, -1, -1), nodes)
             raw = net.scale_head(pooled).flatten(1).index_select(1, self._selection)
         else:

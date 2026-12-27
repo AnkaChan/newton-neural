@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Verify reduced input normalization and the maps from padded channels back to real joints."""
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import torch
+import warp as wp
+from joint_optimizer import SharedJointOptimizer
+from transfer import configure_transfer, encode_transfer, radial_direction, soft_rms
+
+
+def bind(**changes):
+    import mujoco
+
+    trees = [("free", "hinge", "slide"), ("ball",)]
+    fragment = '<geom type="sphere" size=".1"/>'
+    model = mujoco.MjModel.from_xml_string(
+        f'<mujoco><worldbody><body><freejoint/>{fragment}<body><joint/>{fragment}<body><joint type="slide"/>{fragment}'
+        f'</body></body></body><body><joint type="ball"/>{fragment}</body></worldbody></mujoco>'
+    )
+    kwargs = {"width": 32, "mlp_width": 48, "absolute_scale": True, "previous_scale": True, "scale_by": "embodiment"}
+    net = SharedJointOptimizer(trees, **kwargs, sender_decoder=True, hierarchy="component")
+    configure_transfer(net.weights, **changes)
+    with TemporaryDirectory() as temp:
+        path = Path(temp) / "test.pt"
+        torch.save(
+            dict(**net.weights.metadata, root_weights="shared", scope="embodiment", network=net.weights.state_dict()),
+            path,
+        )
+        net = SharedJointOptimizer(trees, path, **kwargs)
+    net.bind(SimpleNamespace(device=wp.get_device("cpu"), mj_model=model, mjw_data=SimpleNamespace(nworld=1)))
+    return net, torch.tensor(model.qpos0, dtype=torch.float32)[None]
+
+
+class TestReducedTransfer(unittest.TestCase):
+    def test_mask(self):
+        x = torch.tensor([[77.0, -11.0, 3.0, 1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0, 2.0, -3.0]], requires_grad=True)
+        mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
+        y = radial_direction(x, mask)
+        torch.testing.assert_close(y[0, 2], torch.asinh(x[0, 2]))
+        torch.testing.assert_close(y[0, 3:].norm(), torch.asinh(x[0, 3:].norm()))
+        self.assertFalse(y[mask == 0].any())
+        y.sum().backward()
+        self.assertFalse(x.grad[mask == 0].any())
+        torch.testing.assert_close(x.grad[1, :3], torch.ones(3))
+
+    def test_units(self):
+        opt, _ = bind()
+        g = torch.arange(1.0, 12.0).view(1, -1)
+        divisor, logs = soft_rms(opt, g)
+        expected = g[:, [0, 1, 2, 7]].square().mean().sqrt()
+        torch.testing.assert_close(divisor[0, 7], expected)
+        torch.testing.assert_close(divisor[0, 6], g[:, 3:7].square().mean().sqrt())
+        self.assertEqual(logs[0, 3, 0], 0.0)
+        div, logs = soft_rms(opt, torch.zeros_like(g))
+        torch.testing.assert_close(div[0, [0, 3]], torch.tensor([1.0e-3, 1.0e-4]))
+        self.assertTrue(torch.isfinite(logs).all())
+
+    def test_ring(self):
+        opt, _ = bind(ring=True)
+        g = torch.arange(1.0, 12.0).view(1, -1)
+        div, _ = soft_rms(opt, g)
+        torch.testing.assert_close(div[0, 0], g[:, :3].square().mean().sqrt())
+        torch.testing.assert_close(div[0, 6], g[:, 3:7].square().mean().sqrt())
+        torch.testing.assert_close(div[0, 7], g[0, 7])
+        torch.testing.assert_close(div[0, 8], g[:, 8:].square().mean().sqrt())
+
+    def test_feedback_and_transport(self):
+        opt, q = bind(raw_feedback=True, joint_scale=True, history=6)
+        self.assertEqual(opt.scale_groups.tolist(), [0, 0, 0, 1, 1, 1, 2, 3, 4, 4, 4])
+        opt.log.copy_(torch.arange(1.0, 6.0))
+        opt.history[:, :, 5, 0] = 1.0
+        opt.history[:, 3:6, 5, 0] = torch.tensor([1.0, 0.0, 0.0])
+        q[:, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+        for owner in opt.embodiments:
+            owner._data.joint_q = q[:, owner._qstart : owner._qstart + owner.nq]
+            owner.initialize(owner._data)
+        torch.testing.assert_close(opt.history[0, 3:6, 5, 0], torch.tensor([-1.0, 0.0, 0.0]))
+        encode_transfer(opt, torch.ones(1, 11))
+        self.assertEqual(opt.features.shape[-1], 88)
+        torch.testing.assert_close(
+            opt.features[0, :, 48:50], torch.tensor([[1.0, 2.0], [0.0, 3.0], [4.0, 0.0], [0.0, 5.0]])
+        )
+        opt.history.zero_()
+        opt.active = torch.tensor([True])
+        for k in range(7):
+            opt.previous = torch.full((1, 11), float(k))
+            opt.commit_direct(opt.previous, opt.log.clone())
+        torch.testing.assert_close(opt.history[0, 0, :, 0], torch.arange(6.0, 0.0, -1.0))

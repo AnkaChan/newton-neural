@@ -69,8 +69,8 @@ class RecordedProblem:
         self.last_residual = wp.to_torch(self._gradient)
         self.last_cost = wp.to_torch(self._cost)
         self._acceleration = wp.to_torch(d.qacc)
-        opt.bind(self)
         opt.weights = network
+        opt.bind(self)
         opt.frozen = torch.zeros(worlds, dtype=torch.bool, device=opt.log.device)
 
 

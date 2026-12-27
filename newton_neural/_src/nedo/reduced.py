@@ -111,7 +111,7 @@ class NeuralReducedOptimizer(NeuralDynamicsOptimizer):
             history = self.history[:, v : v + 3]
             vectors = history.flatten(2).transpose(1, 2)
             moved = _rotate(frame, _rotate(previous, vectors), inverse=True)
-            history.copy_(moved.transpose(1, 2).reshape(-1, 3, 3, 2))
+            history.copy_(moved.transpose(1, 2).reshape_as(history))
             previous.copy_(frame)
 
     def forward(self, features: Tensor) -> tuple[Tensor, Tensor]:
