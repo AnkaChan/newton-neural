@@ -85,6 +85,9 @@ def replay_optimizer(args):
         if args.maximal_design:
             if args.nedo_checkpoint or not args.train_updates:
                 raise ValueError("Select a maximal design only for fresh training")
+            expected = "none" if args.maximal_design == "f5" else "component"
+            if optimizer.weights.metadata.get("hierarchy", "none") != expected:
+                raise ValueError(f"{args.maximal_design} requires --hierarchy {expected}")
             configure_transfer(
                 optimizer.weights,
                 radial=True,
@@ -92,7 +95,7 @@ def replay_optimizer(args):
                 joint_scale=True,
                 ring=args.maximal_design != "f1",
                 history=6 if args.maximal_design == "h6" else 3,
-                raw_log=args.maximal_design == "f4",
+                raw_log=args.maximal_design in ("f4", "f5"),
             )
         if args.fast_inference and optimizer.weights.metadata["version"] != 10:
             raise ValueError("Fused G2 inference requires a direct version 10 checkpoint")
@@ -182,7 +185,7 @@ parser.add_argument(
     "--audit-peer", type=Path, help="Compare scale scope or root weight sharing on identical native starts"
 )
 parser.add_argument("--perturb-target-rad", type=float, default=0.0)
-parser.add_argument("--maximal-design", choices=("f1", "f4", "g0", "h6"))
+parser.add_argument("--maximal-design", choices=("f1", "f4", "f5", "g0", "h6"))
 parser.add_argument("--train-updates", type=int, default=0)
 parser.add_argument("--train-rollout", choices=["native", "learned"], default="native")
 parser.add_argument("--iterations", type=int, help="Iterations per substep (20 for the G2 demo, otherwise 60)")

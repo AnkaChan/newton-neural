@@ -14,7 +14,7 @@ from joint_optimizer import SharedJointOptimizer
 from transfer import configure_transfer, encode_transfer, radial_direction, soft_rms
 
 
-def bind(**changes):
+def bind(hierarchy="component", **changes):
     import mujoco
 
     trees = [("free", "hinge", "slide"), ("ball",)]
@@ -24,7 +24,7 @@ def bind(**changes):
         f'</body></body></body><body><joint type="ball"/>{fragment}</body></worldbody></mujoco>'
     )
     kwargs = {"width": 32, "mlp_width": 48, "absolute_scale": True, "previous_scale": True, "scale_by": "embodiment"}
-    net = SharedJointOptimizer(trees, **kwargs, sender_decoder=True, hierarchy="component")
+    net = SharedJointOptimizer(trees, **kwargs, sender_decoder=True, hierarchy=hierarchy)
     configure_transfer(net.weights, **changes)
     with TemporaryDirectory() as temp:
         path = Path(temp) / "test.pt"
@@ -38,6 +38,45 @@ def bind(**changes):
 
 
 class TestReducedTransfer(unittest.TestCase):
+    @torch.no_grad()
+    def test_f5_locality(self):
+        import mujoco
+
+        # A perturbation can travel one edge through RMS and another through the sender.
+        link = '<body><joint/><geom type="sphere" size=".1"/>'
+        chain = link * 5 + "</body>" * 5
+        model = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{chain}{chain}</worldbody></mujoco>")
+        settings = {"radial": True, "raw_feedback": True, "joint_scale": True, "ring": True, "raw_log": True}
+        local, _ = bind(hierarchy="none", **settings)
+        control, _ = bind(**settings)
+        self.assertFalse(hasattr(local.weights, "articulation"))
+        self.assertFalse(hasattr(local, "pool"))
+        for key, tensor in local.weights.state_dict().items():
+            torch.testing.assert_close(tensor, control.weights.state_dict()[key], rtol=0, atol=0)
+        opt = SharedJointOptimizer(
+            [("hinge",) * 5] * 2,
+            width=32,
+            mlp_width=48,
+            scale_by="embodiment",
+            absolute_scale=True,
+            previous_scale=True,
+            sender_decoder=True,
+        )
+        opt.weights = local.weights
+        opt.bind(SimpleNamespace(device=wp.get_device("cpu"), mj_model=model, mjw_data=SimpleNamespace(nworld=1)))
+        # Fresh heads are zero. Exercise both branches with nonzero parameters.
+        generator = torch.Generator().manual_seed(43)
+        for head in (opt.weights.direction_head, opt.weights.scale_head):
+            head[-1].weight.normal_(generator=generator)
+        g = torch.ones(1, 10)
+        before = opt(g.clone())
+        g[0, 0] = 100
+        after = opt(g)
+        for x, y in zip(before, after, strict=True):
+            self.assertEqual(x.shape, (1, 10))
+            self.assertFalse(torch.equal(x[:, 1], y[:, 1]))
+            torch.testing.assert_close(x[:, 3:], y[:, 3:], rtol=0, atol=0)
+
     def test_raw_log_ablation(self):
         raw, _ = bind(raw_log=True, ring=True)
         soft, _ = bind(ring=True)

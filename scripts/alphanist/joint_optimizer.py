@@ -187,7 +187,9 @@ class SharedJointOptimizer(BatchedOptimizer):
         self.groups = groups.expand(batch, -1)
         self.counts = groups.bincount(minlength=2 * len(self.embodiments)).clamp_min(1).to(self.log.dtype)
 
-        if self.scale_by == "embodiment":
+        self.transfer = self.weights.metadata.get("transfer")
+        local_only = self.transfer is not None and not hasattr(self.weights, "articulation")
+        if self.scale_by == "embodiment" and not local_only:
             # Average the latent vectors inside each tree, using one shared decoder.
             ids = [i for i, e in enumerate(self.embodiments) for _ in e.joints]
             self.tree_ids = torch.tensor(ids, device=device)
@@ -209,7 +211,6 @@ class SharedJointOptimizer(BatchedOptimizer):
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()
         self.inv_degree = self.target.bincount(minlength=batch * self.nodes).float().reciprocal()[:, None]
 
-        self.transfer = self.weights.metadata.get("transfer")
         if self.transfer:
             bind_transfer(self)
 

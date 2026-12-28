@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Test maximal solver features on the reduced C network, keeping the native acceleration objective."""
+"""Test maximal solver features on the reduced joint network, keeping the native acceleration objective."""
 
 import torch
 from torch import nn
@@ -10,10 +10,12 @@ from torch import nn
 def configure_transfer(
     net, *, radial=False, raw_feedback=False, joint_scale=False, ring=False, history=3, raw_log=False
 ):
-    """Expand a v12 C checkpoint. Zero new input columns preserve the learned coefficients."""
+    """Expand a component model or the local F5 sender with zero-initialized feature columns."""
     meta = net.metadata
-    if meta["version"] != 12 or meta["hierarchy"] != "component" or history not in (3, 6):
-        raise ValueError("Transfer requires G2 C with three or six history slots")
+    component = meta["version"] == 12 and meta["hierarchy"] == "component" and history in (3, 6)
+    local = meta["version"] == 11 and ring and joint_scale and raw_feedback and raw_log and radial and history == 3
+    if not (component or local):
+        raise ValueError("Transfer requires a G2 component model or the three-slot local F5 sender")
     extra = 2 + 12 * (history - 3)
     enc = net.input_encoder[0]
     enc.weight = nn.Parameter(nn.functional.pad(enc.weight.detach(), (0, extra)))
