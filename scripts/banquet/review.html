@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双手抽桌布 · G1</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#141a19;color:#f6f1e7;font:15px/1.6 system-ui,sans-serif}
+main{width:min(1150px,96%,145vh);margin:2vh auto}header,nav,.row,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:14px}h1{font-size:23px;margin:0;font-weight:600}
+small,footer,aside{color:#abc0b9}small{letter-spacing:.16em;font-size:11px}
+video{width:100%;display:block;aspect-ratio:16/9;background:#080b09;cursor:pointer;border-radius:8px}
+nav{gap:4px;padding:4px;background:#232e2b;border-radius:10px}
+button{color:#e5ebe6;background:#293632;border:0;border-radius:7px;padding:9px 14px;cursor:pointer;font:inherit;line-height:1.2}
+button[aria-pressed=true],#play{background:#ffcf80;color:#25251e}button:hover{filter:brightness(1.13)}
+.row{margin:14px 0;font-variant-numeric:tabular-nums}input{flex:1;min-width:80px;accent-color:#ffcf80}
+footer{justify-content:space-between;border-top:1px solid #35403c;padding-top:12px}
+b{color:#ffdc9a;font-weight:500;font-variant-numeric:tabular-nums}aside{font-size:13px;margin:10px 0}
+@media(max-width:680px){button{padding:7px 9px}main{width:95%}.row{gap:5px}header{gap:7px}footer{font-size:13px}}
+</style>
+<main>
+<header>
+<div><small>NeDO &nbsp; / &nbsp; G1 &nbsp; &nbsp; 01</small><h1>双手抽桌布</h1></div>
+<nav id="takes"><button data-key="pull">快抽 · 178 ms</button><button data-key="spill">慢抽 · 1,350 ms</button></nav>
+<nav id="views"><button data-key="">全景</button><button data-key="-detail">桌面</button><button data-key="-detail-sph">SPH 粒子</button></nav>
+</header>
+<video id="film" playsinline muted loop></video>
+<div class="row"><button id="play">播放</button><button id="prev" aria-label="上一帧">−1</button><button id="next" aria-label="下一帧">+1</button><input id="scrub" aria-label="时间轴" type="range" min="0" max="146" step="1" value="0"><span id="time"></span><button id="rate">0.4×</button></div>
+<footer><span>香槟杯最大倾角 &nbsp;<b id="tilt"></b></span><span>杯底最大水平位移 &nbsp;<b id="shift"></b></span><span>离开原杯范围 &nbsp;<b id="out"></b></span></footer>
+<aside>两次只改变拉动指令的时长。时间轴显示仿真时间，0.35 秒开始抽布。切换镜头保留当前帧，空格播放或暂停，方向键逐帧查看。粒子数按距原杯轴线超过 50 mm 或低于杯碗底部估算。</aside>
+<aside>预览采用固定骨盆的 MuJoCo G1、双手弹簧连接、NeDO 自由刚体与布料、Warp SPH。溢出的液体只与桌面、地面和其他液体粒子交互。</aside>
+</main>
+<script>
+const stats=__STATS__, videos=__VIDEOS__, el=id=>document.getElementById(id);
+const v=el("film"), urls={};
+let take="pull",view="",speed=.4;
+function frame(){return Math.min(146,Math.floor(v.currentTime*24+.001))}
+function update(){
+ const i=frame(),d=stats[take];
+ el("time").textContent=(i/60).toFixed(2)+" s";
+ el("tilt").textContent=d.tilt[i].toFixed(1)+"°";
+ el("out").textContent=d.outside[i]+" / 3,542";
+ el("shift").textContent=d.shift[i].toFixed(1)+" mm";
+ el("scrub").value=i;
+ el("play").textContent=v.paused?"播放":"暂停";
+ requestAnimationFrame(update);
+}
+function show(){
+ const key=take+view,t=v.currentTime,run=!v.paused;
+ if(!urls[key]){
+  const raw=atob(videos[key]),arr=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)arr[i]=raw.charCodeAt(i);
+  urls[key]=URL.createObjectURL(new Blob([arr],{type:"video/mp4"}));
+ }
+ v.src=urls[key]; v.currentTime=t;v.playbackRate=speed*2.5;
+ if(run)v.play();
+ for(const b of document.querySelectorAll("nav button")){
+  b.setAttribute("aria-pressed",b.dataset.key===(b.parentElement.id==="takes"?take:view));
+ }
+}
+for(const b of document.querySelectorAll("#takes button"))b.onclick=()=>{take=b.dataset.key;show()};
+for(const b of document.querySelectorAll("#views button"))b.onclick=()=>{view=b.dataset.key;show()};
+function seek(i){v.pause();v.currentTime=Math.max(0,Math.min(146,i))/24}
+v.onclick=el("play").onclick=()=>v.paused?v.play():v.pause();
+el("prev").onclick=()=>seek(frame()-1);el("next").onclick=()=>seek(frame()+1);
+el("scrub").oninput=e=>seek(+e.target.value);
+el("rate").onclick=()=>{speed=speed===.4?1:.4;v.playbackRate=speed*2.5;el("rate").textContent=speed+"×"};
+document.onkeydown=e=>{
+ if(["Space","ArrowLeft","ArrowRight"].includes(e.code)){
+  e.preventDefault();
+  if(e.code==="Space")el("play").click();else seek(frame()+(e.code==="ArrowLeft"?-1:1));
+ }
+};
+show();update();
+</script>
+</html>
