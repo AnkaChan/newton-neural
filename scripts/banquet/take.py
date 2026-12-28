@@ -6,14 +6,15 @@ from pathlib import Path
 import newton
 import numpy as np
 import warp as wp
-from arm import START, Arm
+from arm import Arm
 from champagne import Champagne
+from grip import RADIUS, FingerContact
 
 from newton_neural.examples.nedo_scene import finish, shape_cfg, xform
 from newton_neural.nedo import SolverNeDO
 
-OUTPUT = Path("data/banquet")
-NX, NY, DX = 30, 48, 0.015
+OUTPUT = Path("data/banquet/fingers")
+NX, NY, DX = 31, 48, 0.015
 HZ = 2160
 DT = 1 / HZ
 HEIGHT = 0.125
@@ -29,9 +30,9 @@ def build(levels, mu, stiffness):
     table.margin = 0.001
     b.add_shape_box(-1, xform=xform(EDGE + 0.46, 0, -0.035), hx=0.46, hy=0.48, hz=0.035, cfg=table)
     b.add_ground_plane(height=-0.84, cfg=table)
-    b.add_shape_capsule(-1, xform=xform(0.157, 0, -0.068), radius=0.118, half_height=0.106, cfg=table)
+    b.add_shape_capsule(-1, xform=xform(0.164, 0, -0.068), radius=0.118, half_height=0.106, cfg=table)
     for side in (-1, 1):
-        b.add_shape_capsule(-1, xform=xform(0.168, 0.116 * side, -0.442), radius=0.093, half_height=0.301, cfg=table)
+        b.add_shape_capsule(-1, xform=xform(0.175, 0.116 * side, -0.442), radius=0.093, half_height=0.301, cfg=table)
     glass = shape_cfg(ke=2.0e4, mu=mu)
     glass.margin = 0.001
     for level in range(levels):
@@ -69,14 +70,15 @@ def build(levels, mu, stiffness):
     glass.density = 970.0
     b.add_shape_box(bottle, xform=xform(0, 0, 0.101), hx=0.032, hy=0.032, hz=0.101, cfg=glass)
     b.add_shape_capsule(bottle, xform=xform(0, 0, 0.245), radius=0.015, half_height=0.05, cfg=glass)
-    wine = b.add_body(xform=xform(0.82, 0.233, 0.005))
+    glass.ke = 4800.0
+    wine = b.add_body(xform=xform(0.812, 0.24, 0.005))
     glass.density = 1250.0
     b.add_shape_box(wine, xform=xform(0, 0, 0.004), hx=0.034, hy=0.034, hz=0.004, cfg=glass)
     b.add_shape_capsule(wine, xform=xform(0, 0, 0.056), radius=0.005, half_height=0.048, cfg=glass)
     glass.density = 355.0
     b.add_shape_sphere(wine, xform=xform(0, 0, 0.14), radius=0.042, cfg=glass)
     b.add_cloth_grid(
-        pos=wp.vec3(START, -NY * DX / 2, 0.002),
+        pos=wp.vec3(0.635, -NY * DX / 2, 0.002),
         rot=wp.quat_identity(),
         vel=wp.vec3(0.0),
         dim_x=NX,
@@ -84,7 +86,7 @@ def build(levels, mu, stiffness):
         cell_x=DX,
         cell_y=DX,
         mass=0.52 * DX**2,
-        particle_radius=0.00085,
+        particle_radius=RADIUS,
         tri_ke=stiffness,
         tri_ka=stiffness,
         tri_kd=0.0004,
@@ -92,26 +94,7 @@ def build(levels, mu, stiffness):
         edge_kd=0.0004,
     )
     b.particle_mass[:] = [0.52 * DX**2] * len(b.particle_mass)
-    return finish(b, soft_ke=800, soft_mu=mu)
-
-
-@wp.kernel
-def handle(
-    x: wp.array[wp.vec3],
-    v: wp.array[wp.vec3],
-    f: wp.array[wp.vec3],
-    anchor: wp.array[wp.vec3],
-    reaction: wp.array[wp.vec3],
-):
-    j = wp.tid()
-    side = j // 6
-    offset = j % 6
-    row = wp.where(side == 0, NY - offset, offset)
-    i = row * (NX + 1)
-    target = anchor[side] + wp.vec3(0.0, (2.0 * float(side) - 1.0) * float(offset) * DX, 0.0)
-    force = 150.0 * (target - x[i]) + 0.115 * (anchor[2 + side] - v[i])
-    f[i] = force
-    wp.atomic_add(reaction, side, -force)
+    return finish(b, soft_ke=1400, soft_mu=mu)
 
 
 def simulate(args):
@@ -119,58 +102,98 @@ def simulate(args):
     arm = Arm(DT * 2)
     m = build(args.levels, args.mu, args.stiffness)
     pipe = newton.CollisionPipeline(m, soft_contact_gap=0.002, soft_contact_max=6000)
-    solver = SolverNeDO(m, collision_pipeline=pipe, iterations=args.iterations)
+    solver = SolverNeDO(
+        m,
+        collision_pipeline=pipe,
+        iterations=args.iterations,
+        particle_enable_self_contact=True,
+        particle_self_contact_detector=args.detector,
+        particle_self_contact_margin=args.margin,
+        particle_self_contact_gap=0.006,
+        particle_topological_contact_filter_threshold=1,
+        dat_conservative_bound_relaxation=0.7,
+    )
+    triangles = m.tri_indices.numpy().reshape(-1, 3)
+    history = wp.empty(2 * m.particle_count, dtype=wp.vec3) if args.trace else None
+    samples = []
     a, b = m.state(), m.state()
     ctrl = m.control()
-    anchor = wp.zeros(4, dtype=wp.vec3)
-    reaction = wp.zeros(2, dtype=wp.vec3)
-    prev = arm.hands()
-    anchor.assign(np.vstack([prev, np.zeros_like(prev)]).astype("f"))
+    hand = FingerContact(
+        arm, triangles, DT, args.grip_mu, DX, args.subdivision, args.contact_ke, args.contact_iters, args.thickness / 2
+    )
+    before = wp.empty_like(a.particle_q)
+    transforms = []
     liquid = None
     if not args.dry:
         liquid = Champagne(a.body_q.numpy()[:-8], DT)
 
-    def advance(source, dest):
+    def advance(source, dest, sub):
         source.clear_forces()
-        wp.launch(handle, 12, [source.particle_q, source.particle_qd, source.particle_f, anchor, reaction])
+        wp.copy(before, source.particle_q)
         if liquid:
             liquid.step(source)
         solver.step(source, dest, ctrl, None, DT)
+        hand.step(before, dest, m.particle_mass, sub)
+        if history is not None:
+            wp.copy(history, dest.particle_q, dest_offset=sub * m.particle_count, count=m.particle_count)
 
     def pair():
-        reaction.zero_()
-        advance(a, b)
-        advance(b, a)
+        hand.wrench.zero_()
+        hand.stats.zero_()
+        advance(a, b, 0)
+        advance(b, a, 1)
 
     pair()
     with wp.ScopedCapture() as capture:
         pair()
     frames = []
+    audit = []
     for step in range(round(args.seconds * HZ / 2)):
         t = step * 2 * DT
-        load = reaction.numpy() * 0.5
-        now = arm.advance(np.clip((t - LEAD) / args.duration, 0, 1), load)
-        anchor.assign(np.vstack([now, (now - prev) / (2 * DT)]).astype("f"))
-        prev = now
+        forces = hand.wrench.numpy().reshape(-1, 2, 3) * 0.5
+        load = forces[:, 0].reshape(2, -1, 3).sum(axis=1)
+        now = arm.advance(np.clip((t - LEAD) / args.duration, 0, 1), forces, min(1.0, t / 0.024))
+        poses = hand.move(now)
+        if args.trace:
+            transforms.append(poses)
         wp.capture_launch(capture.graph)
+        if history is not None:
+            samples.append(history.numpy())
+        audit.append(hand.stats.numpy().reshape(2, 2, -1, 5))
         if step % (HZ // 120) == 0:
             cloth = a.particle_q.numpy().reshape(NY + 1, NX + 1, 3)
             cups = a.body_q.numpy()
             water = liquid.x.numpy() if liquid else np.empty((0, 3), "f")
             if not all(np.isfinite(arr).all() for arr in (cloth, cups, water, load)):
                 raise ArithmeticError(f"nonfinite state at {t}")
-            frames.append((cloth, cups, water, arm.data.qpos.copy(), load))
+            frames.append((cloth, cups, water, arm.data.qpos.copy(), load, now))
             if len(frames) % 6 == 1:
                 print(
                     f"{t:.2f} hand {now[0, 0]:.3f} cloth {cloth[..., 0].min():.3f}..{cloth[..., 0].max():.3f}"
                     f" z {cloth[..., 2].min():.3f}..{cloth[..., 2].max():.3f}"
-                    f" load {load[0, 0]:.2f} top {cups[-9, :3].round(3)} base {cups[0, :3].round(3)}"
+                    f" grip {audit[-1][1, :, :2, 2]} N {audit[-1][1, :, :2, 0].round(1)} load {load[0, 0]:.2f}"
+                    f" top {cups[-9, :3].round(3)} base {cups[0, :3].round(3)}"
                 )
     OUTPUT.mkdir(exist_ok=True, parents=True)
+    if history is not None:
+        np.save(OUTPUT / (args.name + "-hands.npy"), np.concatenate(transforms))
+        np.save(OUTPUT / (args.name + "-trace.npy"), np.asarray(samples).reshape(-1, m.particle_count, 3))
+    if np.any(np.asarray(audit)[..., 4]):
+        raise RuntimeError("contact capacity exceeded")
     np.savez(
         OUTPUT / (args.name + ".npz"),
-        **dict(zip(["cloth", "cups", "water", "q", "load"], map(np.stack, zip(*frames, strict=True)), strict=True)),
+        **dict(
+            zip(["cloth", "cups", "water", "q", "load", "hands"], map(np.stack, zip(*frames, strict=True)), strict=True)
+        ),
         duration=args.duration,
+        hand_thickness=args.thickness,
+        contact_ke=args.contact_ke,
+        contact_iters=args.contact_iters,
+        subdivision=args.subdivision,
+        triangles=triangles,
+        self_contact_margin=args.margin,
+        contact=np.concatenate(audit),
+        grip_mu=args.grip_mu,
     )
 
 
@@ -180,8 +203,27 @@ if __name__ == "__main__":
     p.add_argument("--levels", type=int, choices=(1, 2, 3), default=3)
     p.add_argument("--dry", action="store_true")
     p.add_argument("--seconds", type=float, default=2.45)
-    p.add_argument("--duration", type=float, default=0.178)
+    p.add_argument("--duration", type=float, default=0.192)
+    p.add_argument("--grip-mu", type=float, default=1.35)
     p.add_argument("--mu", type=float, default=0.05)
     p.add_argument("--stiffness", type=float, default=155.0)
     p.add_argument("--iterations", type=int, default=8)
-    simulate(p.parse_args())
+    p.add_argument("--detector", choices=["bvh", "hash_grid"], default="bvh")
+    p.add_argument("--margin", type=float, default=0.005)
+    p.add_argument("--subdivision", type=int, default=9)
+    p.add_argument("--contact-ke", type=float, default=6.0e8)
+    p.add_argument("--contact-iters", type=int, default=155)
+    p.add_argument("--thickness", type=float, default=0.003)
+    p.add_argument("--trace", action="store_true")
+    args = p.parse_args()
+    if not np.isfinite(args.grip_mu) or args.grip_mu < 0:
+        p.error("--grip-mu must be finite and nonnegative")
+    if not np.isfinite(args.margin) or args.margin <= 0:
+        p.error("--margin must be finite and positive")
+    if args.subdivision < 1 or args.contact_iters < 1:
+        p.error("contact sampling and iteration counts must be positive")
+    if not np.isfinite(args.contact_ke) or args.contact_ke <= 0 or not 0 < args.thickness < 0.007:
+        p.error("expected positive contact stiffness and a half-thickness below the 3.5 mm query distance")
+    if args.duration <= 0 or args.seconds <= 0:
+        p.error("duration and seconds must be positive")
+    simulate(args)

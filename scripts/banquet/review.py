@@ -6,15 +6,72 @@ from pathlib import Path
 
 import imageio_ffmpeg
 import numpy as np
+from arm import MESHES
+from check_cloth import inspect_mesh
+from check_hands import inspect_hands
 from scipy.spatial.transform import Rotation
 
-ROOT = Path("data/banquet")
+ROOT = Path("data/banquet/fingers")
+
+
+def grip_report(data):
+    """Require loaded thumb and index contacts from the pull through the final substep."""
+    contact = data["contact"]
+    mu = float(data["grip_mu"])
+    if contact.shape != (36 * len(data["hands"]), 2, len(MESHES), 5) or not np.isfinite(contact).all():
+        raise ValueError("Incomplete contact history")
+    active = contact[756:, :, :2]
+    minimum = active[..., 0].min(axis=0)
+    if mu <= 0 or np.any(active[..., 2] < 1) or np.any(minimum <= 0):
+        raise ValueError("Lost thumb or index contact")
+    if np.any(contact[..., 3] > mu + 1.0e-5) or np.any(contact[..., 4]) or np.any(active[..., 1].max(axis=0) <= 0):
+        raise ValueError("Invalid friction budget, contact overflow or missing tangential load")
+    print("minimum thumb and index force (N)", minimum)
+    pair = contact[1::36, :, :2]
+    return {
+        "normal": pair[..., 0].round(2).tolist(),
+        "tangent": pair[..., 1].sum(axis=2).round(2).tolist(),
+        "mu": mu,
+    }
+
+
+def check_zero():
+    """Confirm both hands release with the same control and zero finger friction."""
+    with np.load(ROOT / "pull.npz") as fast, np.load(ROOT / "zero.npz") as data:
+        if any(
+            fast[key] != data[key]
+            for key in (
+                "duration",
+                "hand_thickness",
+                "contact_ke",
+                "contact_iters",
+                "subdivision",
+                "self_contact_margin",
+            )
+        ):
+            raise ValueError("Control must match pull settings")
+        history = data["contact"]
+        if (
+            float(data["grip_mu"]) != 0
+            or not np.isfinite(history).all()
+            or np.any(history[..., 1] > 1.0e-4)
+            or np.any(history[756, :, :2, 2] == 0)
+            or np.any(history[-1, :, :, 2])
+            or data["cloth"][-1, :, :, 0].max() < 1.0
+        ):
+            raise ValueError("Invalid frictionless control")
 
 
 def measure(name):
+    if inspect_hands(name).any():
+        raise ValueError(f"{name} has cloth-hand intersections")
+    if inspect_mesh(name).any():
+        raise ValueError(f"{name} has intersecting cloth triangles")
     with np.load(ROOT / f"{name}.npz") as data:
+        margin = float(data["self_contact_margin"])
         if not all(np.isfinite(a).all() for a in data.values()):
             raise ValueError(f"{name} has a nonfinite state")
+        grip = grip_report(data)
         cups = data["cups"]
         cloth = data["cloth"]
         water = data["water"]
@@ -49,10 +106,12 @@ def measure(name):
         np.argmax(clear),
         "outside",
         outside[-1],
-        "max wrist loads",
+        "max hand loads",
         np.linalg.norm(loads, axis=2).max(axis=0),
     )
     return {
+        **grip,
+        "margin": 1000 * margin,
         "duration": duration,
         "tilt": tilt.round(2).tolist(),
         "outside": outside.tolist(),
@@ -61,11 +120,12 @@ def measure(name):
 
 
 if __name__ == "__main__":
+    check_zero()
     stats = {key: measure(key) for key in ["pull", "spill"]}
     template = Path(__file__).with_name("review.html").read_text()
     videos = {}
     for name in stats:
-        for style in ["", "-detail", "-detail-sph"]:
+        for style in ["", "-hand", "-detail", "-detail-sph"]:
             key = name + style
             path = ROOT / f"{key}.mp4"
             count, seconds = imageio_ffmpeg.count_frames_and_secs(str(path))

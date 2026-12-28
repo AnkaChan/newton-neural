@@ -8,12 +8,13 @@ import moderngl as gl
 import numpy as np
 import trimesh as tm
 from arm import BASE, humanoid
+from check_cloth import intersecting_pairs
 from PIL import Image
 from scipy.ndimage import gaussian_filter
 from scipy.spatial.transform import Rotation
 from skimage.measure import marching_cubes
 
-ROOT = Path("data/banquet")
+ROOT = Path("data/banquet/fingers")
 VS = """#version 330
 in vec3 p;
 in vec3 n;
@@ -286,11 +287,15 @@ class Renderer:
         depth = self.ctx.vertex_array(self.dark, [(buf, "3f 20x", "p")], idx)
         self.library[name] = (color, kind, vao, depth, buf, idx)
 
-    def render(self, cloth, cups, water, q, close, dots):
+    def render(self, cloth, cups, water, q, hands, tri, close, dots, hand, mark=False):
         import mujoco as mj
 
         c = self.ctx
-        if close:
+        if hand:
+            aim = (hands[9, :3] + hands[10, :3]) * 0.5 + np.array([0.005, 0.0, 0.022])
+            eye = aim + np.array([0.205, -0.70, 0.112])
+            scale = 0.30
+        elif close:
             eye = [1.65, -0.75, 1.42]
             aim = [0.89, -0.043, 0.091]
             scale = 0.39
@@ -313,9 +318,21 @@ class Renderer:
         objects.append(("visor", pose(torso.xpos + BASE, torso.xmat.reshape(3, 3))))
         v = cloth.reshape(-1, 3)
         y, x = cloth.shape[:2]
-        a = np.arange(y * x).reshape(y, x)[:-1, :-1].ravel()
-        tri = np.stack([a, a + 1, a + x + 1, a, a + x + 1, a + x], axis=1)
-        n = unit(np.cross(np.gradient(cloth, axis=1), np.gradient(cloth, axis=0)))
+        # Accumulate area-weighted normals from exactly the faces used for self-contact.
+        points = v[tri]
+        faces = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+        n = np.zeros_like(v)
+        for corner in tri.T:
+            np.add.at(n, corner, faces)
+        n = unit(n)
+        if mark:
+            pairs = intersecting_pairs(v, tri)
+            if len(pairs):
+                mask = np.zeros(len(tri), dtype=bool)
+                mask[pairs.ravel()] = True
+                self.mesh("intersections", (v, tri[mask], n), (1.0, 0.008, 0.025))
+                objects.append(("intersections", np.eye(4)))
+                tri = tri[~mask]
         self.mesh(
             "linen",
             (v, tri, n.reshape(-1, 3), np.indices((y, x))[::-1].reshape(2, -1).T / [x - 1, y - 1]),
@@ -369,7 +386,7 @@ class Renderer:
             vao.render()
         self.frame.depth_mask = True
         img = Image.frombytes("RGB", self.frame.size, self.frame.read()).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-        for key in ("linen", "liquid"):
+        for key in ("linen", "liquid", "intersections"):
             if key in self.library:
                 for resource in self.library.pop(key)[2:]:
                     resource.release()
@@ -384,10 +401,16 @@ if __name__ == "__main__":
     p.add_argument("--frames", type=int, nargs="*")
     p.add_argument("--close", action="store_true")
     p.add_argument("--dots", action="store_true")
+    p.add_argument("--hand", action="store_true")
+    p.add_argument("--mark", action="store_true", help="Highlight self-intersecting triangles in red")
     args = p.parse_args()
     render = Renderer(args.width, args.gpu)
     src = dict(np.load(ROOT / (args.take + ".npz")))
     label = args.take + ("-detail" if args.close else "") + ("-sph" if args.dots else "")
+    if args.hand:
+        label += "-hand"
+    if args.mark:
+        label += "-marked"
     if not args.frames:
         video = imageio_ffmpeg.write_frames(
             str(ROOT / (label + ".mp4")),
@@ -399,7 +422,14 @@ if __name__ == "__main__":
         )
         video.send(None)
     for i in args.frames or range(len(src["q"])):
-        img = render.render(*(src[k][i] for k in ("cloth", "cups", "water", "q")), args.close, args.dots)
+        img = render.render(
+            *(src[k][i] for k in ("cloth", "cups", "water", "q", "hands")),
+            src["triangles"],
+            args.close,
+            args.dots,
+            args.hand,
+            args.mark,
+        )
         if args.frames:
             img.save(ROOT / f"{label}-{i}.jpg", quality=96)
         else:

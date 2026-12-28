@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>双手抽桌布 · G1</title>
+<title>双指摩擦抓取 · G1</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#141a19;color:#f6f1e7;font:15px/1.6 system-ui,sans-serif}
 main{width:min(1150px,96%,145vh);margin:2vh auto}header,nav,.row,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -19,15 +19,16 @@ b{color:#ffdc9a;font-weight:500;font-variant-numeric:tabular-nums}aside{font-siz
 </style>
 <main>
 <header>
-<div><small>NeDO &nbsp; / &nbsp; G1 &nbsp; &nbsp; 01</small><h1>双手抽桌布</h1></div>
-<nav id="takes"><button data-key="pull">快抽 · 178 ms</button><button data-key="spill">慢抽 · 1,350 ms</button></nav>
-<nav id="views"><button data-key="">全景</button><button data-key="-detail">桌面</button><button data-key="-detail-sph">SPH 粒子</button></nav>
+<div><small>NeDO &nbsp; / &nbsp; G1 &nbsp; &nbsp; 02</small><h1>双指摩擦抓取</h1></div>
+<nav id="takes"><button data-key="pull">快抽 · 192 ms</button><button data-key="spill">慢抽 · 600 ms</button></nav>
+<nav id="views"><button data-key="">全景</button><button data-key="-hand">右手特写</button><button data-key="-detail">桌面</button><button data-key="-detail-sph">SPH 粒子</button></nav>
 </header>
 <video id="film" playsinline muted loop></video>
 <div class="row"><button id="play">播放</button><button id="prev" aria-label="上一帧">−1</button><button id="next" aria-label="下一帧">+1</button><input id="scrub" aria-label="时间轴" type="range" min="0" max="146" step="1" value="0"><span id="time"></span><button id="rate">0.4×</button></div>
+<footer><span>左手 &nbsp;<b id="left"></b></span><span>右手 &nbsp;<b id="right"></b></span><span>手指摩擦系数 &nbsp;<b id="mu"></b></span></footer>
 <footer><span>香槟杯最大倾角 &nbsp;<b id="tilt"></b></span><span>杯底最大水平位移 &nbsp;<b id="shift"></b></span><span>离开原杯范围 &nbsp;<b id="out"></b></span></footer>
-<aside>两次只改变拉动指令的时长。时间轴显示仿真时间，0.35 秒开始抽布。切换镜头保留当前帧，空格播放或暂停，方向键逐帧查看。粒子数按距原杯轴线超过 50 mm 或低于杯碗底部估算。</aside>
-<aside>预览采用固定骨盆的 MuJoCo G1、双手弹簧连接、NeDO 自由刚体与布料、Warp SPH。溢出的液体只与桌面、地面和其他液体粒子交互。</aside>
+<aside>读数依次为拇指和食指末节的法向力，切向力为两指末节各接触点摩擦力大小之和。两次只改变拉动指令的时长。时间轴显示仿真时间，0.35 秒开始抽布。切换镜头保留当前帧，空格播放或暂停，方向键逐帧查看。粒子数按距原杯轴线超过 50 mm 或低于杯碗底部估算。</aside>
+<aside>预览采用固定骨盆的 MuJoCo G1、原始手部网格与库仑摩擦、NeDO 自由刚体与布料自接触、Warp SPH。布料自接触距离为 <b id="margin"></b>。已逐帧检查手布穿插和布面自相交。溢出的液体只与桌面、地面和其他液体粒子交互。</aside>
 </main>
 <script>
 const stats=__STATS__, videos=__VIDEOS__, el=id=>document.getElementById(id);
@@ -36,6 +37,11 @@ let take="pull",view="",speed=.4;
 function frame(){return Math.min(146,Math.floor(v.currentTime*24+.001))}
 function update(){
  const i=frame(),d=stats[take];
+ ["left","right"].forEach((side,j)=>{
+   el(side).textContent="拇 "+d.normal[i][j][0].toFixed(1)+" N · 食 "+d.normal[i][j][1].toFixed(1)+" N · 切向力 "+d.tangent[i][j].toFixed(1)+" N";
+ });
+ el("mu").textContent=d.mu;
+ el("margin").textContent=d.margin+" mm";
  el("time").textContent=(i/60).toFixed(2)+" s";
  el("tilt").textContent=d.tilt[i].toFixed(1)+"°";
  el("out").textContent=d.outside[i]+" / 3,542";
@@ -70,6 +76,10 @@ document.onkeydown=e=>{
   if(e.code==="Space")el("play").click();else seek(frame()+(e.code==="ArrowLeft"?-1:1));
  }
 };
+for(const b of document.querySelectorAll("#takes button")){
+ const key=b.dataset.key;
+ b.textContent=(key==="pull"?"快抽":"慢抽")+" · "+Math.round(stats[key].duration*1000)+" ms";
+}
 show();update();
 </script>
 </html>
