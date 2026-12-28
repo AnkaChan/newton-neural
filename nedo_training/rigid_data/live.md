@@ -8,7 +8,9 @@ Use [scene_timing.csv](scene_timing.csv) for the duration of live scenes. The ke
 2. Draw pre-roll uniformly between the scene's pre-roll limits in seconds. With probability `cold_fraction`, start learning immediately. Draw training time independently, uniformly in log seconds so short trajectories remain common.
 3. Convert each duration separately with `ceil(seconds / dt)`. One phase can exceed its sampled duration by less than one physical step. Pre-roll never consumes the training interval.
 4. Advance the current NeDO solver through both phases. Keep poses, velocities and history across the transition. A physical step ends after its assigned solver iterations finish. Count only those completed steps. The existing instability checks can terminate an episode early.
-5. Mask pre-roll worlds out of the energy loss. Divide summed gradients by the total number of learning worlds across all ranks. Skip the weight update if every world is in pre-roll. Other worlds can train during a world's pre-roll. Near-equilibrium batches retain the one-step schedule every 20 iterations.
+5. At every solver iteration, exclude pre-roll and frozen worlds from the loss, gradient divisor and training metrics. Divide summed gradients by the total number of contributing worlds across all ranks. Skip the weight update if the global count is zero or a proposal fails validation. Other worlds can train during a world's pre-roll. Near-equilibrium batches retain the one-step schedule every 20 iterations.
+
+For a synthetic pulse, the reset clamps the delay to leave at least one loaded step. A zero-delay pulse applies before the first solve, including when the entire episode lasts one step.
 
 The table gives initial settings for testing. The fractions refer to resets. They do not specify fractions of GPU time.
 
@@ -44,11 +46,15 @@ uv run --no-project -- bash run.sh fully-local-live "$NEW_OUTPUT"
 
 The live Newton path reads scene metadata and captures the inputs to the first solver call before the native solver integrates. It does not read recorded scene NPZ states. Robot banks still supply random forward-kinematics configurations. Synthetic generators create their own initial states. The Maximal driver uses initial controls and loads. It does not rerun an example's closed-loop policy over the trajectory.
 
+Live capture reads `control.joint_f` in Newton velocity order. It holds each revolute or prismatic effort constant and adds the negative work $-\tau^T(q-q_{start})$ to the step energy. Here $q$ contains continuous joint coordinates. The command still acts with both PD gains at zero. Capture rejects a nonzero effort on an unsupported coordinate.
+
 The authored start can match frame zero in an older evaluation bank. Keep such comparisons labeled as seen starts. Use distinct scene parameters or initial conditions for held-out tests. A 12-step recorded manipulation window cannot supply a ten-second command sequence. Keep those windows separate.
 
 ## Per-source timing screen, 28 December 2026
 
 [All 90 decisions](timing_review.csv) compare the starting table with independently estimated windows. [The 28 candidates](timing_candidates.csv) are a subset for review. They do not form a complete recipe. The starting table remains unchanged.
+
+The historical screen predates initial joint effort capture. Joint Impedance Heterogeneous, Operational Space Hybrid Force Motion and Omniwheel all had nonzero initial commands. All three are already excluded from the candidate set because they require controller updates. Their old measurements do not represent the corrected initial inputs.
 
 The frozen one-ring RMS, local messages only, per-body absolute scale checkpoint at update 504,985 ran ten iterations per physical step. There were 1,037 calibration starts and 1,037 check starts. This screen estimates the probability of including motion events inside the learning interval. It does not measure trained network quality or task success.
 
