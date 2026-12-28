@@ -59,3 +59,22 @@ The frozen one-ring RMS, local messages only, per-body absolute scale checkpoint
 - Trial counts include 39 stops across ten sources and 96 time-limited traces. Neither group contributes to event estimates. Of 90 sources, 22 lack time-dependent controls, seven further sources triggered a runtime guard, and 33 showed no clear improvement. The remaining 28 passed this screen. The median gain in the 28 was 13.13 percentage points. Changing only training duration gave a median 0.04 points with unconstrained cost.
 
 Seeds were 51123 and 79129. Four under-sampled sources received supplemental 6–20 ms starts from seed 93131, alternating world indices between splits. The 17 random robot configurations used seeds 54191 and 80777 at 4–20 ms with a 24-million-pair buffer. A prior mixed diagnostic hit a CUDA memory error and another run dropped contact candidates. Both were excluded. Separate groups completed. The original mixed configuration still needs investigation.
+
+## Optional pose perturbations during learning
+
+The default maximum fraction is zero. Set `--iterate-perturbation` to change it. Repeat `--scene-perturbation SCENE FRACTION` for exceptions using the exact scene keys from the timing table. The separate one-step pools use `synthetic/equilibrium` and `synthetic/localized` when enabled. Scene values replace the default. Zero disables noise. Resume and rank checks include these settings.
+
+For example, this candidate uses one-ring RMS, local messages only and per-body absolute scales. It tests a maximum random radius of 1% with clean near-equilibrium and Pyramid inputs. These are exploratory settings.
+
+```bash
+uv run --no-project -- bash run.sh fully-local-live "$NEW_OUTPUT" \
+    --iterate-perturbation 0.01 \
+    --scene-perturbation synthetic/equilibrium 0 \
+    --scene-perturbation scene_pyramid 0
+```
+
+For each dynamic body and learning iteration, draw two independent isotropic directions. Draw each radius uniformly between zero and the configured fraction of the corresponding reference norm. Use metres for translation and radians for the rotation vector. At the first iteration, measure the displacement from the physical step start to the chosen initial guess. This Maximal path has no DAT truncation. Subsequent iterations use the preceding network update after applying its scale, excluding the previous noise. A zero reference stays zero.
+
+Apply the perturbation in the body frame before evaluating the energy gradient. Rotate history into that frame. Keep the physical step start, inertial target and contact set fixed. The accepted iterate includes the perturbation, so it can affect subsequent simulation. Pre-roll, kinematic bodies and frozen worlds get no perturbation. The independent random stream does not advance scene sampling. Evaluation runs with noise disabled.
+
+A frozen-network check of 384 near-equilibrium starts found 67 with zero initial force residual. Of those, 27 had a nonzero initial translation. A maximum radius of 1% made all 27 force residuals positive before the network acted. Uniform motion can have zero residual and still move far during a step. Keep clean examples of this behavior. This test measures sensitivity only.
