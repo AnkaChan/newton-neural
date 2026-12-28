@@ -1,0 +1,463 @@
+diff --git a/leco/_src/rigid/assets.py b/leco/_src/rigid/assets.py
+index 2d6aff6..26d2ca2 100644
+--- a/leco/_src/rigid/assets.py
++++ b/leco/_src/rigid/assets.py
+@@ -106,5 +106,5 @@ def example_parser(module):
+
+
+-def capture_example(name, extra=(), device="cpu"):
++def capture_example(name, extra=(), device="cpu", *, live=False):
+     """Build a Newton example (null viewer, one world when it has a world count) and catch the builder that it finalizes."""
+     captured = []
+@@ -124,5 +124,24 @@ def capture_example(name, extra=(), device="cpu"):
+         args = parser.parse_args(["--viewer", "null", "--device", device, "--quiet", *one, *extra])
+         wp.set_device(device)
+-        example = module.Example(newton.viewer.ViewerNull(num_frames=10 ** 9), args)
++        factory = module.Example
++        if live:
++            class LiveExample(module.Example):
++                # Some examples simulate during construction to prime their graph.
++                # Build the model and controls only. Use eager control updates at t=0.
++                graph = graph_ik = None
++                use_graph = False
++                initializing = True
++
++                def capture(self):
++                    pass
++
++                def simulate(self, *args, **kwargs):
++                    if not self.initializing:
++                        return super().simulate(*args, **kwargs)
++
++            factory = LiveExample
++        example = factory(newton.viewer.ViewerNull(num_frames=10 ** 9), args)
++        if live:
++            example.initializing = False
+     finally:
+         newton.ModelBuilder.finalize = original
+@@ -204,5 +223,5 @@ def targets_of(control, newton_model, dofs, coords):
+
+
+-def record_scene(example, frames, *, advance=None):
++def record_scene(example, frames, *, advance=None, initial_only=False):
+     """Capture one solver input per display frame, after the example writes its controls and loads."""
+     model, solver = example.model, example.solver
+@@ -217,4 +236,7 @@ def record_scene(example, frames, *, advance=None):
+         disable_contacts = bool(solver.mj_model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_CONTACT))
+         native_contacts = solver._use_mujoco_contacts
++    class InitialInputCaptured(Exception):
++        pass
++
+     seen = 0
+     def record(state_in, state_out, control, contacts, dt, *args, **kwargs):
+@@ -224,4 +246,7 @@ def record_scene(example, frames, *, advance=None):
+                          targets_of(control, model, dofs, coords).copy(), model.joint_X_p.numpy().copy(),
+                          state_in.body_f.numpy().copy(), (native_contacts or contacts is not None) and not disable_contacts))
++        if initial_only:
++            # Controls have been written. Stop before the native solver integrates anything.
++            raise InitialInputCaptured
+         seen += 1
+         return original(state_in, state_out, control, contacts, dt, *args, **kwargs)
+@@ -237,4 +262,6 @@ def record_scene(example, frames, *, advance=None):
+             if not seen:
+                 raise ValueError("No solver input observed during the authored frame")
++    except InitialInputCaptured:
++        return tuple(np.expand_dims(value, 0) for value in rows[0])
+     finally:
+         solver.step = original
+@@ -361,9 +388,12 @@ class Source:
+
+
+-def load_source(folder: Path, meta: dict, *, preserve_shape_parameters=False) -> Source:
++def load_source(folder: Path, meta: dict, *, preserve_shape_parameters=False, live=False) -> Source:
+     """Rebuild the builder of a source and read its bank."""
+-    bank = np.load(folder / f"{meta['name']}.npz")
++    bank = None
+     if meta["kind"] == "scene":
+-        example, builder = capture_example(meta["example"], meta["example_args"])
++        example, builder = capture_example(meta["example"], meta["example_args"], live=live)
++        if live:
++            fields = ("poses", "twists", "targets", "anchors", "wrenches", "contacts_on")
++            bank = dict(zip(fields, record_scene(example, 1, initial_only=True), strict=True))
+         if preserve_shape_parameters:
+             # Examples can edit finalized model values after building their shapes.
+@@ -375,4 +405,7 @@ def load_source(folder: Path, meta: dict, *, preserve_shape_parameters=False) ->
+     else:
+         builder, _, _ = robot_builder(meta["robot"], meta["scale"], meta["seed"])
++    if bank is None:
++        # Robot banks contain random joint configurations, without native rollouts.
++        bank = np.load(folder / f"{meta['name']}.npz")
+     if builder.body_count != bank["poses"].shape[1]:
+         raise ValueError(f"{meta['name']}: the builder has {builder.body_count} bodies, the bank {bank['poses'].shape[1]}")
+@@ -390,5 +423,5 @@ class AssetPool:
+                  dt_range=None, timesteps=(1.0 / 120.0, 1.0 / 200.0, 1.0 / 240.0, 1.0 / 250.0), body_cap=4000, friction_cap=2.0, spread=3.0,
+                  max_triangle_pairs=8_000_000, copies=None, damping=0.0, damping_time=(1.0e-4, 0.2),
+-                 k_lin=None, k_ang=None, k_contact=None, authored_share=0., wide_joint_share=0.):
++                 k_lin=None, k_ang=None, k_contact=None, authored_share=0., wide_joint_share=0., timings=None):
+         """`spread`: the joint and contact stiffness of a world is the value of the stiffness rule times a random
+         factor in [1 / spread, spread]. `k_lin`, `k_ang`, `k_contact`: limits (low, high) of the result; None: no limit.
+@@ -409,5 +442,5 @@ class AssetPool:
+         for meta in metas:
+             try:
+-                self.sources.append(load_source(folder, meta, preserve_shape_parameters=getattr(network, "rigid_baseline", False)))
++                self.sources.append(load_source(folder, meta, live=timings is not None, preserve_shape_parameters=getattr(network, "rigid_baseline", False)))
+             except Exception as error:      # a source that does not rebuild is left out, with a note
+                 if names is not None:
+@@ -528,4 +561,6 @@ class AssetPool:
+         self.sim = RigidSim(model, network, collider=self.collider, driver=self.driver)
+         self.steps_left = torch.zeros(self.worlds, dtype=torch.int64)
++        self.timings = None if timings is None else [timings[sources[s].name] for s in self.world_source]
++        self.train_steps = torch.zeros_like(self.steps_left)
+         self.resets = 0
+         self.failures_by_source = np.zeros(len(sources), dtype=np.int64)
+@@ -624,5 +659,10 @@ class AssetPool:
+             key = (int(budget), round(float(np.float32(dt)), 4 if dt_range else 9))
+             self.operating_hits[key] = self.operating_hits.get(key, 0) + 1
+-            self.steps_left[world] = int(rng.choice(horizons))
++            if self.timings is None:
++                self.steps_left[world] = int(rng.choice(horizons))
++            else:
++                pre, train = self.timings[world].sample(rng, dt)
++                self.steps_left[world] = pre + train
++                self.train_steps[world] = train
+         mask = torch.zeros(model.worlds, dtype=torch.bool, device=device)
+         mask[torch.as_tensor(worlds, device=device)] = True
+diff --git a/leco/_src/rigid/scenes.py b/leco/_src/rigid/scenes.py
+index ed627c4..598013c 100644
+--- a/leco/_src/rigid/scenes.py
++++ b/leco/_src/rigid/scenes.py
+@@ -718,5 +718,5 @@ class Pool:
+                  friction=(0.2, 1.0), world_root=0.0, floating=0.0, drives=0.0, damping=0.0, damping_time=(1.0e-4, 0.2),
+                  pulse_worlds=0, link_variant_worlds=0, impact_worlds=0, shape_worlds=0, fast_impact_speed=None, fast_impact_k_contact=None,
+-                 link_variant_start=0, shape_start=0, interaction_worlds=0, interaction_start=0, distribution="v2"):
++                 link_variant_start=0, shape_start=0, interaction_worlds=0, interaction_start=0, distribution="v2", timings=None):
+         """`drives`: share of the worlds that get a position drive (and, half of them, an armature) on their joint
+         coordinates at each reset."""
+@@ -800,4 +800,11 @@ class Pool:
+         self.offsets = torch.cat((model.lengths.new_zeros(1), model.lengths.cumsum(0))).tolist()
+         self.steps_left = torch.zeros(worlds, dtype=torch.int64)
++        self.train_steps = torch.zeros_like(self.steps_left)
++        self.timings = None
++        if timings is not None:
++            families = (["pulse"] * pulse_worlds + ["links"] * link_variant_worlds
++                        + ["impact"] * impact_worlds + ["shapes"] * shape_worlds)
++            families.extend(spec.interaction or "chain" for spec in self.specs[len(families):])
++            self.timings = [timings["synthetic/" + family] for family in families]
+         self.resets = 0
+         self.target_offset = torch.zeros_like(model.dof_ke)
+@@ -937,10 +944,19 @@ class Pool:
+             sim.time[world].fill_(0.0)
+             sim.budget[world].fill_(int(rng.choice(self.budgets)))
+-            self.steps_left[world] = 1 if self.distribution in ("equilibrium", "localized") else int(rng.choice(horizons))
+-            if spec.interaction or spec.impact_split is not None or spec.free_shapes:
+-                self.steps_left[world].clamp_min_(8)  # Include the approach, impact and response.
++            if self.timings is None:
++                self.steps_left[world] = 1 if self.distribution in ("equilibrium", "localized") else int(rng.choice(horizons))
++                if spec.interaction or spec.impact_split is not None or spec.free_shapes:
++                    self.steps_left[world].clamp_min_(8)
++            else:
++                pre, train = self.timings[world].sample(rng, dt)
++                self.steps_left[world] = pre + train
++                self.train_steps[world] = train
+             if world < self.pulse_worlds:
+                 rest = int(rng.choice([1, 5, 50]))
+-                self.steps_left[world] += rest
++                if self.timings is None:
++                    self.steps_left[world] += rest
++                else:
++                    # Keep onset inside the episode, without extending either sampled phase.
++                    rest = min(rest, int(self.steps_left[world]) - 1)
+                 self.load_time[world] = (rest - 0.5) * model.timestep[world]
+                 acceleration = rng.normal(0, 4, 3)
+diff --git a/multigpu.py b/multigpu.py
+index f7f9c5a..062b61b 100644
+--- a/multigpu.py
++++ b/multigpu.py
+@@ -59,5 +59,5 @@ def fixed_asset_shard(args, assignments, rank):
+
+
+-def begin_gradient_sync(network, valid, worlds):
++def begin_gradient_sync(network, valid, worlds, *, contributing=None):
+     """Launch a summed reduction and return the function that installs the global mean."""
+     import torch
+@@ -69,12 +69,16 @@ def begin_gradient_sync(network, valid, worlds):
+     # contributes zeros and makes the whole optimizer step skip on every rank.
+     pieces = [p.grad.flatten() if valid else torch.zeros_like(p).flatten() for p in params]
+-    flat = torch.cat([*pieces, params[0].new_full((1,), float(not valid))])
++    metadata = params[0].new_full((2,), float(not valid))
++    if contributing is not None:
++        metadata[0] = contributing
++    flat = torch.cat([*pieces, metadata])
+     work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, async_op=True)
+
+     def finish():
+         work.wait()
+-        if not ((flat[-1] == 0) & flat[:-1].isfinite().all()).item():
++        divisor = worlds if contributing is None else flat[-2]
++        if not ((flat[-1] == 0) & (divisor > 0) & flat[:-2].isfinite().all()).item():
+             return False
+-        grads = flat[:-1].div_(worlds).split([p.numel() for p in params])
++        grads = flat[:-2].div_(divisor).split([p.numel() for p in params])
+         for p, g in zip(params, grads, strict=True):
+             p.grad = g.view_as(p)
+diff --git a/train_rigid.py b/train_rigid.py
+index 469cacc..419df6f 100644
+--- a/train_rigid.py
++++ b/train_rigid.py
+@@ -108,4 +108,5 @@ def main():
+                         help="number of earlier iterations whose gradient and update the network reads (LeCO: 1)")
+     parser.add_argument("--initialize-from", help="initialize network weights for a new run with a fresh optimizer")
++    parser.add_argument("--scene-timing", help="Live scene training with per-scene pre-roll and simulation ranges in seconds")
+     parser.add_argument("--short-horizons", action="store_true", help="continue sampling short trajectories after longer horizons unlock")
+     parser.add_argument("--body-inertia-input", action="store_true", help="append the six independent body-frame inertia entries")
+@@ -163,4 +164,11 @@ def main():
+     if args.localized_loads:
+         sampling_recipe["localized_loads"] = "bounded-acceleration-v2"
++    timings = None
++    if args.scene_timing:
++        from rigid_data.episodes import read_timings
++        if not args.dt_range or not args.rigid_baseline:
++            parser.error("--scene-timing requires --rigid-baseline and a random --dt-range")
++        timings = read_timings(args.scene_timing)
++        sampling_recipe["scene_timing"] = dict(dt_range=args.dt_range, scenes={k: vars(v) for k, v in timings.items()})
+     rank, size = multigpu.initialize()
+     monitor = copies = None
+@@ -188,8 +196,12 @@ def main():
+         global_worlds = multigpu.shard(args, rank, size)
+     batch["global_worlds"] = global_worlds
++    if timings is not None:
++        batch["scene_timing"] = sampling_recipe["scene_timing"]
+     world_layout.check_ranks(batch, size)
+     wp.config.verify_cuda = args.verify_cuda
+     saved = torch.load(args.resume, map_location="cuda") if args.resume else None
+     if saved:
++        if timings is not None and "world_layout" not in saved:
++            raise ValueError("Cannot resume a legacy checkpoint without scene timing. Use --initialize-from.")
+         world_layout.check_resume(saved, batch, args.resume)
+     first = saved["step"] + 1 if saved else 1
+@@ -292,5 +304,5 @@ def main():
+                                shape_worlds=args.shape_worlds, fast_impact_speed=args.fast_impact_speed,
+                                fast_impact_k_contact=args.fast_impact_k_contact,
+-                               distribution="wide" if wide else "v2", **sampling)
++                               distribution="wide" if wide else "v2", timings=timings, **sampling)
+     if args.assets:
+         names = args.asset_names
+@@ -302,5 +314,5 @@ def main():
+                                     authored_share=args.authored_share, wide_joint_share=args.wide_joint_share,
+                                     spread=args.asset_spread, damping=args.damping, damping_time=tuple(args.damping_time),
+-                                    budgets=tuple(args.budgets), **sampling, **limits)
++                                    budgets=tuple(args.budgets), timings=timings, **sampling, **limits)
+     worlds = sum(pool.model.worlds for pool in pools.values())
+     if worlds != args.worlds + args.asset_worlds:
+@@ -325,5 +337,5 @@ def main():
+     output.mkdir(parents=True, exist_ok=True)
+     (output / ("config.json" if not saved else f"config_from_{first}.json")).write_text(json.dumps(dict(
+-        network=config, args=vars(args), rank=rank, world_size=size, global_worlds=global_worlds, ranges={name: pool.ranges for name, pool in pools.items()},
++        network=config, args=vars(args), sampling=sampling_recipe, rank=rank, world_size=size, global_worlds=global_worlds, ranges={name: pool.ranges for name, pool in pools.items()},
+         budgets={name: pool.budgets for name, pool in pools.items()},
+         sources={source.name: copies for source, copies in zip(pools["assets"].sources, pools["assets"].copies)} if "assets" in pools else {})))
+@@ -333,4 +345,14 @@ def main():
+                                  for name, pool in pools.items()})), flush=True)
+
++    def update_learning_mask(pool):
++        # A phase can change only at a physical step boundary, never within a solve.
++        if pool.timings is None:
++            pool.learning = None
++            pool.contributing = pool.model.worlds
++            return
++        mask = pool.steps_left <= pool.train_steps
++        pool.contributing = int(mask.sum())
++        pool.learning = mask.to(pool.model.world.device, non_blocking=True)
++
+     for pool_index, (name, pool) in enumerate(pools.items()):
+         if network.pose_guess == "mixed":
+@@ -338,5 +360,6 @@ def main():
+         pool.sim.contact_scale = args.contact_scale_start
+         pool.failures = 0
+-        pool.reset(range(pool.model.worlds), active_horizons(first - 1, unlock))
++        pool.reset(range(pool.model.worlds), active_horizons(first - 1, unlock) if timings is None else None)
++        update_learning_mask(pool)
+         if name == "chains" and args.link_variant_worlds:
+             pool.apply_motors()
+@@ -367,4 +390,5 @@ def main():
+         network.zero_grad(set_to_none=True)
+         results, all_valid = {}, True
++        contributing = 0 if timings is not None else None
+         equilibrium = args.rigid_data == "equilibrium" and (step - 2) % args.equilibrium_interval == 0
+         if equilibrium:
+@@ -378,12 +402,16 @@ def main():
+             sim.contact_scale = sim.context.contact_scale = contact_scale
+             after, valid = sim.iterate()
+-            results[name] = (after.detach(), valid)
++            learning = pool.learning
++            if timings is not None:
++                contributing += pool.contributing
++            results[name] = (after.detach(), valid, learning)
+             if all_valid and bool(valid.all()):
+-                after.sum().backward()      # the gradients of the pools add up
++                loss = after if learning is None else after.masked_fill(~learning, 0)
++                loss.sum().backward()      # the gradients of the pools add up
+             else:
+                 all_valid = False
+         if monitor and monitor.profile:
+             monitor.begin_reduce()
+-        finish_sync = multigpu.begin_gradient_sync(network, all_valid, global_worlds)
++        finish_sync = multigpu.begin_gradient_sync(network, all_valid, global_worlds, contributing=contributing)
+         # Profiling measures the isolated collective. In training, advance the detached
+         # simulation while NCCL reduces the gradients on its own stream.
+@@ -396,9 +424,13 @@ def main():
+         for name, pool in active:
+             sim = pool.sim
+-            after, valid = results[name]
++            after, valid, learning = results[name]
+             if logging:
+-                gain = ((sim.before - after) / (sim.before.abs() + 1.0e-3))[valid]
+-                record[name] = dict(objective=float(after[valid].mean()), relative_decrease=float(gain.mean()),
++                used = valid if learning is None else valid & learning
++                gain = ((sim.before - after) / (sim.before.abs() + 1.0e-3))[used]
++                record[name] = dict(objective=float(after[used].mean()) if gain.numel() else None,
++                                    relative_decrease=float(gain.mean()) if gain.numel() else None,
+                                     log_scale=[round(v, 2) for v in sim.history.log_scale.flatten(0, -2).mean(0).tolist()])
++                if learning is not None:
++                    record[name].update(pre_roll_worlds=int((~learning).sum()), training_worlds=int(used.sum()))
+                 if args.dt_range:
+                     record[name]["dt_min_s"] = float(sim.model.timestep.min())
+@@ -422,8 +454,12 @@ def main():
+                 if name == "chains" and args.pulse_worlds:
+                     pool.apply_pulses()
+-                horizons = active_horizons(step, unlock)
+-                if args.short_horizons:
+-                    horizons = (1, 1, 2, 2, 4, 8) + horizons
++                horizons = None
++                if timings is None:
++                    horizons = active_horizons(step, unlock)
++                    if args.short_horizons:
++                        horizons = (1, 1, 2, 2, 4, 8) + horizons
+                 raw_dof = pool.reset(reset, horizons)
++                if pool.timings is not None:
++                    update_learning_mask(pool)
+                 if name == "chains" and args.link_variant_worlds:
+                     variant_resets += sum(world in variant_slots for world in reset)
+@@ -458,6 +494,10 @@ def main():
+                 record["equilibrium_failures"] = pools["equilibrium"].failures
+                 record["equilibrium_batches"] = 1 + (step - 2) // args.equilibrium_interval
++            if timings is None:
++                record["horizons"] = list(active_horizons(step, unlock))
++            else:
++                record["local_training_worlds"] = contributing
+             record.update(effective_updates=step - skipped, rate=rate, contact_scale=contact_scale,
+-                          skipped=skipped, horizons=list(active_horizons(step, unlock)),
++                          skipped=skipped,
+                           seconds=round(time.monotonic() - started, 1))
+             if "assets" in pools and step % (10 * args.log_every) == 0:
+diff --git a/run.sh b/run.sh
+index 0c61989..9b9578d 100755
+--- a/run.sh
++++ b/run.sh
+@@ -8,4 +8,14 @@ rank_count=4
+ stage=baseline
+ case "${1:?ablation arm required}" in
++    fully-local-live)
++        rank_count=8
++        stage=data-v2
++        args=(--network-width 256 --graph-energy --graph-contacts --graph-network --scale-scope body
++              --scale-response absolute --pose-guess mixed --sender-only --rigid-gradient rms-soft-mid
++              --one-ring-rms --local-only --rigid-direction radial-asinh --rigid-data equilibrium
++              --step-history carry --scale-feedback raw --stop-after 504985 --save-every 1000
++              --worlds 183 --interaction-worlds 122 --equilibrium-interval 20
++              --scene-timing "${SCENE_TIMING:-$PWD/rigid_data/scene_timing.csv}")
++        ;;
+     baseline|diverse|absolute-diverse|absolute|absolute-data-v2)
+         scope=articulation
+diff --git a/experiments/rigid/retrain_astra.sh b/experiments/rigid/retrain_astra.sh
+index e2f3f5d..ecf5576 100755
+--- a/experiments/rigid/retrain_astra.sh
++++ b/experiments/rigid/retrain_astra.sh
+@@ -57,8 +57,12 @@ else
+     sampling=(--worlds 80 --pulse-worlds 12 --k-lin 30 6e7 --k-ang 30 6e6 --k-contact 300 3e8)
+ fi
++horizon_args=(--short-horizons)
++for arg in "${@:4}"; do
++    if [[ "$arg" == --scene-timing || "$arg" == --scene-timing=* ]]; then horizon_args=(); fi
++done
+ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+ exec "${PYTHON:-python}" -u train_rigid.py --output "$output" --assets "$bank" "${model_args[@]}" \
+     "${sampling[@]}" --world-root .25 --floating .2 --drives .5 --joints all \
+     --damping .85 --contact-scale-start 1 \
+-    --dt-range 0.001 0.020 --short-horizons --asset-spread 100 --asset-limits --authored-share .65 \
++    --dt-range 0.001 0.020 "${horizon_args[@]}" --asset-spread 100 --asset-limits --authored-share .65 \
+     --asset-worlds "${#sources[@]}" --asset-names "${sources[@]}" --budgets "${budgets[@]}" --log-every 25 "${run[@]}" "${@:4}"
+diff --git a/tests/test_live_maximal.py b/tests/test_live_maximal.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_live_maximal.py
+@@ -0,0 +1,69 @@
++"""Regression checks for live NeDO training. Run on CPU with the maximal runtime."""
++
++import json
++import os
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++import newton
++import torch
++
++import multigpu
++from leco._src.nn.network import LearnedOptimizer
++from leco._src.rigid.assets import AssetPool
++from rigid_data.episodes import SceneTiming, read_timings
++
++
++class TestLiveMaximal(unittest.TestCase):
++    def test_pyramid_starts_before_any_native_step(self):
++        timing = SceneTiming(.0121, .0129, .023, .024, 0)
++        network = LearnedOptimizer(width=32, rigid_baseline=True, history_window=3, vector_size=6,
++                                   scale_split=True, use_pin_feature=False)
++        meta = dict(name="scene_pyramid", kind="scene", example="pyramid", ok=True,
++                    example_args=["--num-pyramids", "1", "--pyramid-size", "12"], gravity=[0., 0., -9.81])
++        with tempfile.TemporaryDirectory() as folder, patch.object(
++            newton.solvers.SolverXPBD, "step", side_effect=AssertionError("XPBD must not step")
++        ):
++            # Supply only the scene definition. There is deliberately no recorded NPZ.
++            Path(folder, "scene_pyramid.json").write_text(json.dumps(meta))
++            pool = AssetPool(network, folder, worlds=2, seed=13, device="cpu", budgets=(2,),
++                             dt_range=(.009, .01), timings={meta["name"]: timing})
++            pool.reset(range(2), None)
++        torch.testing.assert_close(pool.sim.x[78], torch.tensor([0., 33., 10.5]))
++        self.assertEqual(len(pool.sources[0].poses), 1)
++        self.assertEqual(pool.steps_left.tolist(), [5, 5])
++        self.assertEqual(pool.train_steps.tolist(), [3, 3])
++        self.assertNotEqual(*pool.model.timestep.tolist())
++        pool.steps_left[0] -= 2
++        self.assertEqual((pool.steps_left <= pool.train_steps).tolist(), [True, False])
++        pool.reset([1], None)
++        self.assertEqual(pool.steps_left.tolist(), [3, 5])
++
++    def test_remote_training_worlds_only(self):
++        model = torch.nn.Linear(1, 1, bias=False)
++        model.weight.grad = torch.zeros_like(model.weight)
++        def reduce(buffer, **kwargs):
++            buffer.add_(torch.tensor([12., 3., 0.]))
++            return unittest.mock.Mock()
++        with patch("torch.distributed.all_reduce", side_effect=reduce):
++            self.assertTrue(multigpu.begin_gradient_sync(model, True, 8, contributing=0)())
++            self.assertEqual(model.weight.grad.item(), 4.)
++        with patch("torch.distributed.all_reduce"):
++            self.assertFalse(multigpu.begin_gradient_sync(model, True, 8, contributing=0)())
++
++    def test_launch_covers_all_asset_names(self):
++        env = dict(os.environ, NEIO_PYTHON="/bin/echo")
++        env.pop("SCENE_TIMING", None)
++        with tempfile.TemporaryDirectory() as tmp:
++            args = subprocess.check_output(["bash", "run.sh", "fully-local-live", str(Path(tmp) / "run")],
++                                           env=env, text=True).split()
++        plan = read_timings(args[args.index("--scene-timing") + 1])
++        sources = args[args.index("--asset-names") + 1:args.index("--budgets")]
++        self.assertEqual(len(sources), 61)
++        self.assertFalse(set(sources) - plan.keys())
++        self.assertIn("--one-ring-rms", args)
++        self.assertIn("--local-only", args)
++        self.assertEqual(args[args.index("--scale-scope") + 1], "body")

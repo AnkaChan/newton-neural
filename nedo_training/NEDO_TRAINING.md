@@ -7,6 +7,8 @@ own Python package named `leco` (the code's original name).
 
 ## Rigid training data
 
+[Live episodes with per-scene pre-roll and simulation times](rigid_data/live.md) use the external Maximal trainer.
+
 [Reduced and Maximal data](rigid_data/README.md) share a core of FR3 and HARP manipulation windows.
 Each external rigid trainer can mix this core with its own sources. The following garment commands
 apply to the deformable trainer.
