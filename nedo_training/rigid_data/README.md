@@ -1,5 +1,7 @@
 # Rigid training data
 
+[Live episodes](live.md) cover per-scene timing, cold starts and the Maximal training command.
+
 [Inspect the 582 attempts in 3D](https://ankachen.com/artifacts/nedo-manipulation-review-20261228/index.html?view=both&iterations=60#fr3/handover/27) or [read the episode index](episodes.csv).
 
 Reduced and Maximal use the same scene, initial conditions, commands and sampled times. Each trainer adds its own sources and owns its network, loss, optimizer, histories and checkpoint. The viewer's NeDO comparison trajectories, movies and kinematic references never supply training labels. Deformable training is unchanged.
