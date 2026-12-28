@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HARP · NeDO scene review</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      max-width: 1390px;
+      margin: auto;
+      padding: 3vw;
+      background: #f4f4ef;
+      color: #17231e;
+      font:
+        16px/1.45 system-ui,
+        sans-serif;
+    }
+    a {
+      color: #17624b;
+      text-underline-offset: 3px;
+    }
+    h1 {
+      font-size: clamp(32px, 5vw, 62px);
+      letter-spacing: -0.05em;
+      line-height: 1;
+      margin: 20px 0;
+    }
+    small,
+    footer {
+      font: 13px/1.6 monospace;
+      color: #456355;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 24px;
+      margin: 26px 0;
+    }
+    #stage {
+      height: clamp(310px, 42vw, 600px);
+      background: #10131a;
+      overflow: hidden;
+      border-radius: 12px;
+    }
+    section,
+    aside {
+      min-width: 0;
+    }
+    aside {
+      background: white;
+      border-radius: 12px;
+      padding: 20px;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+      padding: 8px 13px;
+      border: 1px solid #c1cfc7;
+      background: white;
+      border-radius: 6px;
+      max-width: 100%;
+    }
+    button {
+      color: white;
+      background: #15533d;
+      cursor: pointer;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin: 10px 0;
+    }
+    #seek {
+      width: 100%;
+      margin: 12px 0 0;
+      padding: 0;
+      accent-color: #17624b;
+    }
+    #items {
+      max-height: 510px;
+      overflow: auto;
+    }
+    #items a {
+      display: block;
+      border-top: 1px solid #d5dad6;
+      padding: 10px 2px;
+      overflow-wrap: anywhere;
+      text-decoration: none;
+    }
+    #items a:hover,
+    #items a[aria-current] {
+      background: #dfede6;
+    }
+    #filter {
+      width: 100%;
+    }
+    pre {
+      overflow: auto;
+      max-height: 250px;
+      font-size: 13px;
+    }
+    #status {
+      color: #93411f;
+    }
+    @media (max-width: 850px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+      #items {
+        max-height: 355px;
+      }
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "../upstream/live/sim/vendor/three/three.module.min.js"
+      }
+    }
+  </script>
+  <small
+    >NEWTON / SHARED SCENES &nbsp; · &nbsp; HARP &nbsp; / &nbsp; 41bc03e</small
+  >
+  <h1>Dexterous manipulation</h1>
+  <p>
+    210 recorded attempts · 2,520 paired windows · 142 reference tracks · 1,831
+    source files
+  </p>
+  <nav>
+    <a href="../upstream/index.html">HARP mirror</a
+    ><a href="episodes.csv">Episodes</a><a href="windows.csv">Windows</a
+    ><a href="members.csv">Pack contents</a><a href="tracks.csv">References</a
+    ><a href="assets.csv">Source files</a>
+  </nav>
+  <main>
+    <section>
+      <div id="stage"></div>
+      <input
+        type="range"
+        min="0"
+        max="0"
+        value="0"
+        id="seek"
+        aria-label="Physics step"
+      />
+      <nav>
+        <button id="play" disabled>Play</button
+        ><select id="rate" aria-label="Speed">
+          <option>0.1</option>
+          <option>0.5</option>
+          <option selected>1</option>
+          <option>2</option>
+          <option>5</option>
+        </select>
+        <span id="clock"></span
+        ><label
+          ><input id="collision" type="checkbox" /> Collision shapes</label
+        >
+      </nav>
+      <h2 id="heading">Loading the recorded state…</h2>
+      <p id="status"></p>
+      <p id="info"></p>
+      <nav id="links"></nav>
+      <details>
+        <summary>Original rollout summary</summary>
+        <pre id="details"></pre>
+      </details>
+    </section>
+    <aside>
+      <strong>Browse the collection</strong>
+      <nav>
+        <select id="group" aria-label="Collection">
+          <option value="episodes">Physics attempts</option>
+          <option value="tracks">Reference motion</option>
+          <option value="assets">All source files</option>
+          <option value="members">MJCF and meshes</option>
+        </select>
+        <span id="count"></span>
+      </nav>
+      <input
+        id="filter"
+        type="search"
+        placeholder="Search task, object, outcome or file"
+      />
+      <div id="items"></div>
+    </aside>
+  </main>
+  <footer>
+    Playback shows HARP states immediately before each MuJoCo substep. Drag to
+    orbit. The recordings include failures and scripted board resets. The
+    reference tracks lack complete solver inputs. No NeDO rollout or success
+    rate is implied.
+  </footer>
+  <script type="module" src="player.js"></script>
+</html>

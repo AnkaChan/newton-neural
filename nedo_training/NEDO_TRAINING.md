@@ -5,6 +5,12 @@ This directory is a standalone copy of the training code for the learned optimiz
 **not integrated** with the `newton_neural` package yet. It runs on its own, with its
 own Python package named `leco` (the code's original name).
 
+## Rigid training data
+
+[Reduced and Maximal data](rigid_data/README.md) share a core of FR3 and HARP manipulation windows.
+Each external rigid trainer can mix this core with its own sources. The following garment commands
+apply to the deformable trainer.
+
 ## What is here
 
 - `train.py` — training entry point. Trains the optimizer with gradients of the

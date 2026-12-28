@@ -1,3 +1,5 @@
+[NeDO rigid training data, split index and solver-specific readers](rigid_data/README.md)
+
 # LeCO: Learned Cloth Optimizer
 
 A learned cloth simulator with self-supervised training. Requires an NVIDIA GPU

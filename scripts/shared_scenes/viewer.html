@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>NeDO · Shared manipulation scenes</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#163240;background:#f2f5f6;font:15px/1.53 system-ui,sans-serif}
+main{max-width:1490px;margin:auto;padding:20px 3%}header,.row,.tools,.play{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.row{justify-content:space-between}header{margin-bottom:18px}h1{font-size:21px;margin:0;font-weight:650;letter-spacing:-.7px}b{font-weight:640}
+a{color:#006b68;white-space:nowrap}small,#stats,.muted{color:#506a79;font-size:13px}.grid{display:grid;grid-template-columns: minmax(0,1fr) 315px;gap:18px;align-items:start}
+section,aside{background:white;border:1px solid #d5dfe2;border-radius:14px;overflow:hidden}#stage{position:relative;background:#e8eef0}
+#view{display:block;width:100%;height:clamp(375px,54vh,675px);touch-action:none;cursor:grab}
+#info{background:rgba(248,251,252,.92);padding:5px 10px;border-radius:8px;position:absolute;top:15px;left:18px;pointer-events:none}h2{font-size:23px;margin:0;letter-spacing:-.5px}
+#stage .tools{position:absolute;bottom:14px;left:16px;gap:5px}
+button,select{cursor:pointer;border:1px solid #ccdadd;border-radius:7px;background:white;padding:7px 10px;color:inherit;font:inherit;font-size:13px}
+button:hover,.selected,button.on{background:#e2f5f1;color:#005851;border-color:#76b9ac}
+.play{padding:10px 16px;gap:8px}#seek{flex:1;min-width:100px;accent-color:#057f77}
+#phase,#clock{font-variant-numeric:tabular-nums;font-size:13px}#phase{font-weight:650;color:#00716a;background:#def4ef;border-radius:6px;padding:4px 9px}
+#play{background:#075852;color:white;min-width:69px}.pad{padding:14px 18px}.top{border-top:1px solid #dde7ea}#chart{width:100%;height:82px;display:block;touch-action:none;cursor:crosshair}
+#metrics{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;margin:6px 0}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+#menu{padding:0 10px 11px}#menu button{display:flex;width:100%;border:1px solid transparent;text-align:left;justify-content:space-between;align-items:center;padding:9px 10px;font-size:14px}
+#menu button.selected{border-color:#9fcac3}#menu small{font-variant-numeric:tabular-nums}p{margin:7px 0}
+#outcome{font-size:13px;border-radius:7px;padding:6px 10px;background:#dff4e9;color:#125a40}#outcome.issue{background:#fff0d9;color:#8a4300}
+#trial{width:100%;margin-top:7px}details{margin-top:14px}summary{cursor:pointer;color:#006b68}code{overflow-wrap:anywhere}
+#statline{color:#466069;font-variant-numeric:tabular-nums;font-size:13px}#runs{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;margin-top:12px}
+#runs button{padding:4px 0;font:12px monospace;background:#dff4ea;border:1px solid transparent}#runs button.warn{background:#ffdfaf}#runs button.failed{background:#f4c3b9}#runs .current{outline:2px solid #123547}
+@media(max-width:930px){main{padding:12px}.grid{grid-template-columns:1fr}#view{height:410px}#menu{display:grid;grid-template-columns:1fr 1fr}header{gap:4px}#menu button{font-size:12px;padding:7px 4px}#menu small{font-size:11px}}
+@media(max-width:520px){#view{height:335px}#info{top:9px;left:10px}h2{font-size:19px}#stage .tools{left:8px;bottom:8px}button,select{font-size:12px;padding:6px 7px}.pad{padding:10px 12px}.play{padding:10px}.grid{gap:10px}#metrics{gap:9px}#clock{font-size:11px}.row{gap:6px}}
+</style></head>
+<body><main><header><h1>NeDO　<span class="muted">/　Shared manipulation scenes</span></h1>
+<div><small>MuJoCo reference · 1 ms physics · 50 Hz display　</small><a href="trials.csv">All attempts ↓</a></div></header>
+<div class="grid"><section><div id="stage"><canvas id="view"></canvas>
+<div id="info"><h2 id="title">Loading geometry…</h2><small id="stats"></small></div>
+<div class="tools"><button id="wide">Scene</button><button id="near" class="on">Follow</button><button id="top">Top</button><button id="hull">Collision shapes</button></div></div>
+<div class="play"><button id="play">Pause</button><select id="speed" aria-label="Playback speed"><option value=".1">0.1×</option><option value=".25">0.25×</option><option value=".5">0.5×</option><option selected value="1">1×</option><option value="2">2×</option></select>
+<input type="range" min="0" max="1" step=".001" value="0" id="seek" aria-label="Time"><span id="clock"></span><select id="phase" aria-label="Jump to phase"></select></div>
+<div class="pad top"><div class="row"><b>Two-finger grip</b><small>Weaker finger · normal force in N</small></div>
+<canvas id="chart"></canvas><div id="metrics"></div><small>Drag the timeline to scrub. Drag the scene to orbit. Scroll to zoom.</small></div>
+<div class="pad top"><div class="row"><b id="task"></b><span id="outcome"></span></div><p id="desc"></p><div id="statline"></div><p id="reason"></p>
+<details><summary>What was measured</summary>
+<p>Every trace starts at rest and runs with servo control and gravity. The robot is the Newton FR3 with its original Franka Hand. The table, parts and fixtures are authored geometry. The goal outline is a visual guide. The collision toggle shows the native convex hulls and primitives. Visual meshes are recolored.</p>
+<p>The chart shows the smaller of the two summed finger normal forces on the workpiece. A grip does not prove weight support. For handover we check donor support, airborne overlap and receiver support after release. For drawer loading, the second grip trace measures contact with the cargo. Error refers to the drawer handle.</p>
+<p>Checks run at 1 kHz. Orange marks a passed task with a quality flag. Red marks an unmet task criterion. The 12 ms training windows are paired starts for two solver objectives. These are native reference attempts, not learned solver success rates.</p>
+<p>00 is the tuned example. 01–16 are training, 17–20 validation, 21–24 initial tests, 25–26 stress and 27–30 fresh holdout. The layouts repeat. The holdout changes initial conditions and control timing.</p>
+<p>Source assets from Franka Robotics via Newton Assets, franka_description d9841cf. <a href="franka-license.txt">Asset license</a> · <a href="three-license.txt">Three.js license</a></p></details></div></section>
+<aside><div class="pad"><div class="row"><b>Tasks</b><small>Holdout passes</small></div></div><div id="menu"></div>
+<div class="pad top"><b>Recorded attempt</b><select id="trial" aria-label="Attempt"></select><div id="runs"></div>
+<p class="muted">Green passed · Orange flagged · Red failed</p><div id="meta" class="muted"></div></div></aside></div></main>
+<script src="three.min.js"></script><script>
+const $=id=>document.getElementById(id), v=$('view'), canvas=$('chart'), ctx=canvas.getContext('2d')
+const names={place:'Block transfer',cylinder:'Upright cylinder',stack:'Stack two cubes',carry:'Shared beam',payload:'Balance a payload',socket:'Peg in a socket',divider:'Clear a divider',push:'Push two sliders',baton:'Smooth baton',drawer:'Open a drawer',load:'Open and load',handover:'Flanged handover'}
+const colors=['#067f79','#d25b16']
+let data, buffer, task, trial, scene, camera, renderer, root, bodies, frames, stride, count, playing=true, time=0, last=0, mode='near', hull=false, az=-1.24, el=.47, distance=.71, serial=0
+let cache={}, target=new THREE.Vector3()
+async function binary(url){
+ let r=await fetch(url)
+ if(!r.ok)throw Error(url)
+ return await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+}
+function geometry(o){
+ if(o.mesh){
+  if(cache[o.mesh])return cache[o.mesh]
+  let [offset,n,f]=data.meshes[o.mesh], g=new THREE.BufferGeometry()
+  g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(buffer,offset,n),3))
+  g.setIndex(new THREE.BufferAttribute(new Uint32Array(buffer,offset+n*4,f),1))
+  g.computeVertexNormals()
+  return cache[o.mesh]=g
+ }
+ if(o.kind==='box')return new THREE.BoxGeometry(...o.scale.map(x=>2*x))
+ if(o.kind==='cylinder')return new THREE.CylinderGeometry(o.scale[0],o.scale[0],o.scale[1]*2,64).rotateX(Math.PI/2)
+ throw Error(o.kind)
+}
+function shape(o,id,visual){
+ let robot=id>0&&id<task.part
+ let color=id===0?(o.scale[0]>.6?0xabbfc5:0x536e80):id===task.part?0xe4923e:id>task.part?0x2d99a7:0xf0f0ee
+ if(robot){
+  let dark=o.color&&Math.max(...o.color)<.32
+  color=dark?0x334451:id>14?0xb7d2df:0xe9ecea
+  if(hull)color=id>14?0x729fba:0x66ac9a
+ }
+ let mat=new THREE.MeshStandardMaterial({color,roughness:.65,side:THREE.DoubleSide})
+ let mesh=new THREE.Mesh(geometry(o),mat)
+ mesh.position.fromArray(o.pose);mesh.quaternion.fromArray(o.pose,3)
+ if(visual)mesh.scale.fromArray(o.scale)
+ mesh.castShadow=!!id;mesh.receiveShadow=true
+ bodies[id].add(mesh)
+}
+function build(){
+ if(root){
+  scene.remove(root)
+  root.traverse(o=>{if(o.geometry&&!Object.values(cache).includes(o.geometry))o.geometry.dispose();if(o.material)o.material.dispose()})
+ }
+ root=new THREE.Group();scene.add(root)
+ bodies=Array.from({length:task.nbody},()=>{let b=new THREE.Group();root.add(b);return b})
+ for(let o of task.geometry)if(!o.body||o.body>=task.part||hull)shape(o,o.body,false)
+ if(!hull)for(let i=0;i<task.robots;i++)for(let o of data.visual)shape(o,o.body+14*i,true)
+ let [x,y]=task.goal,[a,b]=task.half
+ let pts=[[-1,-1],[1,-1],[1,1],[-1,1]].map(([u,w])=>new THREE.Vector3(x+u*(a+.006),y+w*(b+.006),.001))
+ root.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:0x046859})))
+}
+function render(){
+ if(!frames)return
+ let idx=Math.min(count-1,Math.floor(time*50)), pos=idx*stride
+ for(let b of bodies){b.position.fromArray(frames,pos);b.quaternion.fromArray(frames,pos+3);pos+=7}
+ let focus=bodies[task.part].position
+ if(mode==='wide')target.set(0,0,.255)
+ else if(mode==='top')target.set(0,0,0)
+ else {target.copy(focus);target.z+=.047;if(task.name==='load'||task.name==='drawer')target.x+=.085}
+ camera.position.set(Math.cos(az)*Math.cos(el),Math.sin(az)*Math.cos(el),Math.sin(el)).multiplyScalar(distance).add(target)
+ camera.lookAt(target);renderer.render(scene,camera)
+ $('seek').value=time;$('clock').textContent=time.toFixed(2)+' / '+(trial.steps*.001).toFixed(2)+' s'
+ $("phase").value=String(trial.phases.filter(a=>a[0]<=time).at(-1)[0])
+ let metrics=''
+ for(let i=0;i<task.robots;i++){
+  metrics+='<span><i class="dot" style="background:'+colors[i]+'"></i>Arm '+(i+1)+' · '+frames[pos+i].toFixed(2)+' N'
+  if(task.name!=='load')metrics+=' · Fz '+frames[pos+task.robots+i].toFixed(2)+' N'
+  metrics+='</span>'
+ }
+ pos+=2*task.robots
+ $('metrics').innerHTML=metrics+'<span>'+frames[pos]+' contacts · '+frames[pos+2]+' rows</span>'
+ let w=canvas.width,h=canvas.height
+ ctx.clearRect(0,0,w,h)
+ let peak=1
+ for(let i=0;i<count;i++)for(let j=0;j<task.robots;j++)peak=Math.max(peak,frames[i*stride+task.nbody*7+j])
+ for(let [t] of trial.phases){ctx.fillStyle='#d5e0e6';ctx.fillRect(t*50/count*w,7,1,h-8)}
+ for(let j=0;j<task.robots;j++){
+  ctx.beginPath();ctx.strokeStyle=colors[j];ctx.lineWidth=2
+  for(let i=0;i<count;i++)ctx.lineTo(i/count*w,h-4-(h-12)*frames[i*stride+task.nbody*7+j]/peak)
+  ctx.stroke()
+ }
+ ctx.fillStyle='#102f41';ctx.fillRect(time*50/count*w,0,1.8,h)
+}
+function setMode(m){
+ mode=m;az=m==='top'?-Math.PI/2:-1.32;el=m==='top'?1.569:m==='wide'?.40:.48
+ let aspect=Math.max(.5,Math.min(1,camera.aspect/1.5))
+ distance=(m==='near'?(task.name==='load'?.98:.74):m==='wide'?2.04:1.55)/aspect
+ for(let id of ['near','wide','top'])$(id).classList.toggle('on',id===mode)
+ render()
+}
+function fail(e){console.error(e);$('title').textContent='Could not load this trace'}
+async function load(name,seed){
+ let key=++serial
+ let t=data.tasks.find(a=>a.name===name)||data.tasks.at(-1), r=t.trials.find(a=>a.seed===seed)||t.trials[0]
+ let bytes=await binary(t.name+'/'+r.seed+'.bin')
+ if(key!==serial)return
+ let changed=task!==t
+ task=t;trial=r;time=0
+ frames=new Float32Array(bytes);stride=t.nbody*7+2*t.robots+3;count=frames.length/stride
+ if(!Number.isInteger(count))throw Error('stride')
+ if(changed)build()
+ $("phase").replaceChildren();for(let [s,p] of trial.phases)$("phase").add(new Option(p,String(s)))
+ $("phase").onchange=e=>{time=Number(e.target.value);play(false);render()}
+ $('title').textContent=names[t.name]
+ $('stats').textContent=t.robots+' × FR3　/　'+t.nv+' DoFs　/　'+r.split+' '+r.seed
+ $('task').textContent='Task checks'
+ $('outcome').textContent=r.success?(r.flags.length?'Passed · flagged':'Passed'):'Failed'
+ $('outcome').classList.toggle('issue',!r.success||r.flags.length>0)
+ $('desc').textContent=t.help
+ $('statline').textContent='Final error '+r.goal_mm+' mm · Peak penetration '+r.depth_mm+' mm · Peak speed '+(100*r.max_speed_fraction).toFixed(1)+'% of joint limit'
+ $('reason').textContent=(r.failed.length?'Failed checks · '+r.failed.join(', ')+'. ':'')+(r.flags.length?'Quality flags · '+r.flags.join(', ')+'. ':'')+(r.shared_transport_fraction!==null?'Both arms above 20% of weight for '+(100*r.shared_transport_fraction).toFixed(1)+'% of transport. Strict pass requires 300 consecutive ms.':'')
+ $('meta').textContent='Seed '+r.seed+' · '+r.steps.toLocaleString()+' steps · '+r.peak_rows+' peak rows'
+ $('trial').replaceChildren();$('runs').replaceChildren()
+ for(let item of t.trials){
+  let state=!item.success?'failed':item.flags.length?'warn':'pass'
+  let title=item.seed+' · '+item.split+' · '+state
+  $('trial').add(new Option(title,item.seed,false,item===r))
+  let btn=document.createElement('button');btn.textContent=String(item.seed).padStart(2,'0');btn.title=title
+  btn.className=state+(item===r?' current':'');btn.onclick=()=>load(t.name,item.seed).catch(fail);$('runs').append(btn)
+ }
+ for(let btn of $('menu').children)btn.classList.toggle('selected',btn.dataset.id===t.name)
+ $('seek').max=r.steps*.001
+ history.replaceState(null,'','#'+t.name+'/'+r.seed)
+ if(changed)setMode(mode)
+ play(true);render();window.ready=key
+}
+function play(flag){playing=flag;$('play').textContent=flag?'Pause':'Play'}
+function tick(t){
+ if(playing&&frames){time+=Math.min(.1,(t-last)*.001)*Number($('speed').value);if(time>=trial.steps*.001)time=0;render()}
+ last=t;requestAnimationFrame(tick)
+}
+async function init(){
+ data=await (await fetch('catalog.json')).json();buffer=await binary('geometry.bin')
+ renderer=new THREE.WebGLRenderer({canvas:v,antialias:true,preserveDrawingBuffer:true})
+ renderer.setPixelRatio(Math.min(2,window.devicePixelRatio))
+ renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap
+ scene=new THREE.Scene();scene.background=new THREE.Color(0xe8eff1)
+ camera=new THREE.PerspectiveCamera(36,1,.005,15);camera.up.set(0,0,1)
+ scene.add(new THREE.HemisphereLight(0xffffff,0xdfebf5,1.52))
+ let sun=new THREE.DirectionalLight(0xfffaf0,1.76);sun.position.set(-1,-1.7,3);sun.castShadow=true
+ Object.assign(sun.shadow.camera,{left:-1,right:1,bottom:-1,top:1,near:.1,far:7});sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-.0002;scene.add(sun)
+ for(let t of data.tasks){
+  let btn=document.createElement('button');btn.dataset.id=t.name
+  let tests=t.trials.filter(r=>r.split==='holdout')
+  btn.innerHTML=names[t.name]+'<small>'+tests.filter(r=>r.success).length+' / '+tests.length+'</small>'
+  btn.onclick=()=>load(t.name,0).catch(fail);$('menu').append(btn)
+ }
+ window.onresize=()=>{camera.aspect=v.clientWidth/v.clientHeight;camera.updateProjectionMatrix();renderer.setSize(v.clientWidth,v.clientHeight,false);canvas.width=canvas.clientWidth;canvas.height=canvas.clientHeight;render()}
+ window.onresize()
+ $('play').onclick=()=>play(!playing)
+ $('trial').onchange=e=>load(task.name,Number(e.target.value)).catch(fail)
+ $('seek').oninput=e=>{play(false);time=Number(e.target.value);render()}
+ $('hull').onclick=()=>{hull=!hull;$('hull').classList.toggle('on',hull);build();render()}
+ for(let m of ['wide','near','top'])$(m).onclick=()=>setMode(m)
+ v.onpointerdown=e=>v.setPointerCapture(e.pointerId)
+ v.onpointermove=e=>{if(v.hasPointerCapture(e.pointerId)){az-=.009*e.movementX;el=Math.max(-1.5,Math.min(1.56,el+.009*e.movementY));render()}}
+ v.onwheel=e=>{e.preventDefault();distance=Math.min(6,Math.max(.15,distance*Math.exp(e.deltaY*.001)));render()}
+ function scrub(e){play(false);time=trial.steps*.001*Math.max(0,Math.min(1,(e.clientX-canvas.getBoundingClientRect().left)/canvas.clientWidth));render()}
+ canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);scrub(e)}
+ canvas.onpointermove=e=>{if(canvas.hasPointerCapture(e.pointerId))scrub(e)}
+ let [name,seed]=location.hash.slice(1).split('/')
+ await load(name||'handover',Number(seed||0));requestAnimationFrame(tick)
+}
+init().catch(fail)
+</script></body></html>

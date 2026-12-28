@@ -1,0 +1,24 @@
+{
+  "fr3": {
+    "episodes": 372,
+    "train_flagged": 320,
+    "windows": {
+      "development": 240,
+      "holdout": 960,
+      "stress": 480,
+      "test": 960,
+      "train": 3840,
+      "validation": 960
+    }
+  },
+  "harp": {
+    "episodes": 210,
+    "train_flagged": 0,
+    "windows": {
+      "test": 228,
+      "train": 2064,
+      "validation": 228
+    }
+  },
+  "sha256": "c84c5c957832268da595ede60367f4c5536582d708ca9494ec61e73fea91e9a7"
+}
