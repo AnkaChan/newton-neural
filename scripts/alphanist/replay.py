@@ -199,6 +199,9 @@ parser.add_argument(
     "--asset-bank", type=Path, help="Rotate Newton and HammerInsertion sequences into the synthetic batch"
 )
 parser.add_argument("--interaction-mix", action="store_true", help="Use 30 percent coupled interaction samples")
+parser.add_argument(
+    "--manipulation-mix", action="store_true", help="Train on 20% AlphaNIST and 80% manipulation bank samples"
+)
 budgets = parser.add_mutually_exclusive_group()
 budgets.add_argument(
     "--mixed-iterations", action="store_true", help="Shuffle A8 budgets per world over 12 native substeps"
@@ -267,6 +270,12 @@ if args.sender_decoder and (
 ):
     parser.error(
         "--sender-decoder requires direct G2 training or an explicit sender checkpoint without fused inference"
+    )
+if args.manipulation_mix and (
+    args.interaction_mix or not args.asset_bank or args.synthetic_worlds != 4 * args.num_envs
+):
+    parser.error(
+        "--manipulation-mix requires --asset-bank, four supplemental worlds per policy world and no --interaction-mix"
     )
 if args.interaction_mix and (not args.asset_bank or args.synthetic_worlds != args.num_envs):
     parser.error("--interaction-mix requires an asset bank and equal policy and supplemental batch sizes")
@@ -510,19 +519,20 @@ with launch_simulation(cfg, args):
                     ).hexdigest()
                     identity["training_budgets"] = A8_BUDGETS
                 if args.synthetic_worlds:
-                    from synthetic import SyntheticScene, impact, pusher
-
                     trainer.synthetic_dt = cfg.sim.dt / cfg.sim.physics.num_substeps
-                    with torch.random.fork_rng(devices=[opt.device.ordinal]), opt._torch_on_warp_stream():
-                        trainer.scenes = [
-                            SyntheticScene(
-                                build, args.synthetic_worlds, opt.optimizer.weights, args.seed + offset, opt.device
-                            )
-                            for build, offset in ((pusher, 200000), (impact, 400000))
-                        ]
-                    identity["synthetic_source_sha256"] = hashlib.sha256(
-                        Path(__file__).with_name("synthetic.py").read_bytes()
-                    ).hexdigest()
+                    if not args.manipulation_mix:
+                        from synthetic import SyntheticScene, impact, pusher
+
+                        with torch.random.fork_rng(devices=[opt.device.ordinal]), opt._torch_on_warp_stream():
+                            trainer.scenes = [
+                                SyntheticScene(
+                                    build, args.synthetic_worlds, opt.optimizer.weights, args.seed + offset, opt.device
+                                )
+                                for build, offset in ((pusher, 200000), (impact, 400000))
+                            ]
+                        identity["synthetic_source_sha256"] = hashlib.sha256(
+                            Path(__file__).with_name("synthetic.py").read_bytes()
+                        ).hexdigest()
                     identity["global_training_worlds"] = (args.num_envs + args.synthetic_worlds) * workers
                 if args.asset_bank:
                     from asset_replay import AssetPool
@@ -536,7 +546,10 @@ with launch_simulation(cfg, args):
                         rank,
                         workers,
                         interaction_mix=args.interaction_mix,
+                        manipulation_mix=args.manipulation_mix,
                     )
+                    if args.manipulation_mix:
+                        identity["manipulation_groups"] = trainer.assets.manipulation
                     if args.interaction_mix:
                         identity["interaction_layouts"] = trainer.assets.interactions
                         if rank == 0:

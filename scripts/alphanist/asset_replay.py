@@ -115,16 +115,58 @@ class RecordedWindow(NativeWindow):
         super().load(frame, starting)
 
 
+# Each slot has four supplemental worlds per AlphaNIST world.
+_MANIPULATION_SLOTS = (
+    "assets",
+    "solo",
+    "team",
+    "shared",
+    "assets",
+    "solo",
+    "transfer",
+    "mechanisms",
+    "assets",
+    "solo",
+    "team",
+    "contact",
+    "assets",
+    "solo",
+    "shared",
+    "hammer",
+)
+
+
+def _manipulation_schedule(manifest):
+    """Cycle over families first so numerous exports of one robot cannot dominate."""
+    groups = manifest.get("manipulation_groups", {})
+    if set(groups) != set(_MANIPULATION_SLOTS) or manifest.get("grid_layouts"):
+        raise ValueError("Expected the manipulation bank without linked grids")
+    names = []
+    for families in groups.values():
+        if not families or any(not family for family in families):
+            raise ValueError("Every manipulation group and family must contain layouts")
+        for family in families:
+            names.extend(family)
+    if sorted(names) != sorted(manifest["files"]) or any(name.startswith("grid_") for name in names):
+        raise ValueError("Every manipulation layout must occur exactly once without linked grids")
+    return groups
+
+
 class AssetPool:
     """Select different Newton models per worker and keep the hammer task on its own schedule."""
 
-    def __init__(self, directory, worlds, network, seed, device, rank, workers, *, interaction_mix=False):
+    def __init__(
+        self, directory, worlds, network, seed, device, rank, workers, *, interaction_mix=False, manipulation_mix=False
+    ):
         self.directory = directory
         self.manifest = json.loads((directory / "manifest.json").read_text())
         self.keys = sorted(self.manifest["files"])
         self.newton = [key for key in self.keys if key != "hammer"]
         if not self.newton or "hammer" not in self.keys or self.manifest["length"] != len(A8_BUDGETS):
             raise ValueError("The training bank must include Newton, HammerInsertion and full windows")
+        if manipulation_mix and interaction_mix:
+            raise ValueError("Choose only one asset schedule")
+        self.manipulation = _manipulation_schedule(self.manifest) if manipulation_mix else None
         self.interactions = []
         if interaction_mix:
             self.interactions = sorted(set(self.manifest.get("interaction_layouts", [])))
@@ -150,6 +192,16 @@ class AssetPool:
 
     def select_scene(self, index, live):
         """Keep live collision checks collective, and stagger recorded sources across ranks."""
+        if self.manipulation:
+            slots = _MANIPULATION_SLOTS
+            cycle, offset = divmod(index, len(slots))
+            slot = (offset + self.rank) % len(slots)
+            group = slots[slot]
+            families = self.manipulation[group]
+            ordinal = cycle * slots.count(group) + slots[:slot].count(group)
+            turn, family = divmod(ordinal + self.rank, len(families))
+            names = families[family]
+            return self._use(names[(turn + self.rank) % len(names)])
         period = 10 if self.interactions else 4
         cycle, offset = divmod(index, period)
         if offset == 0:

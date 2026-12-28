@@ -114,7 +114,7 @@ class MixedTrainer(Trainer):
         window_start = len(self.metrics)
         scene = None
         companion = None
-        if self.scenes:
+        if self.scenes or self.assets is not None:
             if self.assets is None:
                 scene = self.scenes[self.windows % len(self.scenes)]
             else:

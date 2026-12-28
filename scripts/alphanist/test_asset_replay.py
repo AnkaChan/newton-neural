@@ -68,6 +68,31 @@ class TestAssetReplay(unittest.TestCase):
                 self.assertEqual(log.count("pusher"), 34)
                 self.assertEqual(log.count("impact"), 34)
 
+    def test_manipulation(self):
+        names = ["assets", "solo", "team", "shared", "transfer", "mechanisms", "contact", "hammer"]
+        groups = {name: [[name]] for name in names}
+        groups["assets"] = [["robot1", "robot2", "robot3"], ["example"]]
+        layouts = [k for families in groups.values() for family in families for k in family]
+        manifest = {"length": 12, "files": dict.fromkeys(layouts, "bad"), "manipulation_groups": groups}
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            path = directory / "manifest.json"
+            path.write_text(json.dumps(manifest))
+            for rank in range(8):
+                pool = AssetPool(directory, 128, None, 1, wp.get_device("cpu"), rank, 8, manipulation_mix=True)
+                log = [pool.select_scene(t, ()).name for t in range(16 * 3)]
+                self.assertEqual(set(log), set(layouts))
+                for name, count in zip(names[1:], [4, 2, 2, 1, 1, 1, 1], strict=True):
+                    self.assertEqual(log.count(name), count * 3)
+                self.assertEqual(log.count("example"), 6)
+                for k in ("robot1", "robot2", "robot3"):
+                    self.assertEqual(log.count(k), 2)
+            groups["team"].append(["grid_2"])
+            manifest["files"]["grid_2"] = "bad"
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "linked grids"):
+                AssetPool(directory, 128, None, 1, wp.get_device("cpu"), 0, 8, manipulation_mix=True)
+
     def test_rows(self):
         wp.init()
         counts = np.tile(np.array([2, 0, 1], np.int32), 8)
