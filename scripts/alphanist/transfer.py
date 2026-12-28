@@ -7,7 +7,9 @@ import torch
 from torch import nn
 
 
-def configure_transfer(net, *, radial=False, raw_feedback=False, joint_scale=False, ring=False, history=3):
+def configure_transfer(
+    net, *, radial=False, raw_feedback=False, joint_scale=False, ring=False, history=3, raw_log=False
+):
     """Expand a v12 C checkpoint. Zero new input columns preserve the learned coefficients."""
     meta = net.metadata
     if meta["version"] != 12 or meta["hierarchy"] != "component" or history not in (3, 6):
@@ -31,6 +33,9 @@ def configure_transfer(net, *, radial=False, raw_feedback=False, joint_scale=Fal
         scale_feedback="ln(s)" if raw_feedback else meta["scale_feedback"],
         scale_scope="joint" if joint_scale else "embodiment",
     )
+
+    if raw_log:
+        meta["transfer"]["raw_log"] = True
 
 
 def bind_transfer(opt):
@@ -79,7 +84,8 @@ def soft_rms(opt, g):
         rms = rms.view(b, -1, 2).index_select(1, opt.tree_ids)
         present = opt.active_units.view(-1, 2).index_select(0, opt.tree_ids)
     soft = torch.hypot(rms, opt.rms_threshold)
-    log_feature = torch.where(present, 10 * torch.tanh(soft.log10() / 10), 0.0)
+    value = rms.clamp_min(torch.finfo(rms.dtype).tiny) if opt.transfer.get("raw_log") else soft
+    log_feature = torch.where(present, 10 * torch.tanh(value.log10() / 10), 0.0)
     return soft.flatten(1).index_select(1, opt.slots // 3), log_feature
 
 

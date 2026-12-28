@@ -37,6 +37,8 @@ def _objective_value_gradient(
     ma: wp.array2d[float],
     smooth: wp.array2d[float],
     constraint: wp.array2d[float],
+    row_force: wp.array2d[float],
+    elliptic: bool,
     gradient: wp.array2d[float],
     cost: wp.array[wp.float64],
 ):
@@ -59,7 +61,11 @@ def _objective_value_gradient(
                 r += wp.float64(jac[world, row, dof]) * wp.float64(acceleration[world, dof])
         weight = wp.float64(diagonal[world, row])
         value = wp.float64(0.5) * weight * r * r
-        if row >= ne[world] and row < ne[world] + nf[world]:
+        if elliptic and weight > wp.float64(0.0):
+            # For a coupled cone use the dual value at MJWarp's minimizing row forces.
+            force = wp.float64(row_force[world, row])
+            value = -force * (r + wp.float64(0.5) * force / weight)
+        elif row >= ne[world] and row < ne[world] + nf[world]:
             f = wp.float64(friction[world, row])
             if wp.abs(weight * r) > f:
                 value = f * (wp.abs(r) - wp.float64(0.5) * f / weight)
@@ -267,6 +273,8 @@ class SolverNeDOReduced(SolverBase):
                 d.efc.Ma,
                 d.qfrc_smooth,
                 d.qfrc_constraint,
+                d.efc.force,
+                getattr(self, "recorded_elliptic", False),
                 self._gradient,
                 self._cost,
             ],

@@ -38,6 +38,16 @@ def bind(**changes):
 
 
 class TestReducedTransfer(unittest.TestCase):
+    def test_raw_log_ablation(self):
+        raw, _ = bind(raw_log=True, ring=True)
+        soft, _ = bind(ring=True)
+        g = torch.full((1, 11), 1e-8)
+        d1, mag1 = soft_rms(raw, g)
+        d2, mag2 = soft_rms(soft, g)
+        torch.testing.assert_close(d1, d2)
+        self.assertTrue((mag1 < mag2).any())
+        self.assertTrue(torch.isfinite(soft_rms(raw, torch.zeros_like(g))[1]).all())
+
     def test_mask(self):
         x = torch.tensor([[77.0, -11.0, 3.0, 1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0, 2.0, -3.0]], requires_grad=True)
         mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])

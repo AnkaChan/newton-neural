@@ -60,6 +60,7 @@ from mixed import MixedTrainer
 from owner_training import check_replicas
 from pilot import PairedAudit, TargetPerturbation, Trainer, build_optimizer, native_solve
 from rsl_rl.runners import OnPolicyRunner
+from transfer import configure_transfer
 
 from newton_neural.nedo import SolverNeDOReduced
 
@@ -81,6 +82,18 @@ def replay_optimizer(args):
             previous_scale=args.previous_scale,
             log_rms=args.log_rms,
         )
+        if args.maximal_design:
+            if args.nedo_checkpoint or not args.train_updates:
+                raise ValueError("Select a maximal design only for fresh training")
+            configure_transfer(
+                optimizer.weights,
+                radial=True,
+                raw_feedback=True,
+                joint_scale=True,
+                ring=args.maximal_design != "f1",
+                history=6 if args.maximal_design == "h6" else 3,
+                raw_log=args.maximal_design == "f4",
+            )
         if args.fast_inference and optimizer.weights.metadata["version"] != 10:
             raise ValueError("Fused G2 inference requires a direct version 10 checkpoint")
         return optimizer
@@ -169,6 +182,7 @@ parser.add_argument(
     "--audit-peer", type=Path, help="Compare scale scope or root weight sharing on identical native starts"
 )
 parser.add_argument("--perturb-target-rad", type=float, default=0.0)
+parser.add_argument("--maximal-design", choices=("f1", "f4", "g0", "h6"))
 parser.add_argument("--train-updates", type=int, default=0)
 parser.add_argument("--train-rollout", choices=["native", "learned"], default="native")
 parser.add_argument("--iterations", type=int, help="Iterations per substep (20 for the G2 demo, otherwise 60)")

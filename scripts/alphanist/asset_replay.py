@@ -50,9 +50,14 @@ class RecordedProblem:
             mj.opt.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE
         self.mjw_model = mjw.put_model(mj)
         # MJWarp requires sparse storage above 60 DOFs. A full-width row is a valid CSR row.
+        self.recorded_elliptic = mj.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
         sparse = self.mjw_model.is_sparse
         d = self.mjw_data = mjw.make_data(
-            mj, nworld=worlds, nconmax=1, njmax=capacity, njmax_nnz=(nnz or capacity * mj.nv) if sparse else None
+            mj,
+            nworld=worlds,
+            nconmax=capacity if self.recorded_elliptic else 1,
+            njmax=capacity,
+            njmax_nnz=(nnz or capacity * mj.nv) if sparse else None,
         )
         if sparse and nnz is None:
             wp.to_torch(d.efc.J_rownnz).fill_(mj.nv)
@@ -96,6 +101,22 @@ class RecordedWindow(NativeWindow):
         indices = (ends - counts)[order, None] + rows
         indices[rows >= counts[order, None]] = 0
         self.indices = torch.as_tensor(indices, device=device)
+        if "independent" in arrays:
+            self.resets.fill_(True)
+        self.contacts = []
+        if getattr(problem, "recorded_elliptic", False):
+            # One possible cone header per constraint row. The id of each tangent row
+            # points at its normal. Padded headers are never referenced.
+            n = len(rows)
+            count = n * d.nworld
+            d.nacon.fill_(count)
+            wp.to_torch(d.contact.efc_address)[:count, 0].copy_(torch.arange(n, device=device).repeat(d.nworld))
+            self.offsets = (self.world[:, None] * n).int()
+            self.contact_id = wp.to_torch(d.efc.id)[:, :n]
+            self.bases = torch.as_tensor(arrays["base"], device=device)
+            for name in ("dim", "friction"):
+                dst = wp.to_torch(getattr(d.contact, name))[:count]
+                self.contacts.append((torch.as_tensor(arrays[name], device=device), dst))
         self.rows = []
         for name in ("type", "D", "aref", "frictionloss", "J"):
             dst = wp.to_torch(getattr(d.efc, name))
@@ -107,6 +128,10 @@ class RecordedWindow(NativeWindow):
 
     def load(self, frame, starting):
         ids = self.indices[frame, self.world]
+        if self.contacts:
+            self.contact_id.copy_(self.offsets + self.bases[ids])
+            for src, dst in self.contacts:
+                dst.copy_(src[ids].flatten(0, 1))
         for src, dst in self.rows:
             if src.ndim == 2:
                 dst[:, : ids.shape[1], : src.shape[1]].copy_(src[ids])
@@ -136,10 +161,47 @@ _MANIPULATION_SLOTS = (
 )
 
 
+_SHARED_SLOTS = (
+    "assets",
+    "fr3",
+    "hands",
+    "solo",
+    "assets",
+    "team",
+    "interaction",
+    "shared",
+    "assets",
+    "rest",
+    "fr3",
+    "hammer",
+    "assets",
+    "mechanisms",
+    "hands",
+    "transfer",
+    "assets",
+    "interaction",
+    "shared",
+    "fr3",
+    "assets",
+    "rest",
+    "team",
+    "sparse",
+    "assets",
+    "hands",
+    "solo",
+    "contact",
+    "assets",
+    "mechanisms",
+    "fr3",
+    "interaction",
+)
+
+
 def _manipulation_schedule(manifest):
     """Cycle over families first so numerous exports of one robot cannot dominate."""
     groups = manifest.get("manipulation_groups", {})
-    if set(groups) != set(_MANIPULATION_SLOTS) or manifest.get("grid_layouts"):
+    slots = _SHARED_SLOTS if "dt_per_layout" in manifest else _MANIPULATION_SLOTS
+    if set(groups) != set(slots) or manifest.get("grid_layouts"):
         raise ValueError("Expected the manipulation bank without linked grids")
     names = []
     for families in groups.values():
@@ -193,7 +255,7 @@ class AssetPool:
     def select_scene(self, index, live):
         """Keep live collision checks collective, and stagger recorded sources across ranks."""
         if self.manipulation:
-            slots = _MANIPULATION_SLOTS
+            slots = _SHARED_SLOTS if "dt_per_layout" in self.manifest else _MANIPULATION_SLOTS
             cycle, offset = divmod(index, len(slots))
             slot = (offset + self.rank) % len(slots)
             group = slots[slot]
@@ -245,7 +307,7 @@ class AssetPool:
         return self
 
     def collect(self, dt):
-        if abs(dt - self.manifest["timestep"]) > 1e-9:
+        if "dt_per_layout" not in self.manifest and abs(dt - self.manifest["timestep"]) > 1e-9:
             raise ValueError("Recorded timestep differs from the policy rollout")
         name = self.name
         path = self.directory / (name + ".npz")
@@ -257,6 +319,9 @@ class AssetPool:
                     self.problems[name] = RecordedProblem(
                         str(arrays["xml"]), int(arrays["nefc"].max()), self.worlds, self.network, self.device
                     )
+            expected = self.manifest.get("dt_per_layout", {}).get(name, dt)
+            if abs(self.problems[name].mj_model.opt.timestep - expected) > 1e-9:
+                raise ValueError(f"Unexpected timestep for {name}")
             episodes = len(arrays["counts"])
             ids = self.rng.choice(episodes, self.worlds, replace=False)
             self.window = RecordedWindow(self.problems[name], arrays, ids)
