@@ -50,8 +50,8 @@ class Window:
 
     @property
     def group(self):
-        # FR3 packs all seeds of one split. HARP has model overrides per episode.
-        return self.family, self.task, self.split, self.episode if self.family == "harp" else None
+        # FR3 packs all seeds of one split. HARP and corpus use one model per episode.
+        return self.family, self.task, self.split, self.episode if self.family in ("harp", "corpus") else None
 
 
 def _json(path):

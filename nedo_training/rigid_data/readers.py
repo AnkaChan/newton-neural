@@ -53,14 +53,21 @@ class CoreReader:
         self.episode = self.problem = self.batch = None
 
     def __call__(self, windows):
-        from adapters import MaximalBatch, maximal_source, reduced_window
-        from harp.scene_io import Episode
-
         first, ids = _selection(windows)
         key = first.group, len(ids)
         if key != self.key:
             self.episode = self.problem = self.batch = None
             self.key = key
+        if first.family == "corpus":
+            from .corpus.replay import Replay
+
+            if self.episode is None:
+                self.episode = Replay(self.root, first, self.solver, self.network, self.device, len(ids))
+            return self.episode.load(windows)
+
+        from adapters import MaximalBatch, maximal_source, reduced_window
+        from harp.scene_io import Episode
+
         folder = self.root / "release" / first.task
         if first.family == "harp":
             if self.episode is None:

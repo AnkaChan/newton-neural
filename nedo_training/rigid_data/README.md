@@ -1,5 +1,7 @@
 # Rigid training data
 
+[Generate a shared rigid corpus](corpus/README.md) for locomotion, manipulation and collisions. The generator stores models and sampled states outside the checkout.
+
 [Live episodes](live.md) cover per-scene timing, cold starts and the Maximal training command.
 
 [Inspect the 582 attempts in 3D](https://ankachen.com/artifacts/nedo-manipulation-review-20261228/index.html?view=both&iterations=60#fr3/handover/27) or [read the episode index](episodes.csv).
