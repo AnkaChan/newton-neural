@@ -12,6 +12,10 @@ bodies and ``NeDODeformable`` updates particles. Both optimizers use ``NeDONetwo
 unless you pass a checkpoint. For a custom checkpoint, pass ``history_at_step_start`` explicitly to match training.
 Both optimizers default to ``"carry"`` even if the checkpoint metadata specifies ``"keep_scale"``.
 
+Rigid contacts and joints use the fixed penalty law from Newton 1.8 on both Newton 1.8 and 1.9.
+The VBD hard-row and compliant ALM settings do not change this law. NeDO projects mimic joints
+after each update. Sliding friction includes the relative surface velocity from the contact record.
+
 Derive from ``NeuralDynamicsOptimizer`` to supply your own optimizer. Its callbacks receive ``NeDOStateData``.
 
 ``NeDORigidMaximal`` is experimental. Its behavior and performance may change.

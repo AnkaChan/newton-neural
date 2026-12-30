@@ -22,7 +22,7 @@ from newton import ParticleFlags
 from torch import Tensor
 
 from . import optimizer_kernels as OK
-from .kernels import fit_local_frames
+from .kernels import KINEMATIC, fit_local_frames
 from .learned import LearnedOptimizer
 from .optimizer import NeDOStateData
 from .rigid import _check_closed_settings
@@ -157,7 +157,8 @@ class NeDODeformable(LearnedOptimizer):
         count = int(model.particle_count)
         pairs = element_edges(model)
         flags = wp.to_torch(model.particle_flags)
-        free = ((flags & int(ParticleFlags.ACTIVE)) != 0) & (wp.to_torch(model.particle_mass) > 0.0)
+        free = ((flags & int(ParticleFlags.ACTIVE)) != 0) & ((flags & KINEMATIC) == 0)
+        free &= wp.to_torch(model.particle_mass) > 0.0
         world = (
             wp.to_torch(model.particle_world) if model.particle_world is not None else torch.zeros(count, device=device)
         )

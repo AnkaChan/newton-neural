@@ -29,6 +29,7 @@ try:
     )
     from newton._src.sim.contacts import contact_surface_point, contact_surface_separation
     from newton._src.solvers.solver import integrate_rigid_body
+    from newton._src.solvers.vbd import rigid_vbd_kernels as rigid
     from newton._src.solvers.vbd.particle_vbd_kernels import (
         NUM_THREADS_PER_COLLISION_PRIMITIVE,
         damp_collision,
@@ -53,6 +54,10 @@ except ImportError as error:
     ) from error
 
 
+# Newton 1.9 removed the soft penalty paths of both rigid evaluators.
+HAS_VBD_PENALTY = hasattr(rigid, "evaluate_rigid_contact_from_collision")
+
+
 class ModelWithoutDistanceJoints:
     """View of a model for the joint layout of ``SolverVBD``: each distance joint has the type ``FREE``.
 
@@ -71,6 +76,8 @@ class ModelWithoutDistanceJoints:
         return getattr(self._model, name)
 
 
+PARTICLE_PROLOGUE = hasattr(newton.solvers.SolverVBD, "_apply_particle_kinematic_prologue")
+
 SOLVER_METHODS = (
     "_collision_detection_penetration_free",
     "_initialize_rigid_bodies",
@@ -78,6 +85,7 @@ SOLVER_METHODS = (
     "_resolve_step_contacts",
     "_require_unreduced_contacts",
     "_apply_module_options",
+    "_raise_if_capturing_resize",
     "_resolve_self_contact_schedule",
     "_resolved_collision_frequency_type",
     "_validate_dat_collision_schedules",
@@ -107,6 +115,12 @@ SOLVER_ATTRIBUTES = (
     "particle_enable_self_contact",
     "rigid_soft_enable_dat",
     "friction_epsilon",
+    "_rigid_contact_body0",
+    "_rigid_contact_body1",
+    "_rigid_contact_point0_world",
+    "_rigid_contact_point1_world",
+    "_rigid_contact_zero_force",
+    "_rigid_contact_zero_count",
 )
 """Attributes of ``SolverVBD`` that every ``SolverNeDO`` reads."""
 
@@ -131,14 +145,12 @@ SELF_CONTACT_ATTRIBUTES = (
 
 RIGID_ATTRIBUTES = (
     "_has_joint_mimics",
-    "_mimic_body_deltas",
     "body_q_prev",
     "body_inertia_q",
     "body_forces",
     "body_torques",
     "body_inv_mass_effective",
     "body_inv_inertia_effective",
-    "joint_is_hard",
     "joint_constraint_start",
     "joint_material_k",
     "joint_rho",
@@ -195,8 +207,10 @@ def require_solver_attributes(solver: newton.solvers.SolverVBD, *groups: tuple[s
 
 __all__ = [
     "ATTACHMENT_ATTRIBUTES",
+    "HAS_VBD_PENALTY",
     "NUM_THREADS_PER_COLLISION_PRIMITIVE",
     "PARTICLE_ATTRIBUTES",
+    "PARTICLE_PROLOGUE",
     "RIGID_ATTRIBUTES",
     "SELF_CONTACT_ATTRIBUTES",
     "SOLVER_ATTRIBUTES",
@@ -221,6 +235,7 @@ __all__ = [
     "project_joint_mimics",
     "require_solver_attributes",
     "require_solver_methods",
+    "rigid",
     "self_contact_filters",
     "soft_contact_force_enabled",
     "triangle_closest_point",

@@ -170,7 +170,7 @@ def _chain_model(device: torch.device, links: int = 3, free_boxes: int = 0) -> n
                 axis=wp.vec3(0, 1, 0),
                 parent_xform=parent_xform,
                 child_xform=wp.transform(wp.vec3(-hx, 0, 0), wp.quat_identity()),
-                custom_attributes={"vbd:joint_is_hard": 0},
+                custom_attributes={"vbd:joint_is_hard": 0} if vbd_access.HAS_VBD_PENALTY else {},
             )
         )
         prev = link
@@ -212,8 +212,10 @@ def _run(
     return s0
 
 
-def _vbd_plain_penalty(model: newton.Model, iterations: int) -> newton.solvers.SolverVBD:
-    """The reference solver with the objective of NeDO: a fixed penalty stiffness and no multipliers."""
+def _vbd_reference(model: newton.Model, iterations: int) -> newton.solvers.SolverVBD:
+    """Use soft penalties when available and converged compliant VBD on Newton 1.9."""
+    if not vbd_access.HAS_VBD_PENALTY:
+        return newton.solvers.SolverVBD(model, iterations=iterations)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         return newton.solvers.SolverVBD(model, iterations=iterations, rigid_compliant_alm=False)
@@ -1211,12 +1213,60 @@ def test_missing_private_name_names_the_version(test: TestSolverNeDO, device: to
         vbd_access.require_solver_attributes(object(), ("body_q_prev",))
 
 
+def test_kinematic_particle_target(test: TestSolverNeDO, device: torch.device) -> None:
+    """Newton 1.9 prescribes a target before collision detection and keeps the original position for velocity."""
+    model = _cloth_model(device, 3)
+    flags = model.particle_flags.numpy().copy()
+    flags[0] |= int(newton.ParticleFlags.KINEMATIC)
+    model.particle_flags.assign(flags)
+    control = model.control()
+    wp.to_torch(control.particle_target_q)[0, 0] += 0.01
+    for start in ("inertia-adaptive", "inertia-full", "inertia-velocity-only"):
+        solver = SolverNeDO(model, initialization=start, iterations=1, precision="fp32", compile=False)
+        state, out = model.state(), model.state()
+        solver.step(state, out, control, None, 0.01)
+        np.testing.assert_array_equal(out.particle_q.numpy()[0], control.particle_target_q.numpy()[0])
+        np.testing.assert_allclose(out.particle_qd.numpy()[0], [1.0, 0.0, 0.0], atol=1e-6)
+
+
+def test_fixed_joint_penalty(test: TestSolverNeDO, device: torch.device) -> None:
+    """A slider feels structural damping, a clamped drive and a limit that replaces the drive."""
+    builder = newton.ModelBuilder()
+    link = builder.add_link()
+    builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+    joint = builder.add_joint_prismatic(
+        -1,
+        link,
+        axis=newton.Axis.X,
+        target_q=0.3,
+        target_qd=0.2,
+        target_ke=100.0,
+        target_kd=2.0,
+        limit_lower=-0.1,
+        limit_upper=0.1,
+        limit_ke=500.0,
+        limit_kd=3.0,
+    )
+    builder.add_articulation([joint])
+    builder.color()
+    model = builder.finalize(device=str(device))
+    solver = SolverNeDO(model, rigid_joint_linear_ke=200.0, rigid_joint_linear_kd=4.0)
+    state, out, control = model.state(), model.state(), model.control()
+    dt = 0.01
+    control.joint_target_q.fill_(0.3)
+    for x, expected in ((0.05, 5.0 - 1.6), (0.12, -10.0 - 3.0), (-0.12, 10.0 - 3.0)):
+        state.body_q.fill_(wp.transform(wp.vec3(x, 0.02, 0.0), wp.quat_identity()))
+        solver.body_inertia_q.assign(state.body_q)
+        solver.body_q_prev.fill_(wp.transform(wp.vec3(x - dt, 0.01, 0.0), wp.quat_identity()))
+        solver._evaluate_forces(state, out, control, None, dt)
+        np.testing.assert_allclose(solver.body_forces.numpy()[0], [expected, -8.0, 0.0], atol=2e-5)
+
+
 def test_rigid_chain_follows_the_vbd_reference(test: TestSolverNeDO, device: torch.device) -> None:
-    """A swinging chain converges to ``SolverVBD`` with the same plain penalty objective: with more iterations
-    per step it ends closer to the reference."""
+    """With more iterations a swinging chain ends closer to the converged VBD reference."""
     dt, steps = 1.0 / 240.0, 120
     model = _chain_model(device, 4)
-    reference = _run(_vbd_plain_penalty(model, 200), model, steps, dt)
+    reference = _run(_vbd_reference(model, 200), model, steps, dt)
     for initialization in ("inertia-adaptive", "inertia-full"):
         error = {}
         for iterations in (10, 100):
@@ -1358,7 +1408,9 @@ def test_contact_force_observable_of_a_resting_box(test: TestSolverNeDO, device:
     solver = SolverNeDO(model, collision_pipeline=newton.CollisionPipeline(model))
     observables = solver.observables([SolverNeDO.ObservableKind.CONTACT_F])
     s0, s1, control = model.state(), model.state(), model.control()
-    for _ in range(200):
+    for step in range(200):
+        if step == 199:
+            previous = wp.clone(solver.body_q_prev)
         solver.step(s0, s1, control, None, 1.0 / 240.0, observables=observables)
         s0, s1 = s1, s0
     contacts = solver.contacts
@@ -1370,6 +1422,46 @@ def test_contact_force_observable_of_a_resting_box(test: TestSolverNeDO, device:
     box_is_first = model.shape_body.numpy()[contacts.rigid_contact_shape0.numpy()[:count]] >= 0
     sign = np.where(box_is_first, 1.0, -1.0)  # a row holds the force on body 0 of its record
     test.assertAlmostEqual(float((sign * wrench[:count, 2]).sum()), weight, delta=0.05 * weight)
+
+    b0, b1, p0, p1, forces, n = solver.collect_rigid_contact_forces(s0.body_q, previous, contacts, 1.0 / 240.0)
+    test.assertEqual(n.numpy()[0], count)
+    np.testing.assert_array_equal(b0.numpy()[:count] >= 0, box_is_first)
+    np.testing.assert_array_equal(b1.numpy()[:count] >= 0, ~box_is_first)
+    np.testing.assert_allclose(forces.numpy(), -wrench[:, :3], atol=1e-6)
+    for ids, points in ((b0, p0), (b1, p1)):
+        np.testing.assert_array_equal(ids.numpy()[count:], -1)
+        np.testing.assert_array_equal(points.numpy()[count:], 0)
+    *_, empty = solver.collect_rigid_contact_forces(s0.body_q, previous, None, 1.0 / 240.0)
+    test.assertEqual(empty.numpy()[0], 0)
+    np.testing.assert_array_equal(b0.numpy(), -1)
+
+
+def test_rigid_surface_velocity(test: TestSolverNeDO, device: torch.device) -> None:
+    """Only tangential surface motion contributes to friction, even when both poses are stationary."""
+    model = _box_model(device, height=0.049)
+    solver = SolverNeDO(model, collision_pipeline=newton.CollisionPipeline(model), iterations=1)
+    state = model.state()
+    dt = 1.0 / 240.0
+    contacts = solver.contacts
+    solver.collision_pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    solver.body_q_prev.assign(state.body_q)
+    wrench = solver.observables([SolverNeDO.ObservableKind.CONTACT_F]).contact_f
+    contacts.rigid_contact_surface_velocity = wp.zeros(contacts.rigid_contact_max, dtype=wp.vec3, device=model.device)
+    for speed in (0.0, 1.0, -1.0):
+        contacts.rigid_contact_surface_velocity.fill_(wp.vec3(speed, 0.0, 2.0))
+        solver.body_forces.zero_()
+        solver.body_torques.zero_()
+        solver._evaluate_contact_forces(state, state, contacts, dt)
+        solver._export_contact_forces(state, state, contacts, dt, wrench)
+        b0, _, _, _, forces, _ = solver.collect_rigid_contact_forces(state.body_q, state.body_q, contacts, dt)
+        rows = forces.numpy()[:count]
+        np.testing.assert_allclose(rows, -wrench.numpy()[:count, :3], atol=1e-6)
+        np.testing.assert_allclose(rows[:, 0], -speed * 0.6 * np.abs(rows[:, 2]), atol=1e-4)
+        np.testing.assert_allclose(np.abs(rows[:, 2]), 3.0e4 * (0.001 + 2 * MARGIN), atol=1e-3)
+        sign = np.where(b0.numpy()[:count] < 0, 1.0, -1.0)
+        np.testing.assert_allclose(solver.body_forces.numpy()[0], (sign[:, None] * rows).sum(0), atol=1e-4)
 
 
 def test_rigid_groups(test: TestSolverNeDO, device: torch.device) -> None:
@@ -2138,11 +2230,13 @@ for _name, _function in (
     ("test_world_and_solver_isolation", test_world_and_solver_isolation),
     ("test_default_solver_steps", test_default_solver_steps),
     ("test_constructor_checks", test_constructor_checks),
+    ("test_fixed_joint_penalty", test_fixed_joint_penalty),
     ("test_rigid_chain_follows_the_vbd_reference", test_rigid_chain_follows_the_vbd_reference),
     ("test_hanging_cloth_follows_the_vbd_reference", test_hanging_cloth_follows_the_vbd_reference),
     ("test_resting_box_stays_at_rest", test_resting_box_stays_at_rest),
     ("test_force_pass_is_consistent_at_rest", test_force_pass_is_consistent_at_rest),
     ("test_body_particle_contact_is_equal_and_opposite", test_body_particle_contact_is_equal_and_opposite),
+    ("test_rigid_surface_velocity", test_rigid_surface_velocity),
     ("test_contact_force_observable_of_a_resting_box", test_contact_force_observable_of_a_resting_box),
     ("test_rigid_groups", test_rigid_groups),
     ("test_rigid_gradient_rms_is_per_object_and_part", test_rigid_gradient_rms_is_per_object_and_part),
@@ -2170,6 +2264,9 @@ for _name, _function in (
     ("test_model_change_binds_the_optimizers_again", test_model_change_binds_the_optimizers_again),
 ):
     add_function_test(TestSolverNeDO, _name, _function)
+
+if hasattr(newton.ParticleFlags, "KINEMATIC"):
+    add_function_test(TestSolverNeDO, "test_kinematic_particle_target", test_kinematic_particle_target)
 
 add_function_test(
     TestSolverNeDO,

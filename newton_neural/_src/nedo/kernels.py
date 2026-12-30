@@ -15,7 +15,9 @@ import warp as wp
 from newton import ParticleFlags
 
 from .optimizer_kernels import relative_rotation
+from .penalty import joint_penalty_force
 from .vbd_access import (
+    HAS_VBD_PENALTY,
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     SoftContactFilterData,
     TriMeshCollisionInfo,
@@ -32,6 +34,7 @@ from .vbd_access import (
     get_edge_colliding_edges_count,
     get_vertex_colliding_triangles_count,
     integrate_rigid_body,
+    rigid,
     soft_contact_force_enabled,
     triangle_closest_point,
 )
@@ -39,6 +42,13 @@ from .vbd_access import (
 wp.set_module_options({"enable_backward": False})
 
 _SMALL_ANGLE = 1.0e-7
+KINEMATIC = int(getattr(ParticleFlags, "KINEMATIC", 0))
+_MOVABLE_MASK = int(ParticleFlags.ACTIVE) | KINEMATIC
+
+
+@wp.func
+def particle_is_dynamic(flags: int):
+    return flags & _MOVABLE_MASK == int(ParticleFlags.ACTIVE)
 
 
 # ------------------------------------------------------------------------------------------------- particles
@@ -54,7 +64,7 @@ def evaluate_particle_inertia_force(
 ):
     """``f = m (y - x) / dt^2`` (the inertia line of ``solve_elasticity``); overwrites, 0 on kinematic rows."""
     p = wp.tid()
-    if not particle_flags[p] & ParticleFlags.ACTIVE or mass[p] == 0.0:
+    if not particle_is_dynamic(particle_flags[p]) or mass[p] == 0.0:
         particle_forces[p] = wp.vec3(0.0)
         return
     particle_forces[p] = mass[p] * (inertia[p] - pos[p]) / (dt * dt)
@@ -267,6 +277,7 @@ def accumulate_joint_force(
 ):
     """Plain penalty force of one joint on its parent and child on both; one thread per joint.
 
+    On Newton 1.9 we supply the penalty terms removed from VBD. On 1.8
     ``evaluate_joint_force_hessian`` runs in its legacy branch with every row soft (``joint_is_soft`` is all 0), the
     fixed stiffness ``joint_penalty_k`` and zero multipliers; it then returns ``k P C`` and zeroes the stabilisation
     itself.
@@ -278,54 +289,92 @@ def accumulate_joint_force(
             b = joint_parent[j]
         if b < 0:
             continue
-        f, tau, _h_ll, _h_al, _h_aa = evaluate_joint_force_hessian(
-            b,
-            j,
-            body_q,
-            body_q_prev,
-            body_q_rest,
-            body_com,
-            joint_type,
-            joint_enabled,
-            joint_parent,
-            joint_child,
-            joint_X_p,
-            joint_X_c,
-            joint_axis,
-            joint_rod_rest_kb_local,
-            joint_rod_rest_twist,
-            joint_qd_start,
-            joint_target_q_start,
-            joint_constraint_start,
-            joint_penalty_k,
-            joint_rho,
-            joint_material_k,
-            joint_penalty_kd,
-            joint_sigma_start,
-            joint_C_fric,
-            joint_target_ke,
-            joint_target_kd,
-            joint_target_q,
-            joint_target_qd,
-            joint_limit_lower,
-            joint_limit_upper,
-            joint_limit_ke,
-            joint_limit_kd,
-            joint_drive_limit_support,
-            joint_zero_dof,  # drive multiplier
-            joint_zero_dof,  # limit multiplier
-            joint_zero_vec,  # lambda_lin
-            joint_zero_vec,  # lambda_ang
-            joint_zero_vec,  # C0_lin
-            joint_zero_vec,  # C0_ang
-            joint_is_soft,
-            0.0,  # stabilisation alpha
-            0,  # legacy branch: not compliant ALM
-            joint_dof_dim,
-            joint_rest_angle,
-            joint_angle_prev,
-            dt,
-        )
+        if wp.static(HAS_VBD_PENALTY):
+            f, tau, _h_ll, _h_al, _h_aa = evaluate_joint_force_hessian(
+                b,
+                j,
+                body_q,
+                body_q_prev,
+                body_q_rest,
+                body_com,
+                joint_type,
+                joint_enabled,
+                joint_parent,
+                joint_child,
+                joint_X_p,
+                joint_X_c,
+                joint_axis,
+                joint_rod_rest_kb_local,
+                joint_rod_rest_twist,
+                joint_qd_start,
+                joint_target_q_start,
+                joint_constraint_start,
+                joint_penalty_k,
+                joint_rho,
+                joint_material_k,
+                joint_penalty_kd,
+                joint_sigma_start,
+                joint_C_fric,
+                joint_target_ke,
+                joint_target_kd,
+                joint_target_q,
+                joint_target_qd,
+                joint_limit_lower,
+                joint_limit_upper,
+                joint_limit_ke,
+                joint_limit_kd,
+                joint_drive_limit_support,
+                joint_zero_dof,  # drive multiplier
+                joint_zero_dof,  # limit multiplier
+                joint_zero_vec,  # lambda_lin
+                joint_zero_vec,  # lambda_ang
+                joint_zero_vec,  # C0_lin
+                joint_zero_vec,  # C0_ang
+                joint_is_soft,
+                0.0,  # stabilisation alpha
+                0,  # legacy branch: not compliant ALM
+                joint_dof_dim,
+                joint_rest_angle,
+                joint_angle_prev,
+                dt,
+            )
+        else:
+            f, tau = joint_penalty_force(
+                b,
+                j,
+                body_q,
+                body_q_prev,
+                body_q_rest,
+                body_com,
+                joint_type,
+                joint_enabled,
+                joint_parent,
+                joint_child,
+                joint_X_p,
+                joint_X_c,
+                joint_axis,
+                joint_rod_rest_kb_local,
+                joint_rod_rest_twist,
+                joint_qd_start,
+                joint_target_q_start,
+                joint_constraint_start,
+                joint_material_k,
+                joint_penalty_kd,
+                joint_sigma_start,
+                joint_C_fric,
+                joint_target_ke,
+                joint_target_kd,
+                joint_target_q,
+                joint_target_qd,
+                joint_limit_lower,
+                joint_limit_upper,
+                joint_limit_ke,
+                joint_limit_kd,
+                joint_dof_dim,
+                joint_rest_angle,
+                joint_angle_prev,
+                dt,
+            )
         wp.atomic_add(body_forces, b, f)
         wp.atomic_add(body_torques, b, tau)
 
@@ -427,7 +476,7 @@ def mask_kinematic_particle_forces(
 ):
     """Zero the force of every kinematic particle; one thread per particle."""
     p = wp.tid()
-    if not particle_flags[p] & ParticleFlags.ACTIVE or mass[p] == 0.0:
+    if not particle_is_dynamic(particle_flags[p]) or mass[p] == 0.0:
         particle_forces[p] = wp.vec3(0.0)
 
 
@@ -532,7 +581,7 @@ def filter_particle_update(
     """The update that the solver applies: zero on a kinematic particle and on a row that is not finite."""
     p = wp.tid()
     value = update[p]
-    keep = (particle_flags[p] & ParticleFlags.ACTIVE) != 0 and particle_mass[p] > 0.0
+    keep = particle_is_dynamic(particle_flags[p]) and particle_mass[p] > 0.0
     if keep and wp.isfinite(value[0]) and wp.isfinite(value[1]) and wp.isfinite(value[2]):
         particle_update[p] = value
     else:
@@ -575,7 +624,7 @@ def set_velocity_only_particle_start(
     """``initialization = "inertia-velocity-only"``: the iterate starts at ``x + dt v``. The inertial target of the
     objective keeps gravity and the external force. One thread per particle."""
     p = wp.tid()
-    if not particle_flags[p] & ParticleFlags.ACTIVE or inv_mass[p] == 0.0:
+    if not particle_is_dynamic(particle_flags[p]) or inv_mass[p] == 0.0:
         displacements[p] = wp.vec3(0.0)
         return
     displacements[p] = vel[p] * dt
@@ -893,6 +942,7 @@ def body_body_contact(
     rigid_contact_point1: wp.array[wp.vec3],
     rigid_contact_offset0: wp.array[wp.vec3],
     rigid_contact_offset1: wp.array[wp.vec3],
+    rigid_contact_surface_velocity: wp.array[wp.vec3],
     rigid_contact_normal: wp.array[wp.vec3],
     rigid_contact_margin0: wp.array[float],
     rigid_contact_margin1: wp.array[float],
@@ -942,7 +992,7 @@ def body_body_contact(
     x_s_a = wp.transform_point(X_a, rigid_contact_point0[i])
     x_s_b = wp.transform_point(X_b, rigid_contact_point1[i])
     penetration = -contact_surface_separation(x_s_a, x_s_b, n, rigid_contact_margin0[i], rigid_contact_margin1[i])
-    if penetration <= 0.0:
+    if penetration <= 1.0e-9:
         return False, b0, b1, zero, zero, zero, zero
     ke, kd, mu = average_contact_material(
         shape_material_ke[s0],
@@ -952,8 +1002,41 @@ def body_body_contact(
         shape_material_kd[s1],
         shape_material_mu[s1],
     )
-    load = ke * penetration
+    velocity = wp.vec3(0.0)
+    if rigid_contact_surface_velocity:
+        velocity = rigid_contact_surface_velocity[i]
+    if wp.static(HAS_VBD_PENALTY):
+        f0, t0, _ll0, _al0, _aa0, f1, t1, _ll1, _al1, _aa1 = rigid.evaluate_rigid_contact_from_collision(
+            b0,
+            b1,
+            body_q,
+            body_q_prev,
+            body_com,
+            rigid_contact_point0[i],
+            rigid_contact_point1[i],
+            velocity,
+            rigid_contact_offset0[i],
+            rigid_contact_offset1[i],
+            n,
+            penetration,
+            ke,
+            ke,
+            0.0,
+            kd,
+            zero,
+            mu,
+            friction_epsilon,
+            0,
+            0,
+            dt,
+            zero,
+        )
+        return True, b0, b1, f0, t0, f1, t1
 
+    # Newton 1.9 dropped the soft branch. Keep its load and IPC friction at the same anchors.
+    load = ke * penetration
+    if load <= 0.0:
+        return False, b0, b1, zero, zero, zero, zero
     x_s_a_prev = wp.transform_point(X_a_prev, rigid_contact_point0[i])
     x_s_b_prev = wp.transform_point(X_b_prev, rigid_contact_point1[i])
     x_c_a = contact_surface_point(X_a, rigid_contact_point0[i], rigid_contact_offset0[i])
@@ -962,14 +1045,14 @@ def body_body_contact(
     x_c_b_prev = contact_surface_point(X_b_prev, rigid_contact_point1[i], rigid_contact_offset1[i])
 
     f_n = load * n
-    approach = wp.dot(n, x_s_b - x_s_b_prev - x_s_a + x_s_a_prev) / dt
+    approach = wp.dot(n, (x_s_b - x_s_b_prev - x_s_a + x_s_a_prev) / dt)
     if kd > 0.0 and approach < 0.0:
         f_n = f_n - kd * approach * n  # damping on approach
-    slip = x_c_b - x_c_b_prev - x_c_a + x_c_a_prev
+    slip = (x_c_b - x_c_b_prev - x_c_a + x_c_a_prev) / dt + velocity
     slip = slip - n * wp.dot(n, slip)
     f_t = wp.vec3(0.0)
     if mu > 0.0:
-        f_t, _k = compute_projected_isotropic_friction(mu, load, n, slip, friction_epsilon * dt)
+        f_t, _k = compute_projected_isotropic_friction(mu, load, n, slip * dt, friction_epsilon * dt)
 
     # normal part at the skeleton points, friction at the surface anchors
     x_com_a = wp.transform_point(X_a, com_a)
@@ -993,6 +1076,7 @@ def accumulate_body_body_contact_force(
     rigid_contact_point1: wp.array[wp.vec3],
     rigid_contact_offset0: wp.array[wp.vec3],
     rigid_contact_offset1: wp.array[wp.vec3],
+    rigid_contact_surface_velocity: wp.array[wp.vec3],
     rigid_contact_normal: wp.array[wp.vec3],
     rigid_contact_margin0: wp.array[float],
     rigid_contact_margin1: wp.array[float],
@@ -1021,6 +1105,7 @@ def accumulate_body_body_contact_force(
         rigid_contact_point1,
         rigid_contact_offset0,
         rigid_contact_offset1,
+        rigid_contact_surface_velocity,
         rigid_contact_normal,
         rigid_contact_margin0,
         rigid_contact_margin1,
@@ -1053,6 +1138,7 @@ def export_body_body_contact_force(
     rigid_contact_point1: wp.array[wp.vec3],
     rigid_contact_offset0: wp.array[wp.vec3],
     rigid_contact_offset1: wp.array[wp.vec3],
+    rigid_contact_surface_velocity: wp.array[wp.vec3],
     rigid_contact_normal: wp.array[wp.vec3],
     rigid_contact_margin0: wp.array[float],
     rigid_contact_margin1: wp.array[float],
@@ -1062,14 +1148,24 @@ def export_body_body_contact_force(
     shape_material_mu: wp.array[float],
     # output (length >= rigid_contact_max)
     contact_f: wp.array[wp.spatial_vector],
+    body0: wp.array[int],
+    body1: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    force1: wp.array[wp.vec3],
 ):
     """One wrench per rigid contact record, as ``compute_body_body_contact_forces`` of ``SolverVBD`` stores it: the
     force on body 0 [N] and its torque about the centre of mass of body 0 [N m], the world origin for a static
     shape, in the world frame. A record without force gets zero."""
     i = wp.tid()
     wrench = wp.spatial_vector()
+    b0 = int(-1)
+    b1 = int(-1)
+    p0 = wp.vec3(0.0)
+    p1 = wp.vec3(0.0)
+    f1 = wp.vec3(0.0)
     if i < rigid_contact_count[0]:
-        active, _b0, _b1, force_0, torque_0, _force_1, _torque_1 = body_body_contact(
+        active, b0, b1, force_0, torque_0, f1, _torque_1 = body_body_contact(
             i,
             dt,
             friction_epsilon,
@@ -1082,6 +1178,7 @@ def export_body_body_contact_force(
             rigid_contact_point1,
             rigid_contact_offset0,
             rigid_contact_offset1,
+            rigid_contact_surface_velocity,
             rigid_contact_normal,
             rigid_contact_margin0,
             rigid_contact_margin1,
@@ -1092,7 +1189,21 @@ def export_body_body_contact_force(
         )
         if active:
             wrench = wp.spatial_vector(force_0, torque_0)
-    contact_f[i] = wrench
+        if force1 and rigid_contact_shape0[i] >= 0 and rigid_contact_shape1[i] >= 0:
+            p0 = rigid_contact_point0[i] + rigid_contact_offset0[i]
+            p1 = rigid_contact_point1[i] + rigid_contact_offset1[i]
+            if b0 >= 0:
+                p0 = wp.transform_point(body_q[b0], p0)
+            if b1 >= 0:
+                p1 = wp.transform_point(body_q[b1], p1)
+    if contact_f:
+        contact_f[i] = wrench
+    if force1:
+        body0[i] = b0
+        body1[i] = b1
+        point0[i] = p0
+        point1[i] = p1
+        force1[i] = f1
 
 
 @wp.func
@@ -1264,7 +1375,7 @@ def set_adaptive_particle_start(
     and gravity times the adaptive scale ``s`` of the particle. The inertial target of the objective keeps the full
     gravity and the external force. One thread per particle."""
     p = wp.tid()
-    if not particle_flags[p] & ParticleFlags.ACTIVE or inv_mass[p] == 0.0:
+    if not particle_is_dynamic(particle_flags[p]) or inv_mass[p] == 0.0:
         displacements[p] = wp.vec3(0.0)
         return
     displacements[p] = vel[p] * dt + gravity[particle_world[p]] * (adaptive_scale[p] * dt * dt)
@@ -1327,7 +1438,7 @@ def update_particle_adaptive_scale(
     p = wp.tid()
     g = gravity[particle_world[p]]
     gg = wp.dot(g, g)
-    if gg == 0.0 or not particle_flags[p] & ParticleFlags.ACTIVE or inv_mass[p] == 0.0:
+    if gg == 0.0 or not particle_is_dynamic(particle_flags[p]) or inv_mass[p] == 0.0:
         adaptive_scale[p] = 0.0
         return
     vel_new = (pos[p] - pos_start[p]) / dt  # the velocity that the velocity update writes next

@@ -54,12 +54,16 @@ class SolverNeDO(SolverVBD):
     of particles and internally integrated bodies, so call :meth:`newton.ModelBuilder.color` before finalizing
     the model. NeDO evaluates all nodes together and does not iterate by color.
 
+    NeDO always uses fixed penalty stiffness for rigid joints and contacts. It ignores VBD's
+    hard-row and compliant ALM settings, including on Newton 1.9 where VBD always uses ALM.
+    No multipliers enter the learned update.
+
     An explicit ``iterations=0`` skips the optimizers and leaves output particle positions untouched.
     An omitted ``particle_self_contact_gap`` is zero. The self-contact margin sets the interaction distance.
 
     For :attr:`newton.JointType.DISTANCE`, NeDO applies ``rigid_joint_linear_ke`` and ``rigid_joint_linear_kd``
     to the anchor distance outside the joint limits. Each iteration projects supported mimic joints after
-    the rigid update, as in ``SolverVBD``. Optimizers record the motion after projection and truncation.
+    the rigid update, as in Newton 1.8. Optimizers record the motion after projection and truncation.
 
     Args:
         initialization: Where the iterate starts in a step. ``"inertia-adaptive"``: at ``x + dt v + dt^2 s g``;
@@ -159,8 +163,8 @@ class SolverNeDO(SolverVBD):
         self.compiled = model.device.is_cuda if compile is None else bool(compile)
 
         with warnings.catch_warnings():
-            # NeDO evaluates the plain penalty objective, which is the legacy branch of the base class with a fixed
-            # stiffness and no multipliers. Newton deprecates that branch for users of SolverVBD.
+            # Select the VBD penalty branch where it exists. Newer VBD supplies geometry and
+            # predictors while NeDO evaluates the same fixed penalties without ALM state.
             warnings.filterwarnings(
                 "ignore", message="VBD options rigid_compliant_alm=False", category=DeprecationWarning
             )
@@ -181,7 +185,7 @@ class SolverNeDO(SolverVBD):
                 particle_rest_shape_contact_exclusion_radius=particle_rest_shape_contact_exclusion_radius,
                 particle_external_vertex_contact_filtering_map=particle_external_vertex_contact_filtering_map,
                 particle_external_edge_contact_filtering_map=particle_external_edge_contact_filtering_map,
-                rigid_compliant_alm=False,
+                **({"rigid_compliant_alm": False} if vbd_access.HAS_VBD_PENALTY else {}),
                 rigid_contact_history=False,  # NeDO keeps no contact multipliers to warm-start
                 rigid_joint_linear_ke=rigid_joint_linear_ke,
                 rigid_joint_angular_ke=rigid_joint_angular_ke,
@@ -222,14 +226,21 @@ class SolverNeDO(SolverVBD):
 
         if self._integrate_bodies:
             # constant inputs of the joint evaluator in its plain penalty form: every row soft, zero multipliers
-            rows = int(self.joint_is_hard.shape[0])
-            self._joint_is_soft = wp.zeros(max(rows, 1), dtype=wp.int32, device=device)
-            self._joint_zero_dof = wp.zeros(max(int(model.joint_dof_count), 1), dtype=float, device=device)
-            self._joint_zero_vec = wp.zeros(max(int(model.joint_count), 1), dtype=wp.vec3, device=device)
+            self._joint_is_soft = self._joint_zero_dof = self._joint_zero_vec = None
+            if vbd_access.HAS_VBD_PENALTY:
+                rows = int(self.joint_material_k.shape[0])
+                self._joint_is_soft = wp.zeros(max(rows, 1), dtype=wp.int32, device=device)
+                self._joint_zero_dof = wp.zeros(max(int(model.joint_dof_count), 1), dtype=float, device=device)
+                self._joint_zero_vec = wp.zeros(max(int(model.joint_count), 1), dtype=wp.vec3, device=device)
             # SolverVBD has no term for a distance joint; NeDO evaluates these joints itself
             distance_joints = np.flatnonzero(model.joint_type.numpy() == int(JointType.DISTANCE))
             self._distance_joints = wp.array(distance_joints, dtype=wp.int32, device=device)
             self._body_update = wp.zeros((body_count, 6), dtype=float, device=device)
+            if self._has_joint_mimics:
+                # VBD 1.9 uses ALM for mimic joints and no longer allocates projection scratch space.
+                self._projection_deltas = getattr(self, "_mimic_body_deltas", None)
+                if self._projection_deltas is None:
+                    self._projection_deltas = wp.empty(body_count, dtype=wp.spatial_vector, device=device)
             self._measure_body_change = self.rigid_soft_enable_dat or self._has_joint_mimics
             if self._measure_body_change:
                 self._body_applied = wp.empty_like(self._body_update)
@@ -339,10 +350,13 @@ class SolverNeDO(SolverVBD):
                 self._rigid_freq_this_step = self._collision_frequency[rigid_slot]
             self._validate_dat_collision_schedules()
 
-            if self._pre_initialization_detection(state_in, dt):
-                update_rigid = True
             if control is None:
                 control = self.model.control(clone_variables=False)
+            if vbd_access.PARTICLE_PROLOGUE:
+                # Newton 1.9 saves the old positions and sets kinematic targets before collision detection.
+                self._apply_particle_kinematic_prologue(state_in, control)
+            if self._pre_initialization_detection(state_in, dt):
+                update_rigid = True
             self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
             self._initialize_particles(state_in, state_out, contacts, dt)
             if self.model.attachment_particle_body_count:
@@ -526,7 +540,7 @@ class SolverNeDO(SolverVBD):
                 float(dt),
                 model.gravity,
                 model.particle_world,
-                self.particle_q_prev,
+                *([] if vbd_access.PARTICLE_PROLOGUE else [self.particle_q_prev]),
                 state_in.particle_q,
                 state_in.particle_qd,
                 model.particle_inv_mass,
@@ -642,7 +656,7 @@ class SolverNeDO(SolverVBD):
                     state_in.body_qd,
                     self.body_inv_mass_effective,
                     self.body_inv_inertia_effective,
-                    self._mimic_body_deltas,
+                    self._projection_deltas,
                     dt,
                 )
         if self.particle_optimizer is not None:
@@ -985,14 +999,16 @@ class SolverNeDO(SolverVBD):
             model.body_com,
         ]
 
-    def _rigid_contact_inputs(self, state_in: newton.State, contacts: newton.Contacts, dt: float) -> list[Any]:
+    def _rigid_contact_inputs(
+        self, body_q: wp.array[wp.transform], body_q_prev: wp.array[wp.transform], contacts: newton.Contacts, dt: float
+    ) -> list[Any]:
         """Inputs that the force kernel and the export kernel of the rigid contacts share."""
         model = self.model
         return [
             float(dt),
             self.friction_epsilon,
-            state_in.body_q,
-            self.body_q_prev,
+            body_q,
+            body_q_prev,
             model.body_com,
             contacts.rigid_contact_count,
             contacts.rigid_contact_shape0,
@@ -1001,6 +1017,7 @@ class SolverNeDO(SolverVBD):
             contacts.rigid_contact_point1,
             contacts.rigid_contact_offset0,
             contacts.rigid_contact_offset1,
+            contacts.rigid_contact_surface_velocity,
             contacts.rigid_contact_normal,
             contacts.rigid_contact_margin0,
             contacts.rigid_contact_margin1,
@@ -1009,6 +1026,50 @@ class SolverNeDO(SolverVBD):
             model.shape_material_kd,
             model.shape_material_mu,
         ]
+
+    def collect_rigid_contact_forces(
+        self,
+        body_q: wp.array[wp.transform],
+        body_q_prev: wp.array[wp.transform],
+        contacts: newton.Contacts | None,
+        dt: float,
+    ) -> tuple:
+        """Return the VBD contact tuple using the same fixed penalty as the step.
+
+        Supply the previous poses used by the step. The collected force acts on body 1,
+        opposite to the force on body 0 in ``CONTACT_F``. Only the first count rows are valid.
+        """
+        size = contacts.rigid_contact_max if contacts is not None else 0
+        capacity = self._rigid_contact_body0.shape[0]
+        if size and self._integrate_bodies and size > capacity:
+            self._raise_if_capturing_resize("rigid contact output", capacity, size)
+            self._rigid_contact_body0 = wp.empty(size, dtype=wp.int32, device=self.device)
+            self._rigid_contact_body1 = wp.empty(size, dtype=wp.int32, device=self.device)
+            self._rigid_contact_point0_world = wp.empty(size, dtype=wp.vec3, device=self.device)
+            self._rigid_contact_point1_world = wp.empty(size, dtype=wp.vec3, device=self.device)
+        geometry = (
+            self._rigid_contact_body0,
+            self._rigid_contact_body1,
+            self._rigid_contact_point0_world,
+            self._rigid_contact_point1_world,
+        )
+        force = contacts.rigid_contact_force if contacts is not None else self._rigid_contact_zero_force
+        if not size or not self._integrate_bodies:
+            for array in geometry[:2]:
+                array.fill_(-1)
+            for array in geometry[2:]:
+                array.zero_()
+            if force is not None:
+                force.zero_()
+            return (*geometry, force, self._rigid_contact_zero_count)
+        wp.launch(
+            K.export_body_body_contact_force,
+            dim=size,
+            inputs=self._rigid_contact_inputs(body_q, body_q_prev, contacts, dt),
+            outputs=[None, *geometry, force],
+            device=self.device,
+        )
+        return (*geometry, force, contacts.rigid_contact_count)
 
     def _evaluate_contact_forces(
         self, state_in: newton.State, state_out: newton.State, contacts: newton.Contacts | None, dt: float
@@ -1056,7 +1117,7 @@ class SolverNeDO(SolverVBD):
             wp.launch(
                 K.accumulate_body_body_contact_force,
                 dim=contacts.rigid_contact_max,
-                inputs=self._rigid_contact_inputs(state_in, contacts, dt),
+                inputs=self._rigid_contact_inputs(state_in.body_q, self.body_q_prev, contacts, dt),
                 outputs=[self.body_forces, self.body_torques],
                 device=device,
             )
@@ -1082,8 +1143,8 @@ class SolverNeDO(SolverVBD):
             wp.launch(
                 K.export_body_body_contact_force,
                 dim=contacts.rigid_contact_max,
-                inputs=self._rigid_contact_inputs(state_in, contacts, dt),
-                outputs=[contact_f],
+                inputs=self._rigid_contact_inputs(state_in.body_q, self.body_q_prev, contacts, dt),
+                outputs=[contact_f, None, None, None, None, None],
                 device=self.device,
             )
         if contacts.soft_contact_max and model.particle_count and self.particle_optimizer is not None:
