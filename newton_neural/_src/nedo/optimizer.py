@@ -74,6 +74,8 @@ class NeuralDynamicsOptimizer(torch.nn.Module, Registered):
     def bind(self, solver: SolverNeDO) -> None:
         """Attach to ``solver`` and build the caches that depend on its model. Called by the solver at
         construction and again when the model changed; it never creates parameters."""
+        if self.solver is not None and self.solver is not solver:
+            raise ValueError("This optimizer is already bound to another solver. Create one optimizer per solver.")
         self.solver = solver
 
     def initialize(self, data: NeDOStateData) -> None:

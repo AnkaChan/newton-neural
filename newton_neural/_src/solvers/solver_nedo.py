@@ -376,7 +376,9 @@ class SolverNeDO(SolverVBD):
                     self.rigid_optimizer.commit(wp.to_torch(applied))
                 if self.particle_optimizer is not None:
                     self.particle_optimizer.commit(wp.to_torch(self._particle_applied))
-                    wp.copy(state_out.particle_q, state_in.particle_q)
+
+            if self.particle_optimizer is not None and self.iterations > 0:
+                wp.copy(state_out.particle_q, state_in.particle_q)
 
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
                 self._export_contact_forces(state_in, state_out, contacts, dt, observables.contact_f)

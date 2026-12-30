@@ -948,7 +948,8 @@ def test_mimic_truncation(test: TestSolverNeDO, device: torch.device) -> None:
         builder.add_shape_box(link, hx=0.01, hy=0.01, hz=0.01)
         joints.append(builder.add_joint_prismatic(-1, link, axis=newton.Axis.X, parent_xform=pose))
     builder.add_articulation(joints)
-    builder.set_joint_mimic(joints[1], joints[0])
+    # The 20 mm offset pushes the follower past its DAT limit even after the first truncation.
+    builder.set_joint_mimic(joints[1], joints[0], coeffs=(0.02, 1.0))
     _add_cloth(builder, n=2)
     builder.color()
     model = builder.finalize(device=str(device))
@@ -963,10 +964,18 @@ def test_mimic_truncation(test: TestSolverNeDO, device: torch.device) -> None:
         rigid_soft_enable_dat=True,
         collision_pipeline=newton.CollisionPipeline(model, soft_contact_gap=0.01),
     )
-    with patch.object(vbd_access, "project_joint_mimics", wraps=vbd_access.project_joint_mimics) as project:
+    projected = []
+    project = vbd_access.project_joint_mimics
+
+    def record_projection(model, body_q, *args):
+        project(model, body_q, *args)
+        projected.append(body_q.numpy()[1, 0])
+
+    with patch.object(vbd_access, "project_joint_mimics", record_projection):
         solver.step(model.state(), model.state(), None, None, 0.01)
-    test.assertEqual(project.call_count, solver.iterations)
-    for (_, before, _), (applied, after, _) in zip(rigid.proposals, rigid.commits, strict=True):
+    test.assertEqual(len(projected), solver.iterations)
+    for x, (_, before, _), (applied, after, _) in zip(projected, rigid.proposals, rigid.commits, strict=True):
+        test.assertLess(after[1, 0].item(), x - 1.0e-3)
         torch.testing.assert_close(applied[:, :3], after[:, :3] - before[:, :3], atol=1.0e-8, rtol=1.0e-5)
     # The follower moved through projection. The DAT motion budget limited the 100 mm proposal.
     first = rigid.commits[0][0][:, 0]
@@ -1291,6 +1300,11 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
         SolverNeDO(model, rigid_optimizer="nedo_rigid")
     with test.assertRaisesRegex(ValueError, "precision|Precision"):
         SolverNeDO(model, precision="fp8")
+    optimizer = NeDORigidMaximal()
+    owner = SolverNeDO(model, rigid_optimizer=optimizer)
+    with test.assertRaisesRegex(ValueError, "already bound"):
+        SolverNeDO(_chain_model(device, 3), rigid_optimizer=optimizer)
+    test.assertIs(optimizer.solver, owner)
     model.tendon_count = 1
     with test.assertRaisesRegex(NotImplementedError, "tendon"):
         SolverNeDO(model)
@@ -1889,21 +1903,23 @@ def test_attachment_holds_a_particle(test: TestSolverNeDO, device: torch.device)
 
 
 def test_external_rigid_solver_moves_the_bodies(test: TestSolverNeDO, device: torch.device) -> None:
-    """With ``integrate_with_external_rigid_solver`` NeDO has no rigid optimizer and leaves the bodies alone."""
-    model = _box_model(device, height=0.3, cloth=True)
-    solver = SolverNeDO(model, integrate_with_external_rigid_solver=True)
+    """The cloth responds to the external solver's new pose and NeDO preserves that pose."""
+    model = _box_model(device, height=0.3, cloth=True, ground=False)
+    model.gravity.zero_()
+    # Isolate state selection from reduced-precision network evaluation at the contact boundary.
+    solver = SolverNeDO(model, integrate_with_external_rigid_solver=True, compile=False, precision="fp32")
     test.assertIsNone(solver.rigid_optimizer)
-    s0, s1, control = model.state(), model.state(), model.control()
-    pipeline = newton.CollisionPipeline(model)
+    s0, s1 = model.state(), model.state()
+    # The cloth is at z=0.6. Raise the top face to touch it only in the output state.
+    wp.to_torch(s1.body_q)[0, 2] = 0.55
+    pose = s1.body_q.numpy().copy()
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01)
     contacts = pipeline.contacts()
-    for _ in range(3):
-        pipeline.collide(s0, contacts)
-        s1.body_q.assign(s0.body_q)  # the other solver: the box does not move
-        s1.body_qd.assign(s0.body_qd)
-        solver.step(s0, s1, control, contacts, 1.0 / 60.0)
-        s0, s1 = s1, s0
-    np.testing.assert_array_equal(s0.body_q.numpy(), model.body_q.numpy())
-    test.assertLess(float(s0.particle_q.numpy()[:, 2].max()), float(model.particle_q.numpy()[:, 2].max()))
+    pipeline.collide(s1, contacts)
+    solver.step(s0, s1, model.control(), contacts, 1.0 / 240.0)
+    np.testing.assert_array_equal(s1.body_q.numpy(), pose)
+    center = model.particle_count // 2
+    test.assertGreater(s1.particle_q.numpy()[center, 2], model.particle_q.numpy()[center, 2] + 1.0e-3)
 
 
 def test_cloth_self_contact(test: TestSolverNeDO, device: torch.device, detector: str = "bvh") -> None:
