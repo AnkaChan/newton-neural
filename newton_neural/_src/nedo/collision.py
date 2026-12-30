@@ -41,10 +41,10 @@ class HashGridDetector:
     def __init__(
         self, model: newton.Model, info: TriMeshCollisionInfo, filters: tuple, epsilon: float, *, directed_edges: bool
     ):
-        try:
-            from . import hash_kernels  # noqa: PLC0415 - Only the CUDA grid needs Triton.
-        except ImportError as error:
-            raise RuntimeError("Spatial hashing requires Triton. Install Triton for CUDA.") from error
+        from . import hash_kernels  # noqa: PLC0415 - Only the CUDA grid needs Triton.
+
+        if hash_kernels.triton is None:
+            raise RuntimeError("Spatial hashing requires Triton. Install Triton for CUDA.")
 
         self.kernels = hash_kernels
         self.epsilon = epsilon

@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import unittest
+from unittest.mock import patch
 
 import newton
 import numpy as np
@@ -19,7 +22,13 @@ from newton_neural.tests.unittest_utils import add_function_test, get_cuda_test_
 
 
 class TestNeDOCollision(unittest.TestCase):
-    pass
+    def test_import_without_triton(self):
+        """Package discovery also imports the optional grid kernels on hosts without Triton."""
+        spec = importlib.util.find_spec("newton_neural._src.nedo.hash_kernels")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"triton": None}):
+            spec.loader.exec_module(module)
+        self.assertIsNone(module.query_contacts)
 
 
 def _distance_to_origin(corners: list[np.ndarray]) -> np.ndarray:
@@ -214,6 +223,24 @@ def test_exclusions(test: TestNeDOCollision, device: torch.device, detector: str
     _check_rows(test, solver.trimesh_collision_info, (vt, ee), radius)
 
 
+def test_grid_worlds(test: TestNeDOCollision, device: torch.device) -> None:
+    """Two overlapping worlds cannot see each other, but both see the global sheet and vice versa."""
+    radius = 0.01
+    model = layered_cloth_model(device, 0.003, copies=2, cells=2)
+    solver = _solver(model, "hash_grid", radius)
+    worlds = model.particle_world.numpy().copy()
+    worlds[: model.particle_count // 4] = -1
+    model.particle_world.assign(worlds)
+    vt, ee = _all_pairs(model, model.particle_q.numpy())
+    triangles = worlds[model.tri_indices.numpy()[:, 0]]
+    edges = worlds[model.edge_indices.numpy()[:, 2]]
+    for distances, source, target in ((vt, worlds, triangles), (ee, edges, edges)):
+        different = source[:, None] != target
+        distances[different & (source[:, None] >= 0) & (target >= 0)] = np.inf
+    solver.step(model.state(), model.state(), model.control(), None, 1.0 / 300.0)
+    _check_rows(test, solver.trimesh_collision_info, (vt, ee), radius)
+
+
 def test_grid_replay_rows(test: TestNeDOCollision, device: torch.device) -> None:
     """Replay one graph across contact, distant hash collisions, stretching and contact again."""
     radius = 0.01
@@ -240,6 +267,7 @@ def test_grid_replay_rows(test: TestNeDOCollision, device: torch.device) -> None
             test.assertTrue(np.isfinite(s1.particle_q.numpy()).all())
 
 
+add_function_test(TestNeDOCollision, "test_grid_worlds", test_grid_worlds, devices=get_cuda_test_devices())
 add_function_test(TestNeDOCollision, "test_grid_replay_rows", test_grid_replay_rows, devices=get_cuda_test_devices())
 for name, function in (
     ("all_pairs", test_all_pairs),

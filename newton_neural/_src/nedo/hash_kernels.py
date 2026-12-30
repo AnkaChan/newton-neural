@@ -9,11 +9,23 @@ This subset uses an in-place key sort, Newton's filter rows, world and rest excl
 writes Newton's directed contact rows directly. It omits the flat pair pack and cross-mesh query.
 """
 
-import triton
-import triton.language as tl
+from __future__ import annotations
+
+try:
+    import triton
+    import triton.language as tl
+except ModuleNotFoundError as error:
+    if error.name != "triton":
+        raise
+    triton = None
 
 
-@triton.jit
+def _jit(function):
+    """Keep the module importable during package discovery without the optional CUDA backend."""
+    return triton.jit(function) if triton is not None else None
+
+
+@_jit
 def grid_centers_extent(X, PRIMS, CENTERS, MAX_EXT_I32, N: tl.constexpr, K: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0) * B + tl.arange(0, B)
     valid = row < N
@@ -32,7 +44,7 @@ def grid_centers_extent(X, PRIMS, CENTERS, MAX_EXT_I32, N: tl.constexpr, K: tl.c
     tl.atomic_max(MAX_EXT_I32, tl.max(extent, 0).to(tl.int32, bitcast=True), sem="relaxed")
 
 
-@triton.jit
+@_jit
 def grid_keys_histogram(
     CX,
     CY,
@@ -64,7 +76,7 @@ def grid_keys_histogram(
     tl.atomic_add(COUNTS + key, 1, m, sem="relaxed")
 
 
-@triton.jit
+@_jit
 def pack_primitives(X, PRIMS, ORDER, VERTICES, COORDINATES, N: tl.constexpr, K: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0) * B + tl.arange(0, B)
     valid = row < N
@@ -77,18 +89,18 @@ def pack_primitives(X, PRIMS, ORDER, VERTICES, COORDINATES, N: tl.constexpr, K: 
             tl.store(COORDINATES + (vertex * 3 + axis) * N + row, x, valid)
 
 
-@triton.jit
+@_jit
 def dot(ax, ay, az, bx, by, bz):
     return tl.fma(ax, bx, tl.fma(ay, by, az * bz))
 
 
-@triton.jit
+@_jit
 def diff_product(a, b, c, d):
     cd = c * d
     return tl.fma(a, b, -cd) + tl.fma(-c, d, cd)
 
 
-@triton.jit
+@_jit
 def segment_distance(px, py, pz, qx, qy, qz, cx, cy, cz, dx, dy, dz, eps):
     ux = qx - px
     uy = qy - py
@@ -124,7 +136,7 @@ def segment_distance(px, py, pz, qx, qy, qz, cx, cy, cz, dx, dy, dz, eps):
     return tl.sqrt(dot(x, y, z, x, y, z))
 
 
-@triton.jit
+@_jit
 def point_segment_sq(px, py, pz, ax, ay, az, bx, by, bz):
     dx = bx - ax
     dy = by - ay
@@ -137,7 +149,7 @@ def point_segment_sq(px, py, pz, ax, ay, az, bx, by, bz):
     return dot(x, y, z, x, y, z)
 
 
-@triton.jit
+@_jit
 def triangle_distance(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, valid):
     ux = bx - ax
     uy = by - ay
@@ -166,7 +178,7 @@ def triangle_distance(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, valid):
     return tl.sqrt(best)
 
 
-@triton.jit
+@_jit
 def _nearby_ranges(cx, cy, cz, offsets, min_row=0):
     # 27 neighbor cells packed into 18 contiguous x-ranges (with wrap-around).
     start_x = (cx - 1) & 63
@@ -185,7 +197,7 @@ def _nearby_ranges(cx, cy, cz, offsets, min_row=0):
     return first, tl.cumsum(sizes, 0), tl.sum(sizes, 0)
 
 
-@triton.jit
+@_jit
 def _nearby_rows(first, cumulative, index, B: tl.constexpr):
     # Binary search cumulative cell counts to map a flat candidate index to its sorted primitive row.
     group = tl.full((B,), 0, tl.int32)
@@ -197,7 +209,7 @@ def _nearby_rows(first, cumulative, index, B: tl.constexpr):
     return tl.gather(first, group, 0) + index - tl.where(group > 0, previous, 0)
 
 
-@triton.jit
+@_jit
 def _load_point(X, vertex, mask):
     return (
         tl.load(X + vertex * 3, mask, 0.0),
@@ -206,7 +218,7 @@ def _load_point(X, vertex, mask):
     )
 
 
-@triton.jit
+@_jit
 def _keep_unfiltered(keys, offsets, source, other, valid):
     start = tl.load(offsets + source)
     end = tl.load(offsets + source + 1)
@@ -225,18 +237,18 @@ def _keep_unfiltered(keys, offsets, source, other, valid):
     return valid & ~match
 
 
-@triton.jit
+@_jit
 def _packed_point(COORDS, slot: tl.constexpr, row, valid, N: tl.constexpr):
     base = COORDS + slot * 3 * N + row
     return (tl.load(base, valid, 0.0), tl.load(base + N, valid, 0.0), tl.load(base + 2 * N, valid, 0.0))
 
 
-@triton.jit
+@_jit
 def _bound_gap(lo, hi, other_lo, other_hi):
     return tl.maximum(tl.maximum(lo - other_hi, other_lo - hi), 0.0)
 
 
-@triton.jit
+@_jit
 def _write_pairs(pairs, source, target, slot, valid, capacity: tl.constexpr):
     index = 2 * (source.to(tl.int64) * capacity + slot)
     keep = valid & (slot < capacity)
@@ -244,7 +256,7 @@ def _write_pairs(pairs, source, target, slot, valid, capacity: tl.constexpr):
     tl.store(pairs + index + 1, target, keep)
 
 
-@triton.jit
+@_jit
 def query_contacts(
     X,
     ORDER,
@@ -291,10 +303,17 @@ def query_contacts(
     count = tl.full((), 0, tl.int32)
     nearest = radius
     r_aabb_sq = (radius + 1e-6) * (radius + 1e-6)
+    if WORLD is not None:
+        source_world = tl.load(WORLD + (source if VERTEX_TRIANGLE else a))
     for chunk in range(0, total, B):
         index = chunk + lane
         other_row = _nearby_rows(first, cumulative, index, B)
         valid = index < total
+        if WORLD is not None:
+            # One vertex identifies the primitive's world. Global primitives are visible in every world.
+            c = tl.load(VERTICES + other_row, valid, 0)
+            other_world = tl.load(WORLD + c, valid, -1)
+            valid &= (source_world < 0) | (other_world < 0) | (source_world == other_world)
         u = _packed_point(COORDS, 0, other_row, valid, N)
         v = _packed_point(COORDS, 1, other_row, valid, N)
         if VERTEX_TRIANGLE:
@@ -315,17 +334,14 @@ def query_contacts(
             gaps += (gap,)
         valid &= dot(*gaps, *gaps) < r_aabb_sq
         if tl.sum(valid.to(tl.int32), 0) > 0:
-            c = tl.load(VERTICES + other_row, valid, 0)
+            if WORLD is None:
+                c = tl.load(VERTICES + other_row, valid, 0)
             d = tl.load(VERTICES + N + other_row, valid, 0)
             if VERTEX_TRIANGLE:
                 e = tl.load(VERTICES + 2 * N + other_row, valid, 0)
                 valid &= (source != c) & (source != d) & (source != e)
             else:
                 valid &= (a != c) & (a != d) & (b != c) & (b != d)
-            if WORLD is not None:
-                source_world = tl.load(WORLD + (source if VERTEX_TRIANGLE else a))
-                other_world = tl.load(WORLD + c, valid, -1)
-                valid &= (source_world < 0) | (other_world < 0) | (source_world == other_world)
             if tl.sum(valid.to(tl.int32), 0) > 0:
                 if VERTEX_TRIANGLE:
                     distance = triangle_distance(*p, *u, *v, *w, valid)
