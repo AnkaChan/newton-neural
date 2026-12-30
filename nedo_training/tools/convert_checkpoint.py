@@ -3,21 +3,24 @@
 
 """Conversion of a NeDO training file into a newton-neural checkpoint.
 
-The NeDO trainings write their own file layout, ``{"config": ..., "network": state_dict, ...}``. The optimizers of
-this package read the checkpoint format of the library only, so a trained network enters the package through
-:func:`convert_training_checkpoint`. Every value of the training configuration is checked against the closed list
-that the network of this package implements; another value is an error, never a silent fallback.
+The NeDO trainings write their own file layout, ``{"config": ..., "network": state_dict, ...}``. Run this tool
+from the repository root to export a supported network for inference with newton-neural. The target kind
+determines the optimizer name stored in the checkpoint.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 
 import torch
 
-from ..core import checkpoint as checkpoint_file
-from .network import NeDONetwork
+from newton_neural._src.core import checkpoint as checkpoint_file
+from newton_neural._src.nedo.rigid import _check_scales
+from newton_neural.nedo import NeDONetwork
+
+_RIGID_WIDTHS = {"rigid-maximal": (192, 256), "rigid": (192,)}
 
 _DEFORMABLE_REQUIRED = {
     "width": 96,
@@ -58,7 +61,6 @@ _DEFORMABLE_IGNORED = {
     "use_gradient_magnitude",
 }
 _RIGID_REQUIRED = {
-    "width": 192,
     "depth": 1,
     "use_pin_feature": False,
     "vector_size": 6,
@@ -118,22 +120,29 @@ def convert_training_checkpoint(
     kind: str,
     *,
     name: str,
-    training_step: int,
+    training_step: int | None = None,
 ) -> None:
     """Write the network of a NeDO training file as a newton-neural checkpoint.
 
     Args:
         source: Training file.
         output: Checkpoint file to write.
-        kind: ``"rigid"`` for a file of NeDO rigid, ``"deformable"`` for a file of NeDO deformable.
+        kind: ``"rigid-maximal"`` for NeDORigidMaximal, ``"deformable"`` for NeDODeformable, or
+            ``"rigid"`` for the older NeDORigid loader on the training branch.
         name: Name of the training run; stored as ``metadata["source"]``.
-        training_step: Step of the training at which the file was written.
+        training_step: Training step for files that omit ``step``.
 
     Raises:
         ValueError: If the training configuration holds a value that the network of this package does not have.
     """
     source = Path(source)
+    if source.resolve() == Path(output).resolve():
+        raise ValueError("Choose an output path distinct from the training checkpoint")
     saved = torch.load(source, map_location="cpu", weights_only=True)
+    if training_step is None:
+        training_step = saved.get("step")
+    if type(training_step) is not int or training_step < 0:
+        raise ValueError("Supply a nonnegative training step for checkpoints without a valid step")
     if kind == "deformable":
         config = dict(saved["config"]["network"])
         _check_config(config, _DEFORMABLE_REQUIRED | _DEFORMABLE_OPTIONAL, _DEFORMABLE_IGNORED, source)
@@ -156,7 +165,7 @@ def convert_training_checkpoint(
         )
         model = "NeDODeformable"
         metadata = {"initialization": "inertia-velocity-only"}
-    elif kind == "rigid":
+    elif kind in _RIGID_WIDTHS:
         config = dict(saved["config"])
         metadata = {}
         for name_here, (key, absent, names) in _RIGID_TRAINING.items():
@@ -164,6 +173,9 @@ def convert_training_checkpoint(
             if value not in names:
                 raise ValueError(f"{source}: network config {key} = {value!r}; NeDO supports {tuple(names)}")
             metadata[name_here] = names[value]
+        width = config.pop("width", None)
+        if type(width) is not int or width not in _RIGID_WIDTHS[kind]:
+            raise ValueError(f"{source}: network config width = {width!r}. {kind} supports {_RIGID_WIDTHS[kind]}")
         missing = sorted(set(_RIGID_REQUIRED) - set(config))
         if missing:
             raise ValueError(f"{source}: the network config lacks {missing}; it is not a file of NeDO rigid")
@@ -178,7 +190,7 @@ def convert_training_checkpoint(
             )
         network = NeDONetwork(
             6 + 12 * window,
-            192,
+            width,
             6,
             2,
             depth=1,
@@ -188,15 +200,30 @@ def convert_training_checkpoint(
             scale_carry_ratio=float(config.get("scale_carry_ratio", _RIGID_CARRY_RATIO)),
             scale_response=_RIGID_SCALE_RESPONSE[response],
         )
-        model = "NeDORigid"
+        model = "NeDORigidMaximal" if kind == "rigid-maximal" else "NeDORigid"
         if "skipped" in saved:  # training steps that made no weight update
             metadata["skipped_training_steps"] = int(saved["skipped"])
     else:
-        raise ValueError(f"kind must be 'rigid' or 'deformable', got {kind!r}")
+        raise ValueError(f"kind must be 'rigid-maximal', 'rigid' or 'deformable', got {kind!r}")
+    settings = network.settings()
+    _check_scales(source, settings)
     network.load_state_dict(saved["network"], strict=True)
     manifest = {
         "model": model,
-        "settings": network.settings(),
+        "settings": settings,
         "metadata": {"source": name, "training_step": int(training_step), **metadata},
     }
     checkpoint_file.write(output, manifest, network.state_dict())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("rigid-maximal", "deformable", "rigid"))
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--name", required=True, help="Training run recorded in the checkpoint metadata")
+    parser.add_argument("--training-step", type=int, help="Step number for a source without a step")
+    args = parser.parse_args()
+    if args.output.exists():
+        parser.error(f"Output already exists: {args.output}")
+    convert_training_checkpoint(args.source, args.output, args.kind, name=args.name, training_step=args.training_step)
