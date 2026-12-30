@@ -12,6 +12,7 @@ Nothing is added to ``Model`` or ``State``. The optimizer histories live on the 
 
 from __future__ import annotations
 
+import importlib.util
 import warnings
 from collections.abc import Mapping
 from typing import Any
@@ -84,7 +85,7 @@ class SolverNeDO(SolverVBD):
             not guaranteed.
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
             ``None`` is ``"tf32"``, which is ``"fp32"`` on the CPU.
-        compile: Run the networks through ``torch.compile``. ``None`` is True on CUDA and False on the CPU.
+        compile: Use ``torch.compile``. The default enables it on CUDA when Triton is installed.
 
     Attributes:
         rigid_optimizer: The optimizer of the bodies, or ``None`` when the solver moves no body.
@@ -92,6 +93,10 @@ class SolverNeDO(SolverVBD):
         precision: Resolved :class:`~newton_neural.models.Precision`.
         compiled: Whether the networks run through ``torch.compile``.
     """
+
+    # Newton 1.9 opts solvers into reduced contacts by default. NeDO has been
+    # validated with unreduced body pairs, so retain its existing input contract.
+    supports_body_pair_reduced_contacts = False
 
     def __init__(
         self,
@@ -142,7 +147,12 @@ class SolverNeDO(SolverVBD):
         self.precision = Precision("tf32" if precision is None else precision)
         if self.precision is Precision.TF32 and not model.device.is_cuda:
             self.precision = Precision.FP32  # TF32 is CUDA-only
-        self.compiled = model.device.is_cuda if compile is None else bool(compile)
+        # Inductor needs Triton on CUDA, including when Newton handles all collision queries.
+        self.compiled = (
+            model.device.is_cuda and importlib.util.find_spec("triton") is not None
+            if compile is None
+            else bool(compile)
+        )
 
         with warnings.catch_warnings():
             # Select the VBD penalty branch where it exists. Newer VBD supplies geometry and

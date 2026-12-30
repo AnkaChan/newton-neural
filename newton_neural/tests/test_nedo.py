@@ -7,7 +7,9 @@ solver and of the optimizers, the adaptive start, the terms for Newton 1.8, prec
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import math
+import sys
 import tempfile
 import unittest
 import warnings
@@ -1138,7 +1140,7 @@ def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> Non
             (solver.iterations, solver.initialization, solver.contact_penalty), (10, "inertia-adaptive", "cubic")
         )
         test.assertEqual(solver.precision, Precision.TF32 if device.type == "cuda" else Precision.FP32)
-        test.assertEqual(solver.compiled, device.type == "cuda")
+        test.assertEqual(solver.compiled, device.type == "cuda" and importlib.util.find_spec("triton") is not None)
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
         s0, s1, control = model.state(), model.state(), model.control()
@@ -1152,6 +1154,17 @@ def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> Non
         if particles:
             test.assertTrue(np.isfinite(s0.particle_q.numpy()).all())
             test.assertLess(float(s0.particle_q.numpy()[:, 2].max()), model.particle_q.numpy()[:, 2].max())
+
+
+def test_eager_without_triton(test: TestSolverNeDO, device: torch.device) -> None:
+    """The default CUDA solver can step without Inductor's Triton backend."""
+    model = _cloth_model(device, 3)
+    with patch.dict(sys.modules, {"triton": None}):
+        solver = SolverNeDO(model, iterations=1, precision="fp32")
+        test.assertFalse(solver.compiled)
+        out = model.state()
+        solver.step(model.state(), out, None, None, 1.0 / 300.0)
+        test.assertTrue(np.isfinite(out.particle_q.numpy()).all())
 
 
 def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
@@ -2139,6 +2152,9 @@ add_function_test(
 )
 add_function_test(
     TestSolverNeDO, "test_capture_on_the_cpu_raises", test_capture_on_the_cpu_raises, devices=[torch.device("cpu")]
+)
+add_function_test(
+    TestSolverNeDO, "test_eager_without_triton", test_eager_without_triton, devices=get_cuda_test_devices()
 )
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(
