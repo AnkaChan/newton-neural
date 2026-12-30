@@ -107,17 +107,7 @@ class ExampleNeDO:
         position, pitch, yaw = camera
         self.viewer.set_camera(pos=position, pitch=pitch, yaw=yaw)
 
-        # The caller captures: one frame outside the capture, because the first step compiles and allocates, then
-        # one recorded frame that every later frame replays.
         self.graph = None
-        if model.device.is_cuda:
-            self.drive(self.sim_time)
-            self.simulate()
-            self.sim_time += FRAME_DT
-            self.frame += 1
-            with wp.ScopedCapture(device=model.device) as capture:
-                self.simulate()
-            self.graph = capture.graph
 
     def drive(self, time: float) -> None:
         """Write the joint targets of ``time`` [s] into ``self.control``; a scene with drives overrides this."""
@@ -136,7 +126,12 @@ class ExampleNeDO:
     def step(self) -> None:
         self.drive(self.sim_time)
         if self.graph is None:
+            # Warm up on the first requested frame. Capture records work without advancing the scene.
             self.simulate()
+            if self.model.device.is_cuda:
+                with wp.ScopedCapture(device=self.model.device) as capture:
+                    self.simulate()
+                self.graph = capture.graph
         else:
             wp.capture_launch(self.graph)
         self.sim_time += FRAME_DT

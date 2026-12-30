@@ -13,7 +13,7 @@ import unittest
 import warnings
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import newton
 import numpy as np
@@ -28,10 +28,17 @@ from newton_neural._src.nedo.conversion import convert_training_checkpoint
 from newton_neural._src.nedo.deformable import object_groups
 from newton_neural._src.nedo.learned import WEIGHTS
 from newton_neural._src.nedo.network import SOFT_CLIP, Graph
-from newton_neural._src.nedo.optimizer import NeDOStateData
 from newton_neural._src.nedo.rigid import body_objects
+from newton_neural.examples.nedo_scene import FRAME_DT, ExampleNeDO
 from newton_neural.models import Precision
-from newton_neural.nedo import NeDODeformable, NeDONetwork, NeDORigidMaximal, NeuralDynamicsOptimizer, SolverNeDO
+from newton_neural.nedo import (
+    NeDODeformable,
+    NeDONetwork,
+    NeDORigidMaximal,
+    NeDOStateData,
+    NeuralDynamicsOptimizer,
+    SolverNeDO,
+)
 from newton_neural.tests.fixtures import layered_cloth_model
 from newton_neural.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
@@ -983,6 +990,30 @@ def test_nonfinite_deployment(test: TestSolverNeDO, device: torch.device) -> Non
         with patch.object(optimizer, "_deployed_call", poison), test.assertRaisesRegex(RuntimeError, "not finite"):
             solver.step(model.state(), model.state(), None, None, 0.01)
         test.assertFalse(optimizer._checked)
+
+
+def test_example_frame(test: TestSolverNeDO, device: torch.device) -> None:
+    """Construction leaves the scene at frame zero. Warm-up and replay each advance one frame."""
+    model = _box_model(device, height=0.3, ground=False)
+    scene = ExampleNeDO(
+        Mock(),
+        Mock(),
+        model,
+        sim_dt=FRAME_DT,
+        camera=(wp.vec3(0.0), 0.0, 0.0),
+        contact=False,
+        solver_options={"compile": False},
+    )
+    np.testing.assert_array_equal(scene.state_0.body_q.numpy(), model.body_q.numpy())
+    test.assertEqual(scene.frame, 0)
+    test.assertEqual(scene.sim_time, 0.0)
+    for frame in (1, 2):
+        height = scene.state_0.body_q.numpy()[0, 2]
+        scene.step()
+        test.assertEqual(scene.frame, frame)
+        test.assertAlmostEqual(scene.sim_time, frame * FRAME_DT)
+        test.assertLess(scene.state_0.body_q.numpy()[0, 2], height)
+    test.assertEqual(scene.graph is not None, model.device.is_cuda)
 
 
 def test_shared_iteration(test: TestSolverNeDO, device: torch.device) -> None:
@@ -2201,6 +2232,7 @@ for _name, _function in (
     ("test_mimic_sliders", test_mimic_sliders),
     ("test_nonfinite_deployment", test_nonfinite_deployment),
     ("test_shared_iteration", test_shared_iteration),
+    ("test_example_frame", test_example_frame),
     ("test_update_shapes", test_update_shapes),
     ("test_scene_options", test_scene_options),
     ("test_zero_iterations", test_zero_iterations),
