@@ -27,7 +27,6 @@ from ..core.graph import GraphedWork
 from ..core.precision import Precision
 from ..nedo import kernels as K
 from ..nedo import vbd_access
-from ..nedo.collision import HashGridDetector
 from ..nedo.deformable import NeDODeformable
 from ..nedo.optimizer import NeDOStateData, NeuralDynamicsOptimizer
 from ..nedo.rigid import NeDORigidMaximal
@@ -80,9 +79,6 @@ class SolverNeDO(SolverVBD):
             NeDO rigid trained with.
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
-        particle_self_contact_detector: Detector for enabled particle self-contact. Choose ``"bvh"`` for the
-            default Newton triangle mesh BVH or ``"hash_grid"`` for the Triton hash grid from NeDO
-            on CUDA. This setting is fixed at construction. It has no effect on rigid or body-particle contacts.
         rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigidMaximal` with the weights of the
             package. NeDO rigid is an experiment: it may change drastically at any time, and its performance is
             not guaranteed.
@@ -109,7 +105,6 @@ class SolverNeDO(SolverVBD):
         contact_penalty: str = "cubic",
         particle_optimizer: NeuralDynamicsOptimizer | None = None,
         particle_enable_self_contact: bool = False,
-        particle_self_contact_detector: str = "bvh",
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
         particle_vertex_contact_buffer_size: int = 32,
@@ -135,19 +130,6 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
         if contact_penalty not in CONTACT_PENALTY:
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
-        if particle_self_contact_detector not in ("bvh", "hash_grid"):
-            raise ValueError(
-                f"particle_self_contact_detector must be 'bvh' or 'hash_grid', got {particle_self_contact_detector!r}"
-            )
-        use_hash_grid = (
-            particle_enable_self_contact and particle_self_contact_detector == "hash_grid" and model.particle_count > 0
-        )
-        if use_hash_grid:
-            if not model.device.is_cuda:
-                raise ValueError('particle_self_contact_detector="hash_grid" requires CUDA. Use "bvh" on CPU.')
-            # SolverVBD builds a triangle BVH during setup, even when the grid will handle queries.
-            if not model.tri_count:
-                raise ValueError('particle_self_contact_detector="hash_grid" requires a particle triangle mesh.')
         if int(model.tendon_count) > 0:
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
@@ -209,18 +191,6 @@ class SolverNeDO(SolverVBD):
             vbd_access.RIGID_ATTRIBUTES if self._integrate_bodies else (),
             vbd_access.ATTACHMENT_ATTRIBUTES if int(model.attachment_particle_body_count) > 0 else (),
         )
-
-        self._particle_self_contact_detector = particle_self_contact_detector
-        self._hash_grid_detector = None
-        if use_hash_grid:
-            self._hash_grid_detector = HashGridDetector(
-                model,
-                self.trimesh_collision_info,
-                vbd_access.self_contact_filters(self),
-                particle_edge_parallel_epsilon,
-                # External exclusion maps may remove only one direction of an edge pair.
-                directed_edges=bool(particle_external_edge_contact_filtering_map),
-            )
 
         self._data = NeDOStateData()
 
@@ -285,7 +255,6 @@ class SolverNeDO(SolverVBD):
             f"{type(self).__name__}(rigid_optimizer={self.rigid_optimizer!r}, "
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
-            f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
             f"precision={self.precision.value!r}, compiled={self.compiled})"
         )
 
@@ -443,30 +412,6 @@ class SolverNeDO(SolverVBD):
         self._work = GraphedWork(None, self.device, use_cuda_graph=False)
 
     # ------------------------------------------------------------------------------------------------- phases
-    @property
-    def particle_self_contact_detector(self) -> str:
-        """The detector selected at construction for particle self-contact."""
-        return self._particle_self_contact_detector
-
-    def _collision_detection_penetration_free(
-        self, current_state: newton.State, *, reset_reference: bool = True
-    ) -> None:
-        """Run the selected detector at each self-contact checkpoint of SolverVBD."""
-        if self._hash_grid_detector is None:
-            super()._collision_detection_penetration_free(current_state, reset_reference=reset_reference)
-            return
-        if reset_reference:
-            self.pos_prev_collision_detection.assign(current_state.particle_q)
-            self.particle_displacements.zero_()
-        pipeline = self.collision_pipeline
-        if pipeline is None:
-            radius = self._self_contact_query_radius
-            exclusion = self.particle_rest_shape_contact_exclusion_radius
-        else:
-            radius = pipeline.soft_self_contact_margin + pipeline.soft_self_contact_gap
-            exclusion = pipeline.soft_self_contact_rest_shape_exclusion_radius
-        self._hash_grid_detector.detect(current_state.particle_q, radius, exclusion)
-
     def _initialize_rigid_bodies(
         self,
         state_in: newton.State,
