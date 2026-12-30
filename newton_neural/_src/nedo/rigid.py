@@ -73,9 +73,8 @@ class NeDORigidMaximal(LearnedOptimizer):
         scale_by: The bodies that share one pair of step scales. ``"world"``: all bodies of one world, the group
             that the network of the package trained with. ``"articulation"``: the bodies of one articulation; a
             body in no articulation is its own group. The gradient RMS is per articulation in both.
-        history_at_step_start: What the first iteration of a step sees of the last step; see
-            :class:`~newton_neural._src.nedo.learned.LearnedOptimizer`. ``None`` is ``"carry"``, the value that the
-            network of the package trained with. Temporary option.
+        history_at_step_start: History policy at the first iteration. Defaults to ``"carry"`` regardless of
+            checkpoint metadata. Pass the policy used in training, for example ``"keep_scale"``, explicitly.
     """
 
     scale_by_values = ("world", "articulation")

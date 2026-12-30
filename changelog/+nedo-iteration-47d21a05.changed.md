@@ -1,1 +1,0 @@
-Run rigid and particle optimizers in one `SolverNeDO.step()` loop and commit both changes after truncation. Use the scene's VBD iteration count when available. Pass `iterations=10` to select ten rounds regardless of the scene.

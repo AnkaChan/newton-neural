@@ -122,8 +122,8 @@ class NeDODeformable(LearnedOptimizer):
         scale_by: The particles that share one gradient RMS and one step scale. ``"object"``: the particles of one
             deformable object of Newton, which is one cloth or one volume as one ``add_cloth_*`` or ``add_soft_*``
             call adds it; an object can have several unconnected parts. ``"world"``: all particles of one world.
-        history_at_step_start: What the first iteration of a step sees of the last step; see
-            :class:`~newton_neural._src.nedo.learned.LearnedOptimizer`. Temporary option.
+        history_at_step_start: History policy at the first iteration. Defaults to ``"carry"`` regardless of
+            checkpoint metadata. Pass the policy used in training, for example ``"keep_scale"``, explicitly.
     """
 
     scale_by_values = ("object", "world")

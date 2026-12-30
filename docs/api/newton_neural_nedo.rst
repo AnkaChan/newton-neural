@@ -6,10 +6,13 @@ newton_neural.nedo
 
 NeDO, the Neural Dynamics Optimizer: an implicit Newton solver whose iteration is a trained optimizer.
 
-Use ``SolverNeDO`` to step rigid bodies, cloth and soft bodies. It shares the step interface and solver options
-of ``newton.solvers.SolverVBD``. Each iteration evaluates forces once. ``NeDORigidMaximal`` uses them to update
+Use ``SolverNeDO`` to step rigid bodies, cloth and soft bodies. It supports the step interface and a subset
+of the options of ``newton.solvers.SolverVBD``. Each iteration evaluates forces once. ``NeDORigidMaximal`` updates
 bodies and ``NeDODeformable`` updates particles. Both optimizers use ``NeDONetwork`` and load the packaged weights
-unless you pass a checkpoint. Derive from ``NeuralDynamicsOptimizer`` to supply your own optimizer.
+unless you pass a checkpoint. For a custom checkpoint, pass ``history_at_step_start`` explicitly to match training.
+Both optimizers default to ``"carry"`` even if the checkpoint metadata specifies ``"keep_scale"``.
+
+Derive from ``NeuralDynamicsOptimizer`` to supply your own optimizer. Its callbacks receive ``NeDOStateData``.
 
 ``NeDORigidMaximal`` is experimental. Its behavior and performance may change.
 
@@ -27,5 +30,6 @@ unless you pass a checkpoint. Derive from ``NeuralDynamicsOptimizer`` to supply 
    NeDODeformable
    NeDONetwork
    NeDORigidMaximal
+   NeDOStateData
    NeuralDynamicsOptimizer
    SolverNeDO

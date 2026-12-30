@@ -55,16 +55,15 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
             step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
-            of the last step, and the step scale starts at its initial value. ``None`` selects the value that the
-            network of the subclass trained with. This option is temporary: it is removed when the comparison of
-            the values is done.
+            of the last step, and the step scale starts at its initial value. ``None`` uses the subclass default.
+            Checkpoint metadata does not override it. Pass the training value explicitly for custom checkpoints.
     """
 
     scale_by_values: ClassVar[tuple[str, ...]] = ()
     """The normalisation groups of the subclass; the first is its default."""
 
     history_at_step_start_default: ClassVar[str] = "clear"
-    """The value of ``history_at_step_start`` that the network of the subclass trained with."""
+    """Default history policy for this optimizer, independent of the checkpoint."""
 
     packaged_checkpoint: ClassVar[str] = ""
     """Name of the checkpoint of the package for the subclass."""
