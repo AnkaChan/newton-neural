@@ -1139,8 +1139,9 @@ def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> Non
         test.assertEqual(
             (solver.iterations, solver.initialization, solver.contact_penalty), (10, "inertia-adaptive", "cubic")
         )
-        test.assertEqual(solver.precision, Precision.TF32 if device.type == "cuda" else Precision.FP32)
-        test.assertEqual(solver.compiled, device.type == "cuda" and importlib.util.find_spec("triton") is not None)
+        cuda_with_triton = device.type == "cuda" and importlib.util.find_spec("triton") is not None
+        test.assertEqual(solver.precision, Precision.TF32 if cuda_with_triton else Precision.FP32)
+        test.assertEqual(solver.compiled, cuda_with_triton)
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
         s0, s1, control = model.state(), model.state(), model.control()
@@ -1160,8 +1161,10 @@ def test_eager_without_triton(test: TestSolverNeDO, device: torch.device) -> Non
     """The default CUDA solver can step without Inductor's Triton backend."""
     model = _cloth_model(device, 3)
     with patch.dict(sys.modules, {"triton": None}):
-        solver = SolverNeDO(model, iterations=1, precision="fp32")
+        solver = SolverNeDO(model, iterations=1)
         test.assertFalse(solver.compiled)
+        test.assertEqual(solver.precision, Precision.FP32)
+        test.assertEqual(SolverNeDO(model, precision="tf32").precision, Precision.TF32)
         out = model.state()
         solver.step(model.state(), out, None, None, 1.0 / 300.0)
         test.assertTrue(np.isfinite(out.particle_q.numpy()).all())
