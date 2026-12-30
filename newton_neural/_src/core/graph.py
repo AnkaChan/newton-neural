@@ -139,11 +139,15 @@ class GraphedWork:
         index, pool = self._torch_device.index, self._pool.id
         collecting = gc.isenabled()
         gc.disable()
-        torch._C._cuda_beginAllocateCurrentThreadToPool(index, pool)
         try:
-            yield
+            torch._C._cuda_beginAllocateCurrentThreadToPool(index, pool)
+            try:
+                yield
+            finally:
+                torch._C._cuda_endAllocateToPool(index, pool)
+                torch._C._cuda_releasePool(index, pool)
         finally:
-            torch._C._cuda_endAllocateToPool(index, pool)
-            torch._C._cuda_releasePool(index, pool)
             if collecting:
                 gc.enable()
+            else:
+                gc.disable()

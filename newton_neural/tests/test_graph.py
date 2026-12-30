@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 import torch
 import warp as wp
@@ -68,6 +70,24 @@ class TestGraphedWork(unittest.TestCase):
         self.assertEqual(len(set(names)), 3)
         for name in names:
             self.assertTrue(hasattr(torch._C, name), f"torch._C.{name} is gone, which GraphedWork calls")
+
+    def test_pool_failure_restores_gc(self) -> None:
+        """Pool setup and teardown can each fail with collection enabled or disabled on entry."""
+        work = GraphedWork(None, wp.get_device("cpu"))
+        work._torch_device = torch.device("cuda:0")
+        work._pool = Mock()
+        helpers = ("_cuda_beginAllocateCurrentThreadToPool", "_cuda_endAllocateToPool", "_cuda_releasePool")
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        for enabled in (True, False):
+            for failing in helpers:
+                with self.subTest(enabled=enabled, failing=failing):
+                    calls = {name: Mock() for name in helpers}
+                    calls[failing].side_effect = RuntimeError(failing)
+                    with patch.multiple(torch._C, **calls):
+                        (gc.enable if enabled else gc.disable)()
+                        with self.assertRaisesRegex(RuntimeError, failing), work._allocating_from_pool():
+                            self.assertFalse(gc.isenabled())
+                        self.assertEqual(gc.isenabled(), enabled)
 
     def test_cpu_runs_the_work_as_it_is(self) -> None:
         """Verify CPU execution runs eagerly, allows arbitrary new argument objects, and rejects CPU capture."""
