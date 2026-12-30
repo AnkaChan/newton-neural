@@ -18,6 +18,7 @@ import torch
 
 from ..core import checkpoint as checkpoint_file
 from .network import RIGID_WIDTHS, NeDONetwork
+from .rigid import _check_scales
 
 _DEFORMABLE_REQUIRED = {
     "width": 96,
@@ -195,10 +196,12 @@ def convert_training_checkpoint(
             metadata["skipped_training_steps"] = int(saved["skipped"])
     else:
         raise ValueError(f"kind must be 'rigid' or 'deformable', got {kind!r}")
+    settings = network.settings()
+    _check_scales(source, settings)
     network.load_state_dict(saved["network"], strict=True)
     manifest = {
         "model": model,
-        "settings": network.settings(),
+        "settings": settings,
         "metadata": {"source": name, "training_step": int(training_step), **metadata},
     }
     checkpoint_file.write(output, manifest, network.state_dict())

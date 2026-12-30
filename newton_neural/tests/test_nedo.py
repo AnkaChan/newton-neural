@@ -427,6 +427,9 @@ def test_conversion_of_training_files(test: TestNeDOCheckpoints, device: torch.d
             ({"rigid_baseline": False}, "rigid_baseline"),  # a file of the method before the two step scales
             ({"scale_scope": "body"}, "scale_scope"),
             ({"scale_response": "linear"}, "scale_response"),
+            ({"scale_carry_ratio": 0.5}, "scale_carry_ratio"),
+            ({"initial_linear_scale": float("inf")}, "initial_scale"),
+            ({"initial_rotational_scale": 0.0}, "initial_rotational_scale"),
             ({"step_history": "sometimes"}, "step_history"),
             ({"pose_guess": "rest"}, "pose_guess"),
             ({"rotation_unit": "arc"}, "rotation_unit"),
@@ -445,6 +448,7 @@ def test_conversion_of_training_files(test: TestNeDOCheckpoints, device: torch.d
             convert_training_checkpoint(folder / "t.pt", folder / "c.pt", "deformable", name="a_run", training_step=1)
         for change, pattern in (
             ({"initial_scale_unit": "edge"}, "initial_scale_unit"),
+            ({"initial_scale": -1.0}, "initial_scale"),
             ({"history_window": 0}, "history_window"),
             ({"use_gradient_magnitude": 1}, "use_gradient_magnitude"),
         ):
