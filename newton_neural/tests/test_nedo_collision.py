@@ -5,21 +5,32 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import unittest
+import warnings
+from unittest.mock import patch
 
 import newton
 import numpy as np
 import torch
 import warp as wp
 
+from newton_neural._src.nedo import hash_kernels
 from newton_neural._src.nedo.vbd_access import TriMeshCollisionInfo
 from newton_neural.nedo import SolverNeDO
 from newton_neural.tests.fixtures import layered_cloth_model
-from newton_neural.tests.unittest_utils import add_function_test
+from newton_neural.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
 
 class TestNeDOCollision(unittest.TestCase):
-    pass
+    def test_import_without_triton(self):
+        """Package discovery also imports the optional grid kernels on hosts without Triton."""
+        spec = importlib.util.find_spec("newton_neural._src.nedo.hash_kernels")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"triton": None}):
+            spec.loader.exec_module(module)
+        self.assertIsNone(module.query_contacts)
 
 
 def _distance_to_origin(corners: list[np.ndarray]) -> np.ndarray:
@@ -43,7 +54,7 @@ def _distance_to_origin(corners: list[np.ndarray]) -> np.ndarray:
 
 
 def _all_pairs(model: newton.Model, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Enumerate all nonincident pairs without a spatial index or Newton's distance routines."""
+    """Enumerate all nonincident pairs without a spatial index or either detector's distance routines."""
     x = positions.astype(np.float64)
     faces = model.tri_indices.numpy()
     edges = model.edge_indices.numpy()[:, 2:]
@@ -81,7 +92,7 @@ def _check_rows(
                 test.assertFalse(targets - expected, (name, source))
 
 
-def _solver(model: newton.Model, radius: float, *, rings: int = 1, **options) -> SolverNeDO:
+def _solver(model: newton.Model, detector: str, radius: float, *, rings: int = 1, **options) -> SolverNeDO:
     # Query the exact supplied positions, before the solver predicts a new iterate.
     return SolverNeDO(
         model,
@@ -89,6 +100,7 @@ def _solver(model: newton.Model, radius: float, *, rings: int = 1, **options) ->
         precision="fp32",
         compile=False,
         particle_enable_self_contact=True,
+        particle_self_contact_detector=detector,
         particle_self_contact_margin=radius / 2,
         particle_self_contact_gap=radius / 2,
         particle_topological_contact_filter_threshold=rings,
@@ -99,8 +111,8 @@ def _solver(model: newton.Model, radius: float, *, rings: int = 1, **options) ->
     )
 
 
-def test_all_pairs(test: TestNeDOCollision, device: torch.device) -> None:
-    """Check all rows across negative coordinates, tilted edges, dense queries and overflow."""
+def test_all_pairs(test: TestNeDOCollision, device: torch.device, detector: str) -> None:
+    """Check all rows across negative cells, tilted edges, dense queries and overflow."""
     model = layered_cloth_model(device, 0.004, cells=5)
     x = model.particle_q.numpy().copy()
     x -= (0.055, 0.045, 0.502)
@@ -113,6 +125,7 @@ def test_all_pairs(test: TestNeDOCollision, device: torch.device) -> None:
                     test.assertGreater((distance < radius).sum(axis=1).max(), 64)
             solver = _solver(
                 model,
+                detector,
                 radius,
                 particle_vertex_contact_buffer_size=capacity,
                 particle_edge_contact_buffer_size=capacity,
@@ -123,7 +136,7 @@ def test_all_pairs(test: TestNeDOCollision, device: torch.device) -> None:
             _check_rows(test, solver.trimesh_collision_info, distances, radius)
 
 
-def test_triangle_only(test: TestNeDOCollision, device: torch.device) -> None:
+def test_triangle_only(test: TestNeDOCollision, device: torch.device, detector: str) -> None:
     """Probe a face, an edge and a corner of one triangle, with no bending edges in the model."""
     builder = newton.ModelBuilder()
     # Coordinates in mm. The three nearby probes are 3, 5 and 7 mm from the triangle.
@@ -133,7 +146,7 @@ def test_triangle_only(test: TestNeDOCollision, device: torch.device) -> None:
     builder.color()
     model = builder.finalize(device=str(device))
     test.assertEqual(model.edge_count, 0)
-    solver = _solver(model, 0.01)
+    solver = _solver(model, detector, 0.01)
     solver.step(model.state(), model.state(), model.control(), None, 1.0 / 300.0)
     info = solver.trimesh_collision_info
     np.testing.assert_array_equal(info.vertex_colliding_triangles_count.numpy(), [0, 0, 0, 1, 1, 1, 0])
@@ -144,12 +157,12 @@ def test_triangle_only(test: TestNeDOCollision, device: torch.device) -> None:
     )
 
 
-def test_contact_band(test: TestNeDOCollision, device: torch.device) -> None:
+def test_contact_band(test: TestNeDOCollision, device: torch.device, detector: str) -> None:
     """Pairs in the gap have no normal force. The outer boundary is excluded."""
     radius = 1.0 / 128.0
     model = layered_cloth_model(device, 0.003, cells=2)
     model.gravity.zero_()
-    solver = _solver(model, radius)
+    solver = _solver(model, detector, radius)
     upper = model.particle_count // 2
     x = model.particle_q.numpy().copy()
     x[:upper, 2] = 0
@@ -169,7 +182,7 @@ def test_contact_band(test: TestNeDOCollision, device: torch.device) -> None:
                 np.testing.assert_allclose(normal_force, 0, atol=1e-6)
 
 
-def test_exclusions(test: TestNeDOCollision, device: torch.device) -> None:
+def test_exclusions(test: TestNeDOCollision, device: torch.device, detector: str) -> None:
     """Combine two-ring topology, rest distance and one-way exclusions on a moved sheet."""
     radius, exclusion = 0.026, 0.006
     model = layered_cloth_model(device, 0.003, cells=3)
@@ -198,6 +211,7 @@ def test_exclusions(test: TestNeDOCollision, device: torch.device) -> None:
 
     solver = _solver(
         model,
+        detector,
         radius,
         rings=2,
         particle_rest_shape_contact_exclusion_radius=exclusion,
@@ -211,10 +225,99 @@ def test_exclusions(test: TestNeDOCollision, device: torch.device) -> None:
     _check_rows(test, solver.trimesh_collision_info, (vt, ee), radius)
 
 
+def test_detector_selection(test: TestNeDOCollision, device: torch.device) -> None:
+    """Default CUDA queries use the grid. A missing Triton warns at construction and still steps."""
+    model = layered_cloth_model(device, 0.003)
+    options = {
+        "particle_enable_self_contact": True,
+        "particle_self_contact_margin": 0.005,
+        "particle_self_contact_gap": 0.005,
+        "iterations": 1,
+    }
+    if device.type == "cuda" and hash_kernels.triton is not None:
+        solver = SolverNeDO(model, **options)
+        test.assertEqual(solver.particle_self_contact_detector, "hash_grid")
+        test.assertIsNotNone(solver._hash_grid_detector)
+    with patch.object(hash_kernels, "triton", None), patch.dict(sys.modules, {"triton": None}):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            reference = SolverNeDO(model, particle_self_contact_detector="bvh", **options)
+            if device.type == "cpu":
+                test.assertEqual(SolverNeDO(model, **options).particle_self_contact_detector, "bvh")
+                return
+        expected = model.state()
+        reference.step(model.state(), expected, None, None, 1.0 / 300.0)
+        for requested in ("auto", "hash_grid"):
+            with test.assertWarnsRegex(RuntimeWarning, "Triton.*BVH") as caught:
+                solver = SolverNeDO(model, particle_self_contact_detector=requested, **options)
+                actual = model.state()
+                solver.step(model.state(), actual, None, None, 1.0 / 300.0)
+            test.assertEqual(sum("Triton" in str(w.message) for w in caught.warnings), 1)
+            test.assertEqual(solver.particle_self_contact_detector, "bvh")
+            test.assertIsNone(solver._hash_grid_detector)
+            test.assertFalse(solver.compiled)
+            test.assertEqual(solver.precision.value, "fp32")
+            np.testing.assert_allclose(actual.particle_q.numpy(), expected.particle_q.numpy(), atol=1e-6)
+
+
+def test_grid_worlds(test: TestNeDOCollision, device: torch.device) -> None:
+    """Two overlapping worlds cannot see each other, but both see the global sheet and vice versa."""
+    radius = 0.01
+    model = layered_cloth_model(device, 0.003, copies=2, cells=2)
+    solver = _solver(model, "hash_grid", radius)
+    worlds = model.particle_world.numpy().copy()
+    worlds[: model.particle_count // 4] = -1
+    model.particle_world.assign(worlds)
+    vt, ee = _all_pairs(model, model.particle_q.numpy())
+    triangles = worlds[model.tri_indices.numpy()[:, 0]]
+    edges = worlds[model.edge_indices.numpy()[:, 2]]
+    for distances, source, target in ((vt, worlds, triangles), (ee, edges, edges)):
+        different = source[:, None] != target
+        distances[different & (source[:, None] >= 0) & (target >= 0)] = np.inf
+    solver.step(model.state(), model.state(), model.control(), None, 1.0 / 300.0)
+    _check_rows(test, solver.trimesh_collision_info, (vt, ee), radius)
+
+
+def test_grid_replay_rows(test: TestNeDOCollision, device: torch.device) -> None:
+    """Replay one graph across contact, distant hash collisions, stretching and contact again."""
+    radius = 0.01
+    model = layered_cloth_model(device, 0.003, cells=3)
+    solver = _solver(model, "hash_grid", radius, collision_pipeline=newton.CollisionPipeline(model))
+    s0, s1, control = model.state(), model.state(), model.control()
+    solver.step(s0, s1, control, None, 1.0 / 300.0)
+    with wp.ScopedCapture(device=model.device) as capture:
+        solver.step(s0, s1, control, None, 1.0 / 300.0)
+    near = model.particle_q.numpy().copy()
+    near -= (0.033, 0.031, 0.501)
+    far = near.copy()
+    # With 20 mm edges, 3.844 m is nearly three periods of the triangle grid and two
+    # periods of the edge grid. Primitives share buckets but are outside the query radius.
+    far[len(far) // 2 :, 0] += 3.844
+    stretched = near.copy()
+    stretched[:, 0] *= 2.5
+    for frame, positions in enumerate((near, far, stretched, near)):
+        with test.subTest(frame=frame):
+            s0.particle_q.assign(positions)
+            s0.particle_qd.zero_()
+            wp.capture_launch(capture.graph)
+            _check_rows(test, solver.trimesh_collision_info, _all_pairs(model, positions), radius)
+            test.assertTrue(np.isfinite(s1.particle_q.numpy()).all())
+
+
+add_function_test(TestNeDOCollision, "test_detector_selection", test_detector_selection)
+add_function_test(TestNeDOCollision, "test_grid_worlds", test_grid_worlds, devices=get_cuda_test_devices())
+add_function_test(TestNeDOCollision, "test_grid_replay_rows", test_grid_replay_rows, devices=get_cuda_test_devices())
 for name, function in (
     ("all_pairs", test_all_pairs),
     ("triangle_only", test_triangle_only),
     ("contact_band", test_contact_band),
     ("exclusions", test_exclusions),
 ):
-    add_function_test(TestNeDOCollision, f"test_{name}_bvh", function)
+    add_function_test(TestNeDOCollision, f"test_{name}_bvh", function, detector="bvh")
+    add_function_test(
+        TestNeDOCollision,
+        f"test_{name}_hash_grid",
+        function,
+        detector="hash_grid",
+        devices=get_cuda_test_devices(),
+    )

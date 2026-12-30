@@ -79,6 +79,7 @@ class ModelWithoutDistanceJoints:
 PARTICLE_PROLOGUE = hasattr(newton.solvers.SolverVBD, "_apply_particle_kinematic_prologue")
 
 SOLVER_METHODS = (
+    "_collision_detection_penetration_free",
     "_initialize_rigid_bodies",
     "_initialize_particles",
     "_resolve_step_contacts",
@@ -134,6 +135,8 @@ PARTICLE_ATTRIBUTES = (
 
 SELF_CONTACT_ATTRIBUTES = (
     "trimesh_collision_info",
+    "_self_contact_query_radius",
+    "particle_rest_shape_contact_exclusion_radius",
     "particle_self_contact_margin",
     "particle_self_contact_evaluation_kernel_launch_size",
     "_self_contact_edge_edge_parallel_epsilon",
@@ -170,6 +173,21 @@ def _missing(what: str, names: list[str]) -> RuntimeError:
     return RuntimeError(
         f"SolverVBD of Newton {newton.__version__} has no {what} {', '.join(names)}, which SolverNeDO builds on. "
         "NeDO supports the Newton versions that newton-neural is tested with"
+    )
+
+
+def self_contact_filters(solver: newton.solvers.SolverVBD) -> tuple:
+    """Get Newton's sorted topology and external exclusions for the two grid queries."""
+    pipeline = solver.collision_pipeline
+    owner, name = (
+        (solver, "trimesh_collision_detector") if pipeline is None else (pipeline, "_soft_self_contact_detector")
+    )
+    detector = getattr(owner, name, None)
+    if detector is None:
+        raise _missing("detector", [name])
+    return (
+        (detector.vertex_triangle_filtering_list, detector.vertex_triangle_filtering_list_offsets),
+        (detector.edge_filtering_list, detector.edge_filtering_list_offsets),
     )
 
 
@@ -218,6 +236,7 @@ __all__ = [
     "require_solver_attributes",
     "require_solver_methods",
     "rigid",
+    "self_contact_filters",
     "soft_contact_force_enabled",
     "triangle_closest_point",
 ]
