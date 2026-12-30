@@ -246,7 +246,7 @@ def _check_closed_settings(path: Any, settings: dict[str, Any], supported: dict[
 
 
 def _check_scales(path: Any, settings: dict[str, Any]) -> None:
-    """Check the same step scales when converting a training file and loading its checkpoint."""
+    """Validate the initial step scales and carry ratio stored in a checkpoint."""
     keys = ("initial_scale", "initial_rotational_scale") if settings["scale_size"] == 2 else ("initial_scale",)
     for key in keys:
         scale = settings[key]
