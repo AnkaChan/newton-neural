@@ -247,9 +247,7 @@ class SolverLearned:
     @torch.no_grad()
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
-        # A model with tets or with several objects also uses the Python loop.
-        if (self.config.cuda_graph and not self.network.training
-                and self.model.tets is None and self.object_ids is None):
+        if self.config.cuda_graph and not self.network.training:
             graph = self.iteration_graph
             prepare = (graph is not None and graph.prepare_in_graph and state.history is not None
                        and state.collision_snapshot is not None

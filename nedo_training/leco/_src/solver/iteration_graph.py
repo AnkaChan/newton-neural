@@ -110,7 +110,8 @@ class IterationGraph:
         self.no_refresh = torch.zeros_like(self.condition)
         self.no_factors = torch.ones(1, device=state.positions.device)
         self.status_wp, self.condition_wp = wp.from_torch(self.status), wp.from_torch(self.condition)
-        self.grid_source = solver.detector.grid_query if solver.refresh_on_budget else None
+        self.grid_source = (solver.detector.grid_query if solver.refresh_on_budget and solver.model.tets is None
+                            else None)
         self.grid = None if self.grid_source is None else copy(self.grid_source)
         self.safe, self.overflow = torch.ones_like(self.condition), torch.zeros_like(self.condition)
         self.safe_wp, self.overflow_wp = wp.from_torch(self.safe), wp.from_torch(self.overflow)
@@ -246,7 +247,7 @@ class IterationGraph:
             inputs["positions"] = candidate[None]
         if getattr(solver.network, "needs_frames", False):
             inputs["frames"] = local_frames(candidate, solver.graph)[None]
-        update, history = solver.network(**inputs)
+        update, history = solver.network(**inputs) if solver.object_ids is None else solver._object_update(inputs)
         # The network shifted the previous accepted pair. _accept writes the new
         # pair only after pins and DAT have been applied to this proposal.
         if s.history.older is not None:

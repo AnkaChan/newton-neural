@@ -323,14 +323,27 @@ def test_edge_guard_reads_the_element_edges(pool):
 
 @pytest.mark.parametrize("options", [dict(), dict(dat=True), dict(collision_broad_phase="hash_grid")])
 def test_solver_step_in_evaluation_mode(pool, options):
-    """A model with tets or with several objects steps with the Python loop, not with the captured step graph."""
-    network = LearnedOptimizer(**asdict(pool.config.network)).to(DEVICE).eval()
+    """Capture the tet and mixed-object iteration path and compare it with eager execution."""
+    torch.manual_seed(19)
+    network = LearnedOptimizer(**asdict(replace(pool.config.network, history_window=3))).to(DEVICE).eval()
+    torch.nn.init.normal_(network.direction_head[-1].weight, std=0.01)
     for e in pool.episodes[:2]:
         solver = SolverLearned(e.solver.model, network, e.sequence.body_faces.to(DEVICE),
                                config=replace(pool.config.solver, iterations=3, **options))
         state = State(e.sequence.initial_positions.to(DEVICE), e.sequence.initial_velocity.to(DEVICE))
         terms = solver.step(state, e.control)
-        assert state.frame == 1 and solver.iteration_graph is None
+        assert state.frame == 1 and solver.iteration_graph is not None
+        eager = SolverLearned(e.solver.model, network, e.sequence.body_faces.to(DEVICE),
+                              config=replace(solver.config, cuda_graph=False))
+        reference = State(e.sequence.initial_positions.to(DEVICE), e.sequence.initial_velocity.to(DEVICE))
+        eager.step(reference, e.control)
+        torch.testing.assert_close(state.positions, reference.positions)
+        torch.testing.assert_close(state.velocity, reference.velocity)
+        # Parallel force accumulation can change FP32 rounding. Check accepted moves separately.
+        actual = state.history.older.unflatten(-1, (-1, 6))
+        expected = reference.history.older.unflatten(-1, (-1, 6))
+        torch.testing.assert_close(actual[..., :3], expected[..., :3], atol=5e-5, rtol=1e-4)
+        torch.testing.assert_close(actual[..., 3:], expected[..., 3:], atol=1e-7, rtol=1e-5)
         assert set(terms) == set(TERM_NAMES + TET_TERM_NAMES) and all(math.isfinite(value) for value in terms.values())
 
 
