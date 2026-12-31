@@ -79,7 +79,7 @@ class SolverLearned:
         """Freeze one candidate pool for cloth contact, friction, and DAT."""
         reference = reference.detach().contiguous().clone()
         contacts = self.detector.detect(
-            reference, self.config.collision_query_radius,
+            reference, self.config.collision_query_radius, complete=not self.network.training,
             rest_exclusion_radius=self.config.collision_rest_exclusion_radius)
         return CollisionSnapshot(reference, contacts)
 

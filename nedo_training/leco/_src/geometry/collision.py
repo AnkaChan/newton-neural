@@ -14,8 +14,8 @@ class Detector:
         self.grid_key = None
 
     @torch.no_grad()
-    def detect(self, positions, radius, *, rest_exclusion_radius=0.0, edge_parallel_epsilon=None):
-        """Return nearby candidates, retaining all hits when capacities are null."""
+    def detect(self, positions, radius, *, rest_exclusion_radius=0.0, edge_parallel_epsilon=None, complete=False):
+        """Return all hits for inference or null capacities. Preserve finite training buffers."""
         model = self.model
         if edge_parallel_epsilon is None:
             edge_parallel_epsilon = model.config.edge_parallel_epsilon
@@ -27,10 +27,10 @@ class Detector:
                       parallel_epsilon=edge_parallel_epsilon, workspace=self.workspace)
         vertex, face = query_contact_pairs(
             positions, model.rest, model.faces, model.vertex_triangle_filter,
-            kind="vt", capacity=model.config.vertex_contact_buffer_size, **common)
+            kind="vt", capacity=None if complete else model.config.vertex_contact_buffer_size, **common)
         first, second = query_contact_pairs(
             positions, model.rest, model.edges, model.edge_edge_filter,
-            kind="ee", capacity=model.config.edge_contact_buffer_size, **common)
+            kind="ee", capacity=None if complete else model.config.edge_contact_buffer_size, **common)
         if model.config.undirected_edge_contacts:
             keep = first < second
             first, second = first[keep].contiguous(), second[keep].contiguous()
