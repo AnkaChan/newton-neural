@@ -182,3 +182,32 @@ def test_overflow_does_not_commit():
     assert torch.count_nonzero(step.state.history.older) == 0
     step.reset(start)
     assert not step.overflow.item()
+
+
+@torch.no_grad()
+def test_initializer_preserves_scale_storage():
+    from leco._src.solver.fixed_step import FixedStep  # noqa: PLC0415
+
+    _, solver = make_pair(
+        3, dat=True, dat_mode="incremental", collision_detection="dynamic", collision_broad_phase="hash_grid"
+    )
+    x = solver.model.rest
+    start = State(x.clone(), torch.zeros_like(x))
+    control = Control(x - 1, x - 1, x[:1].clone())
+    step = FixedStep(solver, start, control)
+
+    def initialize(state, inertial, control):
+        state.history.log_scale = state.history.log_scale.clamp(-7.0, -6.0)
+        return inertial
+
+    solver.initial_candidate = initialize
+    ptr = step.work.state.history.log_scale.data_ptr()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step.record()
+    assert step.work.state.history.log_scale.data_ptr() == ptr
+    for _ in range(5):
+        sentinel = torch.full_like(x, 17.0)
+        graph.replay()
+        torch.testing.assert_close(sentinel, torch.full_like(x, 17.0))
+        assert step.state.history.log_scale.min() >= -7.0

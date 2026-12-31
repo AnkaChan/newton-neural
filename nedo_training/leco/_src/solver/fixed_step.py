@@ -77,7 +77,12 @@ class FixedStep:
     def _predict(self):
         g = self.work
         state = g.state
-        target = state.inertial
+        # Keep the captured destination alive even if the initializer replaces a field.
+        scale = state.history.log_scale
+        target = self.solver.initial_candidate(state, state.inertial, g.control)
+        if state.history.log_scale is not scale:
+            scale.copy_(state.history.log_scale)
+            state.history.log_scale = scale
         proposal = self.solver.dat.project(g.snapshot, target, state.positions, pair_counts=g.pair_counts)
         state.candidate.copy_(self.solver.constrain(proposal.positions, g.control))
 

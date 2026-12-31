@@ -107,6 +107,10 @@ class SolverLearned:
             state.collision_snapshot = self.detect(current)
         return current
 
+    def initial_candidate(self, state, inertial, control):
+        """Use the velocity predictor unless the solver provides another initializer."""
+        return inertial
+
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
         """Cache body geometry for the frame and initialize the cloth candidate."""
@@ -118,7 +122,8 @@ class SolverLearned:
         if self.dat is not None or self.config.collision_detection != "pre_post_init":
             if not self.config.reuse_collision_snapshot or state.collision_snapshot is None:
                 state.collision_snapshot = self.detect(state.positions)
-        state.candidate = self._truncate(state, state.inertial, attempts=self.predictor_attempts).detach()
+        target = self.initial_candidate(state, state.inertial, control)
+        state.candidate = self._truncate(state, target, attempts=self.predictor_attempts).detach()
         if self.config.collision_detection == "pre_post_init":
             state.collision_snapshot = self.detect(state.candidate)
         state.iteration = 0
