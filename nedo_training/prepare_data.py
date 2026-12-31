@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-ARCHIVE = "/storage/nedo-deformable/soma-v3-e19fbb837bdc/nedo-soma-v3.zip"
+ARCHIVE = "https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip"
 ARCHIVE_SHA256 = "58b1c915da6428a90eb393f17f995d9525e62ed54ef4a4f5d05f3cb66c50bccc"
 MANIFEST_SHA256 = "e19fbb837bdc0e228b79c8c98f60e877b035c6f131ab99d68bd2de7691a15009"
 
@@ -84,7 +84,7 @@ def install(source, parent):
         else:
             path = Path(source).expanduser()
             if not path.is_file():
-                raise FileNotFoundError("SOMA archive unavailable. Mount /storage or pass --source PATH or HTTPS_URL.")
+                raise FileNotFoundError("SOMA archive unavailable. Check --source or use the default public release.")
             # Spool the mounted archive once. Range reads from an object-store mount are expensive.
             shutil.copyfile(path, archive)
         unpack(archive, staging)

@@ -17,7 +17,7 @@ apply to the deformable trainer.
 
 - `train.py` — training entry point. Trains the optimizer with gradients of the
   physical objective.
-- `prepare_data.py` — installs and verifies the private SOMA v3 cache.
+- `prepare_data.py` — installs and verifies the public SOMA v3 release.
 - `infer.py` — runs a trained checkpoint on a sequence.
 - `leco/` — the Python package the trainer and inference script import (`_src`: config, data,
   geometry, `nn`, `sim`, `solver`, `training`). The perf/fused-kernel experiments

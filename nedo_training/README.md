@@ -16,11 +16,11 @@ From the repository root, install the [SOMA v3 cache](tools/soma/README.md) once
 uv run nedo_training/prepare_data.py
 ```
 
-The installer reads the versioned private archive on `/storage`. Without that mount, supply an authorized copy via `--source PATH` or `NEDO_SOMA_ARCHIVE`. Use `NEDO_DATASETS` to change the parent of `nedo-soma-v3` for both installation and training. It defaults to `datasets` at the repository root. Allow 2.6 GB for installation and 1.56 GB afterwards. A repeated installation checks the existing files.
+The installer downloads [SOMA v3 from GitHub Releases](https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip) without login. To use a local copy, pass `--source PATH` or set `NEDO_SOMA_ARCHIVE`. Use `NEDO_DATASETS` to change the parent of `nedo-soma-v3` for both installation and training. It defaults to `datasets` at the repository root. Allow 2.6 GB for installation and 1.56 GB afterwards. A repeated installation checks the existing files.
 
 ## Train
 
-Stage the installed directory under `$NEDO_DATASETS/nedo-soma-v3` on each training worker. The workers do not need access to the private mount. Run these commands in the training job.
+Stage the installed directory under `$NEDO_DATASETS/nedo-soma-v3` on each training worker. Run these commands in the training job.
 
 ```bash
 uv run --project nedo_training python nedo_training/train.py --output runs/train

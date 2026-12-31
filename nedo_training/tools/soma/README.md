@@ -8,7 +8,7 @@ Run from the repository root on the staging machine. The installer uses NumPy an
 uv run nedo_training/prepare_data.py
 ```
 
-The default source is a private archive at `/storage/nedo-deformable/soma-v3-e19fbb837bdc/nedo-soma-v3.zip`. The archive contains 961,541,798 bytes. It stores lossless byte-plane differences of the original float32 motion windows. Set `NEDO_SOMA_ARCHIVE` or use `--source` to read an authorized local copy or an HTTPS URL. Keep signed URLs out of source control.
+The installer downloads [the public SOMA v3 archive](https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip). No login or shared filesystem is required. The archive contains 961,541,798 bytes. It stores lossless byte-plane differences of the original float32 motion windows. Set `NEDO_SOMA_ARCHIVE` or use `--source` to read a local copy or an HTTPS URL. Keep signed URLs out of source control.
 
 The installer verifies the archive, reconstructs the motion windows, checks the pinned manifest and validates all 408 asset hashes before publishing the local directory. It preserves any existing directory. If verification fails, inspect the files and move the damaged directory aside before installing again. The 409 installed files total 1,553,283,322 bytes.
 
@@ -16,7 +16,7 @@ Use the same `NEDO_DATASETS` parent for installation and training. Its default i
 
 ## Provenance
 
-MotionBricks-SOMA-RP-v1 generated motions from random pose targets using seed 4242. No sample motion clips are inputs. SOMA-X with the Anny identity backend generated the body surfaces. The garment catalog, unit solids and jaws are procedural. The release used MotionBricks revision `54fc563aeaaf` and SOMA-X revision `01ab5b5c0876`. The dataset manifest records input and output hashes. Keep the cache private.
+MotionBricks-SOMA-RP-v1 generated motions from random pose targets using seed 4242. No sample motion clips are inputs. SOMA-X with the Anny identity backend generated the body surfaces. The garment catalog, unit solids and jaws are procedural. The release used MotionBricks revision `54fc563aeaaf` and SOMA-X revision `01ab5b5c0876`. The dataset manifest records input and output hashes.
 
 ## Rebuild
 

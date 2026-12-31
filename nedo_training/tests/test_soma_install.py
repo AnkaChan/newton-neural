@@ -45,3 +45,22 @@ def test_atomic_install(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match=r"faces\.npy"):
         prepare_data.install(str(source), folder)
     assert (cache / "faces.npy").read_bytes() == b"damaged"
+
+
+def test_public_source_by_default(tmp_path, monkeypatch):
+    """The installer must work without the private mount or a source override."""
+    monkeypatch.delenv("NEDO_SOMA_ARCHIVE", raising=False)
+    monkeypatch.setenv("NEDO_DATASETS", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["prepare_data.py"])
+    calls = []
+
+    def download(url, timeout):
+        calls.append(url)
+        raise OSError("offline test")
+
+    monkeypatch.setattr(prepare_data.urllib.request, "urlopen", download)
+    with pytest.raises(SystemExit) as exc:
+        prepare_data.main()
+    assert exc.value.code == 1
+    assert calls == ["https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip"]
+    assert not list(tmp_path.iterdir())
