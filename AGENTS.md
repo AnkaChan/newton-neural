@@ -64,3 +64,6 @@ Never discard CUDA hash-grid pairs at a row limit. Test dense layers with a deli
 Keep self-contact DAT on by default in `nedo_training/infer.py`. Log the
 effective training, validation and inference settings separately. Keep the
 fixed v2 control unchanged. Rigid contact truncation is a separate option.
+For new SOMA v3 training include K=5, 10, 20 and 30. Resume old checkpoints
+with their original recipe. Keep the v2 validation budget distribution fixed.
+Check position error independently of gradient residual at low K.
