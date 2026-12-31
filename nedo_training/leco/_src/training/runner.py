@@ -93,6 +93,9 @@ def train(config, output, *, resume=None, steps=None, placement=None):
         json.dumps(
             {
                 "event": "start",
+                "self_contact_dat": config.solver.dat,
+                "dat_mode": config.solver.dat_mode if config.solver.dat else None,
+                "collision_detection": config.solver.collision_detection,
                 "device": str(device),
                 "sequences": len(pool.dataset),
                 "parameters": sum(p.numel() for p in network.parameters()),

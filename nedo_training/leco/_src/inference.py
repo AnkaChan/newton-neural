@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -13,7 +14,22 @@ from .sim.state import State
 from .solver.solver_learned import SolverLearned
 
 
-def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, steps=None):
+def inference_solver_config(solver, *, self_contact_dat=True):
+    """Do not inherit a training-only opt-out when replaying a checkpoint."""
+    if not self_contact_dat:
+        return replace(solver, dat=False, reuse_collision_snapshot=False, truncated_scale=False,
+                       collision_detection="pre_post_init" if solver.collision_detection == "dynamic"
+                       else solver.collision_detection)
+    if solver.dat:
+        return solver
+    return replace(solver, dat=True, dat_mode="incremental", collision_detection="dynamic")
+
+
+def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, steps=None, self_contact_dat=True):
+    settings = inference_solver_config(config.solver, self_contact_dat=self_contact_dat)
+    contact = {"self_contact_dat": settings.dat, "dat_mode": settings.dat_mode if settings.dat else None,
+               "collision_detection": settings.collision_detection}
+    print(json.dumps({"event": "inference", **contact}), flush=True)  # noqa: T201
     device = resolve_device()
     checkpoint = read_checkpoint(checkpoint_path)
     network = LearnedOptimizer(**checkpoint["config"]["network"]).to(device).eval()
@@ -31,7 +47,7 @@ def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, step
                              steps=steps, dt=config.physics.timestep)
     model = ModelBuilder(sequence.rest.to(device), sequence.faces.to(device),
                          pinned=sequence.pin_mask.to(device)).build(config.material, config.physics)
-    solver = SolverLearned(model, network, sequence.body_faces.to(device), config=config.solver)
+    solver = SolverLearned(model, network, sequence.body_faces.to(device), config=settings)
     state = State(sequence.initial_positions.to(device), sequence.initial_velocity.to(device))
     positions, bodies, energy = [state.positions.cpu()], [sequence.body_at(0)], []
     complete = False
@@ -53,7 +69,7 @@ def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, step
     finally:
         save_rollout(output, torch.stack(positions), sequence.faces, sequence.dt,
                      body_positions=torch.stack(bodies), body_faces=sequence.body_faces,
-                     metadata={**sequence.metadata, "source": sequence.source,
+                     metadata={**sequence.metadata, **contact, "source": sequence.source,
                                "checkpoint": str(Path(checkpoint_path).resolve()), "complete": complete},
                      energy=energy)
     return Path(output)

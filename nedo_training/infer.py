@@ -15,9 +15,11 @@ def main():
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--steps", type=int, help="Number of physical steps (default: remaining sequence)")
     parser.add_argument("--output", type=Path, default=Path("runs/infer.npz"))
+    parser.add_argument("--self-contact-dat", action=argparse.BooleanOptionalAction, default=True,
+                        help="Truncate deformable self-contact proposals (default on).")
     args = parser.parse_args()
     infer(load_config(args.config), args.checkpoint, args.sequence, args.output,
-          start_frame=args.start_frame, steps=args.steps)
+          start_frame=args.start_frame, steps=args.steps, self_contact_dat=args.self_contact_dat)
 
 
 if __name__ == "__main__":

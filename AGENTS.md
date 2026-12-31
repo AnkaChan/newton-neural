@@ -61,3 +61,6 @@ For CUDA history changes, run `nedo_training/tests/test_iteration_graph.py`.
 Assert that the iteration graph ran. Check H=1, 3 and a longer window, moving
 controls, reset and the accepted displacement after constraints.
 Never discard CUDA hash-grid pairs at a row limit. Test dense layers with a deliberately undersized buffer.
+Keep self-contact DAT on by default in `nedo_training/infer.py`. Log the
+effective training, validation and inference settings separately. Keep the
+fixed v2 control unchanged. Rigid contact truncation is a separate option.

@@ -96,7 +96,7 @@ def main():
         sequence, model = episode.sequence, episode.solver.model
         physics = model.config
         if args.rigid_deformable_dat:
-            rigid_dat.attach(episode, self_contact=args.self_contact_dat)
+            rigid_dat.attach(episode, self_contact=config.solver.dat)
         meta = {k: v for k, v in sequence.metadata.items() if k not in ("body_betas",)}
         length = float(model.rest_edge_length.mean())
         if len(sequence.faces):                                            # the cloth triangles only, as in the pool
@@ -217,7 +217,10 @@ def main():
                                   "seconds": round(time.monotonic() - started, 1)}), flush=True)
 
     index = {"config": args.config, "weights": args.weights, "network_config": args.network_config,
-             "self_contact_dat": args.self_contact_dat, "rigid_deformable_dat": args.rigid_deformable_dat, "unit_share": config.data.unit_test_probability, "iterations": iteration,
+             "self_contact_dat": config.solver.dat, "rigid_deformable_dat": args.rigid_deformable_dat,
+             "dat_mode": config.solver.dat_mode if config.solver.dat else None,
+             "collision_detection": config.solver.collision_detection,
+             "unit_share": config.data.unit_test_probability, "iterations": iteration,
              "training_step": step0, "seed": args.seed, "contact_scale": scale, "contact_radius": radius,
              "health": summarize(saved.values()), "episodes": {str(i): saved[i] for i in sorted(saved)}}
     (out / "index.json").write_text(json.dumps(index, indent=1))
