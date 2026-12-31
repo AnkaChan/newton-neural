@@ -25,6 +25,11 @@ def summarize(records):
     records = list(records)
     return {
         "episodes": len(records),
+        "intersection_samples": sum("self_intersections" in s for e in records for s in e["steps"]),
+        **{
+            f"{kind}_hit_samples": sum(s.get(f"{kind}_intersections", 0) > 0 for e in records for s in e["steps"])
+            for kind in ("self", "body")
+        },
         "legacy_completed": sum(e.get("legacy_end", e["end"]) == "completed" for e in records),
         "completed": sum(screen(e) == "completed" for e in records),
         **{
@@ -33,6 +38,8 @@ def summarize(records):
                 default=None,
             )
             for key, label in (
+                ("self_intersections", "peak_self_pairs"),
+                ("body_intersections", "peak_body_pairs"),
                 ("ratio_max", "worst_stretch"),
                 ("ratio_p99", "worst_p99_stretch"),
                 ("speed_max", "max_speed"),

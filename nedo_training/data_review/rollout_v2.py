@@ -26,6 +26,7 @@ from leco._src.training.batch import TrainingBatch
 from leco._src.training.pool import EpisodePool
 from leco._src.training.schedule import contact_scale
 import rigid_dat
+from intersections import count_intersections
 from rollout_health import screen, summarize
 
 
@@ -51,7 +52,11 @@ def main():
                              "colliders, ground). Unit-test scenes only: not for the human body")
     parser.add_argument("--network-config", default=None,
                         help="training config of that weight; only its network section is used. Default: --config")
+    parser.add_argument("--intersection-stride", type=int, default=10,
+                        help="Check triangles every N steps and on the last step. Zero disables sampling.")
     args = parser.parse_args()
+    if args.intersection_stride < 0:
+        parser.error("intersection stride must be nonnegative")
 
     config, _ = load_training_config(args.config)
     if args.unit_share is not None:
@@ -186,7 +191,14 @@ def main():
                 ratio = model.edge_ratios(x)
                 pins = episode.control.pin_targets
                 pin_error = float((x[solver.pin_indices] - pins).norm(dim=-1).max()) if solver.has_pins else 0.0
+                hits = {}
+                frame = state.frame + 1
+                if args.intersection_stride and (frame % args.intersection_stride == 0
+                                                 or frame == episode.sequence.num_steps):
+                    self_hits, body_hits = count_intersections(x, model.faces, body, episode.sequence.body_faces)
+                    hits = {"self_intersections": self_hits, "body_intersections": body_hits}
                 live[index]["meta"]["steps"].append({
+                    **hits,
                     "speed_max": float((x - state.positions).norm(dim=-1).max() / solver.timestep),
                     "pin_error_max": pin_error,
                     "residual_rms": float(residual.square().mean().sqrt()),
@@ -222,6 +234,7 @@ def main():
              "collision_detection": config.solver.collision_detection,
              "unit_share": config.data.unit_test_probability, "iterations": iteration,
              "training_step": step0, "seed": args.seed, "contact_scale": scale, "contact_radius": radius,
+             "intersection_stride": args.intersection_stride,
              "health": summarize(saved.values()), "episodes": {str(i): saved[i] for i in sorted(saved)}}
     (out / "index.json").write_text(json.dumps(index, indent=1))
     ends = {}

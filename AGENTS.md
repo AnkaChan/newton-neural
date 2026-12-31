@@ -71,3 +71,6 @@ For a caller-owned graph, verify that each replay advances one dt with moving
 controls and reuses the accepted state. Check reset and overflow. An overflow
 must leave positions, velocities, history and the frame counter unchanged.
 Keep fixed-schedule and dynamic DAT measurements separate.
+Report sampled nonadjacent self-intersections and body intersections separately
+with the sampling interval and denominator. Zero sampled intersections do not
+establish continuous collision freedom.
