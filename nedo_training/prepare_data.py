@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-ARCHIVE = "https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip"
+ARCHIVE = "https://ankachen.com/artifacts/nedo-soma-v3/nedo-soma-v3.zip"
 ARCHIVE_SHA256 = "58b1c915da6428a90eb393f17f995d9525e62ed54ef4a4f5d05f3cb66c50bccc"
 MANIFEST_SHA256 = "e19fbb837bdc0e228b79c8c98f60e877b035c6f131ab99d68bd2de7691a15009"
 
@@ -79,7 +79,8 @@ def install(source, parent):
         staging.mkdir()
         archive = Path(work) / "cache.zip"
         if source.startswith("https://"):
-            with urllib.request.urlopen(source, timeout=120) as remote, archive.open("xb") as local:
+            request = urllib.request.Request(source, headers={"User-Agent": "NeDO-SOMA/3.0"})
+            with urllib.request.urlopen(request, timeout=120) as remote, archive.open("xb") as local:
                 shutil.copyfileobj(remote, local, length=8 * 1024**2)
         else:
             path = Path(source).expanduser()

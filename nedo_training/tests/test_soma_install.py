@@ -54,13 +54,14 @@ def test_public_source_by_default(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["prepare_data.py"])
     calls = []
 
-    def download(url, timeout):
-        calls.append(url)
+    def download(request, timeout):
+        assert request.get_header("User-agent") == "NeDO-SOMA/3.0"
+        calls.append(request.full_url)
         raise OSError("offline test")
 
     monkeypatch.setattr(prepare_data.urllib.request, "urlopen", download)
     with pytest.raises(SystemExit) as exc:
         prepare_data.main()
     assert exc.value.code == 1
-    assert calls == ["https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip"]
+    assert calls == ["https://ankachen.com/artifacts/nedo-soma-v3/nedo-soma-v3.zip"]
     assert not list(tmp_path.iterdir())

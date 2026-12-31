@@ -8,7 +8,7 @@ Run from the repository root on the staging machine. The installer uses NumPy an
 uv run nedo_training/prepare_data.py
 ```
 
-The installer downloads [the public SOMA v3 archive](https://github.com/AnkaChan/newton-neural/releases/download/nedo-soma-v3/nedo-soma-v3.zip). No login or shared filesystem is required. The archive contains 961,541,798 bytes. It stores lossless byte-plane differences of the original float32 motion windows. Set `NEDO_SOMA_ARCHIVE` or use `--source` to read a local copy or an HTTPS URL. Keep signed URLs out of source control.
+The installer downloads [the public SOMA v3 archive](https://ankachen.com/artifacts/nedo-soma-v3/nedo-soma-v3.zip). No login or shared filesystem is required. The archive contains 961,541,798 bytes. It stores lossless byte-plane differences of the original float32 motion windows. Set `NEDO_SOMA_ARCHIVE` or use `--source` to read a local copy or an HTTPS URL. Keep signed URLs out of source control.
 
 The installer verifies the archive, reconstructs the motion windows, checks the pinned manifest and validates all 408 asset hashes before publishing the local directory. It preserves any existing directory. If verification fails, inspect the files and move the damaged directory aside before installing again. The 409 installed files total 1,553,283,322 bytes.
 
