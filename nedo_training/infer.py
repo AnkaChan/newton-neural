@@ -17,9 +17,11 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("runs/infer.npz"))
     parser.add_argument("--self-contact-dat", action=argparse.BooleanOptionalAction, default=True,
                         help="Truncate deformable self-contact proposals (default on).")
+    parser.add_argument("--predictor-attempts", type=int, choices=range(1, 9), help="Incremental DAT budget trials")
     args = parser.parse_args()
     infer(load_config(args.config), args.checkpoint, args.sequence, args.output,
-          start_frame=args.start_frame, steps=args.steps, self_contact_dat=args.self_contact_dat)
+          start_frame=args.start_frame, steps=args.steps, self_contact_dat=args.self_contact_dat,
+          predictor_attempts=args.predictor_attempts)
 
 
 if __name__ == "__main__":

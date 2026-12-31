@@ -27,11 +27,17 @@ class CellResult:
 class SolverLearned:
     """Static solver resources; each trajectory owns its State and Control."""
 
-    def __init__(self, model, network, body_faces, *, config=None):
+    def __init__(self, model, network, body_faces, *, config=None, predictor_attempts=None):
         self.model, self.network = model, network
         self.pin_indices = model.pinned.nonzero().flatten()
         self.has_pins = self.pin_indices.numel() > 0
         self.config = config or SolverConfig()
+        incremental = self.config.dat and self.config.dat_mode == "incremental"
+        if predictor_attempts is None:
+            predictor_attempts = 8 if incremental and not network.training else 1
+        if type(predictor_attempts) is not int or not 1 <= predictor_attempts <= 8:
+            raise ValueError("predictor_attempts must be between 1 and 8")
+        self.predictor_attempts = predictor_attempts if incremental else 1
         if not network.training:
             network.to(dtype=getattr(torch, self.config.inference_dtype))
         if self.config.collision_query_radius < model.config.cloth_contact_radius:
@@ -88,16 +94,18 @@ class SolverLearned:
     def refresh_on_budget(self):
         return self.dat is not None and (self.config.dat_mode == "incremental" or self.config.collision_detection == "dynamic")
 
-    def _truncate(self, state, proposed):
+    def _truncate(self, state, proposed, *, attempts=1):
         if self.dat is None:
             return proposed
         current = state.positions if state.candidate is None else state.candidate
-        projection = self.dat.project(state.collision_snapshot, proposed, current)
-        projected = projection.positions
-        self.truncation_scales = projection.scales
-        if self.refresh_on_budget and projection.needs_refresh[0]:
-            state.collision_snapshot = self.detect(projected)
-        return projected
+        for _ in range(attempts):
+            projection = self.dat.project(state.collision_snapshot, proposed, current)
+            current = projection.positions
+            self.truncation_scales = projection.scales
+            if not self.refresh_on_budget or not projection.needs_refresh[0]:
+                break
+            state.collision_snapshot = self.detect(current)
+        return current
 
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
@@ -110,7 +118,7 @@ class SolverLearned:
         if self.dat is not None or self.config.collision_detection != "pre_post_init":
             if not self.config.reuse_collision_snapshot or state.collision_snapshot is None:
                 state.collision_snapshot = self.detect(state.positions)
-        state.candidate = self._truncate(state, state.inertial).detach()
+        state.candidate = self._truncate(state, state.inertial, attempts=self.predictor_attempts).detach()
         if self.config.collision_detection == "pre_post_init":
             state.collision_snapshot = self.detect(state.candidate)
         state.iteration = 0

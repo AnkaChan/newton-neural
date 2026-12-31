@@ -25,11 +25,11 @@ def inference_solver_config(solver, *, self_contact_dat=True):
     return replace(solver, dat=True, dat_mode="incremental", collision_detection="dynamic")
 
 
-def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, steps=None, self_contact_dat=True):
+def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, steps=None, self_contact_dat=True,
+          predictor_attempts=None):
     settings = inference_solver_config(config.solver, self_contact_dat=self_contact_dat)
     contact = {"self_contact_dat": settings.dat, "dat_mode": settings.dat_mode if settings.dat else None,
                "collision_detection": settings.collision_detection}
-    print(json.dumps({"event": "inference", **contact}), flush=True)  # noqa: T201
     device = resolve_device()
     checkpoint = read_checkpoint(checkpoint_path)
     network = LearnedOptimizer(**checkpoint["config"]["network"]).to(device).eval()
@@ -47,7 +47,10 @@ def infer(config, checkpoint_path, sequence_name, output, *, start_frame=0, step
                              steps=steps, dt=config.physics.timestep)
     model = ModelBuilder(sequence.rest.to(device), sequence.faces.to(device),
                          pinned=sequence.pin_mask.to(device)).build(config.material, config.physics)
-    solver = SolverLearned(model, network, sequence.body_faces.to(device), config=settings)
+    solver = SolverLearned(model, network, sequence.body_faces.to(device), config=settings,
+                           predictor_attempts=predictor_attempts)
+    contact["predictor_attempts"] = solver.predictor_attempts
+    print(json.dumps({"event": "inference", **contact}), flush=True)  # noqa: T201
     state = State(sequence.initial_positions.to(device), sequence.initial_velocity.to(device))
     positions, bodies, energy = [state.positions.cpu()], [sequence.body_at(0)], []
     complete = False

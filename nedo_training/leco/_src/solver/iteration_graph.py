@@ -105,6 +105,8 @@ class IterationGraph:
         self.status = torch.zeros(6, dtype=torch.int32, device=state.positions.device)
         self.pair_counts = self.status[4:6]
         self.condition = torch.ones(1, dtype=torch.int32, device=state.positions.device)
+        self.retry = torch.zeros_like(self.condition)
+        self.remaining = torch.zeros_like(self.condition)
         self.no_refresh = torch.zeros_like(self.condition)
         self.no_factors = torch.ones(1, device=state.positions.device)
         self.status_wp, self.condition_wp = wp.from_torch(self.status), wp.from_torch(self.condition)
@@ -202,13 +204,23 @@ class IterationGraph:
     def prepare(self):
         s, solver, control = self.state, self.solver, self.control
         s.inertial.copy_(solver.constrain(s.positions + solver.model.config.timestep * s.velocity, control))
-        projection = solver.dat.project(self.snapshot, s.inertial, s.positions, pair_counts=self.pair_counts)
-        s.candidate.copy_(projection.positions)
         self.overflow.zero_()
-        wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
+        s.candidate.copy_(s.positions)
+        self.remaining.fill_(solver.predictor_attempts)
+        self.predict()
+        if solver.predictor_attempts > 1:
+            wp.capture_while(wp.from_torch(self.retry), self.predict)
         self.status[1].copy_(self.overflow[0])
         self.condition.copy_(1 - self.overflow)
         self.prepare_pending.zero_()
+
+    def predict(self):
+        s = self.state
+        projection = self.solver.dat.project(self.snapshot, s.inertial, s.candidate, pair_counts=self.pair_counts)
+        s.candidate.copy_(projection.positions)
+        wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
+        self.remaining.sub_(1)
+        self.retry.copy_(projection.needs_refresh & (self.remaining > 0) & (self.overflow == 0))
 
     def iteration(self):
         s, control, solver = self.state, self.control, self.solver

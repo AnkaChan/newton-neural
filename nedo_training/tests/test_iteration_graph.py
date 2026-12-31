@@ -68,3 +68,36 @@ def test_history(window):
     graph = solvers[1].iteration_graph
     compare(solvers, window)
     assert graph is solvers[1].iteration_graph
+
+
+def test_predictor_retries():
+    solver, _ = make_pair(3, dat=True, dat_mode="incremental", collision_detection="dynamic")
+    x = solver.model.rest
+    move = x.new_tensor([0.0, 0.025, 0.0])
+    state = State(x, move.expand_as(x) / solver.model.config.timestep)
+    control = Control(x - 1, x - 1, x[:1])
+    solver.prepare(state, control)
+    torch.testing.assert_close(state.candidate, state.inertial)
+    # Learned updates are still limited to one projection.
+    accepted = solver._truncate(state, state.candidate + move)
+    assert (accepted - state.candidate).norm(dim=-1).max() <= solver.dat.radius + 1e-6
+
+
+def test_predictor_replay():
+    solvers = make_pair(
+        3,
+        dat=True,
+        dat_mode="incremental",
+        collision_detection="dynamic",
+        reuse_collision_snapshot=True,
+        collision_broad_phase="hash_grid",
+    )
+    x = solvers[0].model.rest
+    states = [State(x.clone(), torch.zeros_like(x)) for _ in solvers]
+    for speed in (0.0, 0.025, -0.021):
+        for state, solver in zip(states, solvers, strict=True):
+            state.velocity[:, 1].fill_(speed / solver.model.config.timestep)
+            solver.step(state, Control(x - 1, x - 1, x[:1]), compute_energy=False)
+        assert solvers[1].iteration_graph.prepare_in_graph
+        torch.testing.assert_close(states[0].positions, states[1].positions)
+        torch.testing.assert_close(states[0].history.older, states[1].history.older)
