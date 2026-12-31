@@ -74,7 +74,7 @@ Tests require the datasets above. See [tests](tests/README.md) for details.
 
 ### Fixed-schedule CUDA inference experiment
 
-For cloth, use an evaluation network, incremental DAT, dynamic detection
+For cloth and tetrahedra, use an evaluation network, incremental DAT, dynamic detection
 and the hash grid. Warm up before capture. Keep the solver, inputs and step
 alive. Edit control tensors in place before each replay.
 

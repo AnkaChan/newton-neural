@@ -67,6 +67,13 @@ def _check_capacity(summary: wp.array[wp.int64], vertex_capacity: int, edge_capa
     status[5] = wp.int32(summary[2])
 
 
+@wp.kernel(enable_backward=False)
+def _full_vertices(vertices: wp.array[wp.int64], surface: wp.array[wp.int64], counts: wp.array[int]):
+    i = wp.tid()
+    if i < counts[0]:
+        vertices[i] = surface[vertices[i]]
+
+
 def _copy_history(history):
     return History(history.last_gradient.clone(), history.last_update.clone(), history.log_scale.clone(),
                    None if history.older is None else history.older.clone())
@@ -110,8 +117,8 @@ class IterationGraph:
         self.no_refresh = torch.zeros_like(self.condition)
         self.no_factors = torch.ones(1, device=state.positions.device)
         self.status_wp, self.condition_wp = wp.from_torch(self.status), wp.from_torch(self.condition)
-        self.grid_source = (solver.detector.grid_query if solver.refresh_on_budget and solver.model.tets is None
-                            else None)
+        self.grid_source = solver.detector.grid_query if solver.refresh_on_budget else None
+        self.surface = getattr(solver.detector, "surface_ids", None)
         self.grid = None if self.grid_source is None else copy(self.grid_source)
         self.safe, self.overflow = torch.ones_like(self.condition), torch.zeros_like(self.condition)
         self.safe_wp, self.overflow_wp = wp.from_torch(self.safe), wp.from_torch(self.overflow)
@@ -270,7 +277,8 @@ class IterationGraph:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 
     def refresh(self):
-        self.grid.positions.copy_(self.state.candidate)
+        candidate = self.state.candidate
+        self.grid.positions.copy_(candidate if self.surface is None else candidate[self.surface])
         self.grid.calculate()
         wp.launch(_check_capacity, 1, inputs=[wp.from_torch(self.grid.summary),
             len(self.pairs.vertex_ids), len(self.pairs.first_edge_ids), *self.grid.capacities,
@@ -285,6 +293,11 @@ class IterationGraph:
             pack[(triton.cdiv(counts.numel(), 4),)](
                 self.grid.kept[i], cached, self.grid.offsets[i], sources, targets,
                 counts.numel(), cached.shape[1], 4, 32, num_warps=4)
+
+        if self.surface is not None:
+            vertices = self.pairs.vertex_ids
+            wp.launch(_full_vertices, len(vertices), inputs=[
+                wp.from_torch(vertices), wp.from_torch(self.surface), wp.from_torch(self.pair_counts)])
 
     def run(self, limit):
         self.status[2].fill_(limit)

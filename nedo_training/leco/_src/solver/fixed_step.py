@@ -1,4 +1,4 @@
-"""Record one fixed-schedule deformable cloth step in a caller-owned CUDA graph."""
+"""Record one fixed-schedule deformable step in a caller-owned CUDA graph."""
 
 from copy import copy
 from dataclasses import fields
@@ -39,8 +39,8 @@ class FixedStep:
             or cfg.collision_broad_phase != "hash_grid"
         ):
             raise ValueError("fixed steps require inference, incremental DAT and hash_grid")
-        if solver.model.tets is not None or cfg.collision_rest_exclusion_radius:
-            raise ValueError("fixed steps require a cloth grid with no rest exclusion")
+        if cfg.collision_rest_exclusion_radius:
+            raise ValueError("fixed steps require a grid with no rest exclusion")
         if detections not in (1, 2, 4) or detections > cfg.iterations:
             raise ValueError("choose 1, 2 or 4 detections up to the number of iterations")
         if pair_capacity is not None and (len(pair_capacity) != 2 or any(c < 1 for c in pair_capacity)):

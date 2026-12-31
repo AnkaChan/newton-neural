@@ -428,3 +428,35 @@ def test_tets_match_the_inference_solver():
     for name, value in report.items():
         print(f"  {name}: {value:.2e}")
     print("  kernels from", K.__file__)
+
+
+@torch.no_grad()
+def test_surface_grid_replay(pool):
+    """The surface grid uses local vertex indices. The energy needs full indices."""
+    from leco._src.solver.fixed_step import FixedStep  # noqa: PLC0415
+
+    cfg = replace(pool.config.solver, iterations=4, collision_broad_phase="hash_grid",
+                  dat=True, dat_mode="incremental", collision_detection="dynamic")
+    network = LearnedOptimizer(**asdict(replace(pool.config.network, history_window=3))).to(DEVICE).eval()
+    torch.nn.init.normal_(network.direction_head[-1].weight, std=0.01)
+    for episode in pool.episodes[:2]:
+        model, control = episode.solver.model, episode.control
+        faces = episode.sequence.body_faces.to(DEVICE)
+        solver = SolverLearned(model, network, faces, config=cfg)
+        state = State(model.rest.clone(), torch.zeros_like(model.rest))
+        step = FixedStep(solver, state, control)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step.record()
+        graph.replay()
+        assert step.frame.item() == 1
+        pairs = solver.detect(state.positions).contacts
+        count = step.work.pair_counts[0].item()
+        assert count == len(pairs.vertex_ids)
+        packed = step.work.pairs
+        assert set(zip(packed.vertex_ids[:count].tolist(), packed.face_ids[:count].tolist(), strict=True)) == set(
+            zip(pairs.vertex_ids.tolist(), pairs.face_ids.tolist(), strict=True))
+        eager = SolverLearned(model, network, faces, config=replace(cfg, cuda_graph=False))
+        eager.step(state, control, compute_energy=False)
+        torch.testing.assert_close(state.positions, step.state.positions)
+        torch.testing.assert_close(state.velocity, step.state.velocity)
