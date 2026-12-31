@@ -1,6 +1,6 @@
 """Baseline rollouts on the new deformable data set (configs/deformable_v2.yaml).
 
-The shipped weight (run local_iso_500k, step 500000) runs the episodes of the new recipe in
+The shipped weight (grad_h3_logmag, step 1000000) runs the episodes of the new recipe in
 the training loop, with no optimizer step. For every physical step the script stores the end
 state and the implicit Euler residual: the gradient of the step objective at the accepted
 state. This is the baseline that later variants are compared with.
@@ -14,6 +14,7 @@ import argparse
 from dataclasses import asdict, replace
 import json
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -45,11 +46,22 @@ def gradient_norms(gradient, pinned):
 def residual_ratios(initial, final):
     """Keep the two measured norms. A zero denominator has no defined ratio."""
     result = {}
-    for suffix, (before, after) in zip(("", "_all"), torch.stack((initial, final), dim=1).tolist()):
+    for suffix, (before, after) in zip(("", "_all"), torch.stack((initial, final), dim=1).tolist(), strict=True):
         result["grad_l2_initial" + suffix] = before
         result["grad_l2_final" + suffix] = after
         result["r_rel" + suffix] = after / before if before else None
     return result
+
+
+def packaged_defaults(weights):
+    """Use the packaged network recipe without changing the v2 scene distribution."""
+    if Path(weights).resolve() != SHIPPED_WEIGHT.resolve():
+        return None, 500000
+    saved = torch.load(weights, map_location="cpu", weights_only=False)
+    metadata = saved["manifest"]["metadata"]
+    if metadata["source"] != "grad_h3_logmag":
+        raise ValueError("Update the packaged v2 network recipe for this checkpoint")
+    return str(TRAINING / "configs" / "grad_h3_logmag_1m.yaml"), metadata["training_step"]
 
 
 def main():
@@ -63,7 +75,7 @@ def main():
     parser.add_argument("--keep-states", type=int, default=10 ** 9, help="episodes whose vertex states are stored")
     parser.add_argument("--keep-ids", default=None, help="comma list: store the vertex states of these episodes only")
     parser.add_argument("--max-iterations", type=int, default=400000)
-    parser.add_argument("--training-step", type=int, default=500000)
+    parser.add_argument("--training-step", type=int)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--r-rel", action="store_true", help="record ||grad E(x_K)|| / ||grad E(x_0)|| per frame")
     parser.add_argument("--weights", default=str(SHIPPED_WEIGHT), help="the weight file to evaluate (default: the shipped weight)")
@@ -74,13 +86,17 @@ def main():
                         help="DAT for the pairs between the deformable surface and the rigid parts (grippers, "
                              "colliders, ground). Unit-test scenes only: not for the human body")
     parser.add_argument("--network-config", default=None,
-                        help="training config of that weight; only its network section is used. Default: --config")
+                        help="training config of that weight; only its network section is used.")
     parser.add_argument("--intersection-stride", type=int, default=10,
                         help="Check triangles every N steps and on the last step. Zero disables sampling.")
     args = parser.parse_args()
     if args.intersection_stride < 0:
         parser.error("intersection stride must be nonnegative")
 
+    default_network, default_step = packaged_defaults(args.weights)
+    args.network_config = args.network_config or default_network
+    if args.training_step is None:
+        args.training_step = default_step
     config, _ = load_training_config(args.config)
     if args.unit_share is not None:
         config = replace(config, data=replace(config.data, unit_test_probability=args.unit_share))
