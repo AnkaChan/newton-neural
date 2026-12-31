@@ -261,7 +261,7 @@ class IterationGraph:
             if solver.config.truncated_scale:
                 factors, floor = projection.scales, TRUNCATED_SCALE_FLOOR
         arrays = [wp.from_torch(t.reshape(-1, 3), dtype=wp.vec3) for t in (
-            candidate, proposal, history.last_gradient, history.log_scale, s.candidate,
+            candidate, proposal, history.last_gradient.contiguous(), history.log_scale.contiguous(), s.candidate,
             s.history.last_gradient, s.history.last_update, s.history.log_scale)]
         wp.launch(_accept, len(candidate), inputs=[*arrays, self.status_wp, self.condition_wp,
             wp.from_torch(self.no_refresh if self.grid is not None else refresh), solver.refresh_on_budget,

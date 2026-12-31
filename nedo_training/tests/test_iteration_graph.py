@@ -101,3 +101,16 @@ def test_predictor_replay():
         assert solvers[1].iteration_graph.prepare_in_graph
         torch.testing.assert_close(states[0].positions, states[1].positions)
         torch.testing.assert_close(states[0].history.older, states[1].history.older)
+
+
+def test_broadcast_isotropic_scale():
+    solvers = make_pair(3, dat=False)
+
+    def isotropic(module, inputs, output):
+        update, history = output
+        # The absolute isotropic head emits one value per node shared by XYZ.
+        scale = history.log_scale[..., :1].expand_as(history.log_scale)
+        return update, replace(history, log_scale=scale)
+
+    solvers[0].network.register_forward_hook(isotropic)
+    compare(solvers, 3)
