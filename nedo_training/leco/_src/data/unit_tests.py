@@ -16,6 +16,7 @@ Lengths are metres, times seconds. Scenes are built with y up and then turned to
 """
 
 import importlib.util
+from itertools import pairwise
 import math
 from pathlib import Path
 import sys
@@ -202,8 +203,16 @@ class UnitTestDataset:
         family = names[int(rng.choice(len(names), p=np.asarray(weights) / sum(weights)))]
         for attempt in range(20):
             scene = _Scene(rng, steps, dt, self.physics.body_contact_radius, self.physics.gravity)
-            if getattr(self, "_" + family)(scene) and not scene.starts_inside(1.25 * self.physics.body_contact_radius):
-                break
+            if not getattr(self, "_" + family)(scene):
+                continue
+            if self.config.soma_root is not None:
+                if scene.starts_inside(0.0) or not self._load_screen(scene):
+                    continue
+                scene.info["intentional_preload"] = scene.info.get("prestrain") is not None
+                scene.info["generation_attempts"] = attempt + 1
+            elif scene.starts_inside(1.25 * self.physics.body_contact_radius):
+                continue
+            break
         else:
             raise RuntimeError(f"no valid {family} scene after 20 attempts")
         return scene.sequence(f"unit--{family}--{seed:016x}", self.physics.gravity_axis,
@@ -451,6 +460,81 @@ class UnitTestDataset:
         damping = 0.5 * P.log_uniform(rng, shortest, longest) * modulus / (2 * (1 + ratio))   # every solid has damping
         return {"density": density, "young_modulus": modulus, "poisson_ratio": ratio, "damping": damping}, number
 
+    @staticmethod
+    def _volume(solid):
+        corners = solid["rest"][solid["tets"]]
+        return float(np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])).sum() / 6)
+
+    def _balance_stack(self, scene, normal):
+        """Keep moderate loads. Restack extreme towers without changing the gaps or total height."""
+        masses = [self._volume(s) * s["material"]["density"] for s in scene.solids]
+        if not any(sum(masses[i + 1:]) > 10 * m for i, m in enumerate(masses)):
+            return
+        order = sorted(range(len(masses)), key=masses.__getitem__, reverse=True)
+        projections = [s["positions"] @ normal for s in scene.solids]
+        gaps = [projections[0].min()] + [b.min() - a.max() for a, b in pairwise(projections)]
+        centres = [s["positions"].mean(0) for s in scene.solids]
+        height = 0.0
+        for slot, i in enumerate(order):
+            shift = centres[slot] - centres[i]
+            shift += normal * (height + gaps[slot] - projections[i].min() - shift @ normal)
+            scene.solids[i]["positions"] += shift
+            height += gaps[slot] + np.ptp(projections[i])
+        scene.solids = [scene.solids[i] for i in order]
+        scene.info["solids"] = [scene.info["solids"][i] for i in order]
+        scene.info["stack_order"] = order
+
+    def _load_screen(self, scene):
+        """Draw E conditional on a bound on self weight, overburden and available impact energy.
+
+        Solids are placed bottom first. Charge all upper masses to each lower body, even if they
+        later miss. Volume / longest dimension is an area proxy, not a local contact stress.
+        """
+        mass_above = impact = 0.0
+        floor = scene.info.get("support_y")
+        if scene.info.get("cloth") == "over":
+            # 1 kg/m^2 is the maximum cloth density in the v3 recipe.
+            for rest, faces, x, velocity in zip(scene.rest, scene.faces, scene.positions, scene.velocity, strict=True):
+                a, b, c = rest[faces].transpose(1, 0, 2)
+                mass = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum()
+                mass_above += mass
+                travel = max(0.0, float(x[:, 1].min()) - floor)
+                impact += mass * (float(np.square(velocity[0]).sum()) + 2 * scene.gravity * travel)
+        for solid, info in reversed(list(zip(scene.solids, scene.info["solids"], strict=True))):
+            material = solid["material"]
+            volume = self._volume(solid)
+            size = float(np.ptp(solid["rest"], axis=0).max())
+            mass = volume * material["density"]
+            if floor is not None:
+                travel = max(0.0, float(solid["positions"][:, 1].min()) - floor)
+                speed2 = float(np.square(solid["velocity"][0]).sum()) + 2 * scene.gravity * travel
+                impact += mass * speed2
+            stress = (mass + mass_above) * scene.gravity * size / volume
+            unit = material["density"] * info["mean_edge"] ** 2 / scene.dt ** 2
+            low, high = self.config.unit_test_tet_stiffness_range
+            old_low = max(low, scene.gravity * size * material["density"] / (0.3 * unit))
+            low = max(low, stress / (0.1 * unit), impact / (0.1 * volume * unit))
+            if low > high:
+                return False
+            # Reuse the original quantile, so raising the lower bound never softens a sample.
+            fraction = 1.0
+            if old_low < high:
+                fraction = np.clip(math.log(info["S"] / old_low) / math.log(high / old_low), 0, 1)
+            number = float(low * (high / low) ** fraction)
+            modulus = number * unit
+            lo, hi = self.config.unit_test_tet_damping_time_range
+            cap = self.config.unit_test_tet_damped_number_max
+            if cap is not None:
+                hi = max(lo, min(hi, cap * scene.dt / number))
+            divisor = 4 * (1 + material["poisson_ratio"])
+            time = material["damping"] * divisor / material["young_modulus"]
+            damping = min(hi, max(lo, time)) * modulus / divisor
+            material.update(young_modulus=modulus, damping=damping)
+            info.update(material, S=number, mass_above=float(mass_above), gravity_load=float(stress / modulus),
+                        impact_load=float(impact / (volume * modulus)))
+            mass_above += mass
+        return True
+
     def _add_solid(self, scene, vertices, tets, name, positions, velocity):
         size = float((vertices.max(0) - vertices.min(0)).max())
         material, number = self._tet_material(scene, vertices, tets, size)
@@ -493,12 +577,17 @@ class UnitTestDataset:
             positions = centre + local @ rows
             placed.append(positions)
             self._add_solid(scene, vertices, tets, name, positions, velocity)
+        if self.config.soma_root is not None and count > 1:
+            self._balance_stack(scene, normal)
+            placed = [solid["positions"] for solid in scene.solids]
         if not under and rng.uniform() < 0.35:                           # a cloth piece falls over the solids
             piece = self._pieces(rng, 1, size=rng.uniform(0.2, 0.6))[0]
             height = level + P.log_uniform(rng, 0.003, 0.1)
             cloth.append((piece, _place([piece], rows, centre, [height], spins=[rng.uniform(0, 2 * math.pi)],
                                         shifts=[rng.uniform(-0.05, 0.05, 2)])[0], velocity))
             level = height
+        if self.config.soma_root is not None:
+            scene.info["support_y"] = float(top[1])
         everything = np.concatenate(placed + [c[1] for c in cloth])
         if everything[:, 1].min() < 0.5 * scene.radius:
             return False
@@ -589,6 +678,8 @@ class UnitTestDataset:
             ends = [np.array([0.5 * np.ptp(local[:, 0]) * side, 0, 0]) for side in (1, -1)]
             anchors = [(end @ rows, -end[:2] / np.linalg.norm(end[:2])) for end in ends]
             press = scene.radius * rng.uniform(0.5, 2.0)                 # how far the jaws press into the contact barrier
+            if self.config.soma_root is not None:
+                press = scene.radius * rng.uniform(0.1, 0.4)
             half_gap = 0.5 * np.ptp(local[:, 2]) + scene.radius - press
             width_range = (np.ptp(local[:, 1]), 1.3 * np.ptp(local[:, 1]))
         else:
@@ -608,6 +699,8 @@ class UnitTestDataset:
                 anchor = piece.boundary[int(np.argmax(flat[piece.boundary] @ direction))]
                 anchors.append((positions[anchor], -placed[anchor, :2] / max(np.linalg.norm(placed[anchor, :2]), 1e-9)))
             half_gap = 0.5 * scene.radius * rng.uniform(-1.0, 1.5)        # below one radius the jaws squeeze
+            if self.config.soma_root is not None:
+                half_gap = scene.radius * rng.uniform(0.65, 0.95)
             width_range = (0.02, 0.6 * np.abs(flat).max() * 2)
         mode = "shake" if count != 2 else ("stretch", "compress", "twist", "shear", "shake")[int(rng.choice(5, p=mode_weights))]
         # Holders: plates, rods, or one gripper asset for all clamps of the scene.

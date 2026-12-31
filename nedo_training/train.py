@@ -13,7 +13,7 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.yaml"))
+    parser.add_argument("--config", type=Path, default=Path(__file__).parent / "configs" / "deformable_v3.yaml")
     parser.add_argument("--output", type=Path, default=Path("runs/train"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--steps", type=int, help="Override the total optimizer updates for a smoke run")
@@ -32,6 +32,8 @@ def main():
     from leco._src.training.runner import train
 
     config = load_config(args.config)
+    if not args.resume and config.data.soma_root is None and config.data.unit_test_probability < 1:
+        parser.error("New garment training uses SOMA v3. Use configs/deformable_v3.yaml or resume a legacy run.")
     if not args.world_plan:
         return train(config, args.output, resume=args.resume, steps=args.steps)
 

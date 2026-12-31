@@ -42,8 +42,11 @@ class DataConfig:
     unit_test_tet_damped_number_max: float | None = None
     # Folder with grippers.py and the gripper assets (*.npz). Without it the clamps are plates and rods.
     gripper_root: str | None = None
+    soma_root: str | None = None
 
     def __post_init__(self):
+        if self.soma_root is not None and (self.tet_root or self.gripper_root or self.ccraft_garments):
+            raise ValueError("SOMA v3 cannot mix in legacy meshes or garments")
         if self.split not in {"all", "train", "validation", "test"}:
             raise ValueError("split must be all, train, validation, or test")
         if not 0 <= self.unit_test_probability <= 1:
@@ -190,6 +193,7 @@ class TrainConfig:
     environment_slots: int = 256
     sequence_mean_samples: int = 128
     timestep_subdivisions: list[int] = field(default_factory=lambda: [10])
+    timestep_range: list[float] | None = None
     unique_timestep_horizons: list[int] = field(default_factory=list)
     iteration_budgets: list[int] | None = None
     static_body_probability: float = 0.0
@@ -266,6 +270,12 @@ class TrainConfig:
                 or any(type(n) is not int or n < 1 for n in self.timestep_subdivisions)
                 or len(set(self.timestep_subdivisions)) != len(self.timestep_subdivisions)):
             raise ValueError("timestep subdivisions must be unique positive integers")
+        if self.timestep_range is not None:
+            bounds = self.timestep_range
+            if len(bounds) != 2 or not 0 < bounds[0] < bounds[1] < math.inf:
+                raise ValueError("timestep_range needs two increasing positive finite bounds in seconds")
+            if self.unique_timestep_horizons or (self.static_body_slots and self.static_body_unique_timesteps):
+                raise ValueError("discrete timestep uniqueness is incompatible with a continuous timestep range")
         if self.iteration_budgets is not None and (
                 not self.iteration_budgets
                 or any(type(n) is not int or n < 1 for n in self.iteration_budgets)
@@ -381,6 +391,8 @@ class Config:
     train: TrainConfig = field(default_factory=TrainConfig)
 
     def __post_init__(self):
+        if self.train.timestep_range and self.data.soma_root is None and self.data.unit_test_probability < 1:
+            raise ValueError("Continuous garment timesteps require SOMA v3")
         if self.network.gravity_axis is not None and self.network.gravity_axis != self.physics.gravity_axis:
             raise ValueError("network.gravity_axis must equal physics.gravity_axis")
 
@@ -415,7 +427,7 @@ def load_config(path: str | Path) -> Config:
     values = {name: cls(**raw.get(name, {})) for name, cls in sections.items()}
     paths = {}
     for name in ("vto_root", "cloth_transformer_root", "smpl_model", "hood_root", "ccraft_root", "motion_root",
-                 "tet_root", "gripper_root"):
+                 "tet_root", "gripper_root", "soma_root"):
         value = getattr(values["data"], name)
         if value is not None:
             paths[name] = str(_data_path(path.parent, value))

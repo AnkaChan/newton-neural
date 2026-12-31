@@ -17,9 +17,9 @@ apply to the deformable trainer.
 
 - `train.py` — training entry point. Trains the optimizer with gradients of the
   physical objective.
-- `prepare_data.py` — builds garment assets and motion-only caches for training.
+- `prepare_data.py` — installs and verifies the private SOMA v3 cache.
 - `infer.py` — runs a trained checkpoint on a sequence.
-- `leco/` — the Python package the three scripts import (`_src`: config, data,
+- `leco/` — the Python package the trainer and inference script import (`_src`: config, data,
   geometry, `nn`, `sim`, `solver`, `training`). The perf/fused-kernel experiments
   (`tensorcore_probe`) are left out; the training path does not use them.
 - `configs/` — training configs. Each is one recipe (network switches, material
@@ -31,14 +31,11 @@ apply to the deformable trainer.
 
 ## Run
 
-```bash
-pip install -e .            # installs the `leco` package and its dependencies
-python prepare_data.py ...  # prepare the garment and motion caches first
-python train.py --config configs/local_iso_500k.yaml --output runs/train/local_iso_500k
-```
-
-Training needs garment and motion data prepared by `prepare_data.py`; the data is
-not in this repository.
+From the repository root, stage the [SOMA v3 cache](tools/soma/README.md) with
+`uv run nedo_training/prepare_data.py`. Use the same `NEDO_DATASETS` parent for
+[training](README.md#train). The default [configuration](configs/deformable_v3.yaml)
+uses no external tet meshes, grippers or legacy garment assets.
+Use the [fixed v2 scenes](data_review/README.md) for checkpoint validation.
 
 ## Note
 

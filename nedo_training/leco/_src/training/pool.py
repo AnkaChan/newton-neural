@@ -1,3 +1,5 @@
+"""Schedule deformable episodes and advance the solver state owned by each training slot."""
+
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 import math
 from contextlib import contextmanager
@@ -5,13 +7,13 @@ from contextlib import contextmanager
 import torch
 
 from ..data.sequence import Sequence
-from ..data.mixed import MixedDataset
 from ..sim.builder import ModelBuilder
 from ..sim.control import Control
 from ..sim.model import Material, TetMaterial
 from ..sim.contacts import CollisionInfo
 from ..sim.state import CollisionSnapshot, History, State
 from ..solver.solver_learned import SolverLearned
+from .data_manager import make_data_manager
 from .schedule import horizons
 from .batch import prepare_batch
 
@@ -116,7 +118,7 @@ class EpisodePool:
     def __init__(self, config, network, device, generator, *, saved=None, step=0):
         self.config, self.network, self.device = config, network, device
         self.generator = generator
-        self.dataset = MixedDataset(config.data, config.seed, config.physics)
+        self.data_manager = make_data_manager(config.data, config.seed, config.physics, saved=saved)
         self.episodes = []
         self.resets = 0
         self._builder_cache = {}
@@ -127,7 +129,6 @@ class EpisodePool:
                 self.episodes.append(self.new_episode(step))
         else:
             self.resets = saved["resets"]
-            self.dataset.queue = list(saved["motion_queue"])
             for record in saved["episodes"]:
                 sequence = Sequence(**record["sequence"])
                 state = dict(record["state"])
@@ -148,6 +149,14 @@ class EpisodePool:
 
         self._defer_preparation = False
         self._prepare_pending()
+
+    @property
+    def dataset(self):
+        return self.data_manager.dataset
+
+    @property
+    def quality(self):
+        return self.data_manager.quality
 
     def _prepare_pending(self):
         prepare_batch(self._pending)
@@ -193,21 +202,26 @@ class EpisodePool:
         solver_config = self.config.solver if iterations is None else replace(self.config.solver, iterations=iterations)
         solver = SolverLearned(model, self.network, sequence.body_faces.to(self.device),
                                config=solver_config)
-        if state is None:
+        fresh = state is None
+        if fresh:
             state = State(sequence.initial_positions.to(self.device), sequence.initial_velocity.to(self.device))
         control = control_at(sequence, state.frame, self.device)
         episode = Episode(sequence, solver, state, control, cloth_contact)
+        if fresh:
+            self.data_manager.check_start(episode)
         if state.candidate is None:
             self._prepare(episode)
         else:
             # Body geometry is derived from the saved frame, even mid-iteration.
-            state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current)
+            state.body_contact = (solver.body_query.query(state.positions, control.body_next, control.body_current)
+                                  if solver.body_query is not None else None)
         return episode
 
     def new_episode(self, step, replacing=None):
         config = self.config.train
         static_slot = (replacing.sequence.metadata.get("static_slot", False) if replacing is not None
                        else len(self.episodes) < config.static_body_slots)
+        duration = None
         if static_slot:
             duration = config.static_body_durations[int(torch.randint(len(config.static_body_durations), (), generator=self.generator))]
             horizon = 1
@@ -235,9 +249,20 @@ class EpisodePool:
                     continue
                 used.add(sequence.dt)
             subdivisions = [n for n in subdivisions if 1 / (30 * n) not in used]
-        index = int(torch.randint(len(subdivisions), (), generator=self.generator)) if len(subdivisions) > 1 else 0
-        factor = subdivisions[index]
-        sequence = self.dataset.sample(self.generator, steps=horizon, dt=1 / (30 * factor))
+        if config.timestep_range is None:
+            index = int(torch.randint(len(subdivisions), (), generator=self.generator)) if len(subdivisions) > 1 else 0
+            dt = 1 / (30 * subdivisions[index])
+        else:
+            low, high = config.timestep_range
+            dt = low + (high - low) * float(torch.rand((), generator=self.generator))
+
+        def build(sequence):
+            return self._sample_episode(sequence, static_slot, duration)
+
+        return self.data_manager.sample_episode(self.generator, horizon, dt, build)
+
+    def _sample_episode(self, sequence, static_slot, duration):
+        config = self.config.train
         sequence = augment(sequence, config, self.generator, self.config.physics.gravity_axis)
         random_static = (not static_slot and config.static_body_probability
                          and float(torch.rand((), generator=self.generator)) < config.static_body_probability)
@@ -289,6 +314,14 @@ class EpisodePool:
         self.episodes[index] = self.new_episode(step, self.episodes[index])
         self.resets += 1
 
+    def screen_completed(self, completed, *, selected_count=None):
+        return self.data_manager.screen_completed(
+            self.episodes,
+            completed,
+            selected_count=len(completed) if selected_count is None else selected_count,
+            max_edge_ratio=self.config.train.max_edge_ratio,
+        )
+
     @torch.no_grad()
     def accept_many(self, completed, step):
         ready, groups = [], {}
@@ -305,11 +338,10 @@ class EpisodePool:
             positions = torch.stack([self.episodes[i].state.candidate for i in indices])
             previous = torch.stack([self.episodes[i].state.positions for i in indices])
             # The edges of all elements: with tets, every tet edge and no boundary edge twice.
-            ratios = model.edge_ratios(positions)
-            failed = ((ratios > self.config.train.max_edge_ratio).float().mean(-1)
-                      > self.config.train.max_bad_edge_fraction)
-            checks.append(failed)
-            checked_indices.extend(indices)
+            failed = self.data_manager.failed_after_step(model, positions, self.config.train)
+            if failed is not None:
+                checks.append(failed)
+                checked_indices.extend(indices)
             timesteps = torch.stack([self.episodes[i].solver.timestep for i in indices])[:, None, None]
             velocities.update(zip(indices, (positions - previous) / timesteps))
         if checks:
@@ -317,7 +349,7 @@ class EpisodePool:
         for index in ready:
             episode = self.episodes[index]
             state = episode.state
-            if bad[index]:
+            if bad.get(index, False):
                 self.reset(index, step)
                 continue
             state.positions, state.velocity = state.candidate, velocities[index]
@@ -331,4 +363,8 @@ class EpisodePool:
                 self._prepare(episode)
 
     def checkpoint(self):
-        return dict(resets=self.resets, motion_queue=list(self.dataset.queue), episodes=[episode.checkpoint() for episode in self.episodes])
+        return {
+            "resets": self.resets,
+            **self.data_manager.checkpoint(),
+            "episodes": [episode.checkpoint() for episode in self.episodes],
+        }

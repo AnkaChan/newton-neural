@@ -140,7 +140,7 @@ From this repository root, run the deformable entry point through torchrun with 
 
 ```bash
 uv run --no-project -- "$TRAINER_PYTHON" -m torch.distributed.run --standalone --nproc_per_node=2 \
-  nedo_training/train.py --config nedo_training/configs/deformable_v2.yaml \
+  nedo_training/train.py --config nedo_training/configs/deformable_v3.yaml \
   --world-plan "$PLACEMENT/examples/deformable.json" --output NEW_OUTPUT --steps 4
 ```
 

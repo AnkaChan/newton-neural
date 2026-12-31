@@ -47,3 +47,4 @@ MUJOCO_LOG.TXT
 *.npy
 *.npz
 /data/
+/datasets/nedo-soma-v3*/

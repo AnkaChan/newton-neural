@@ -3,6 +3,7 @@
 import torch
 
 from .garments import GarmentDataset
+from .soma import SomaDataset
 from .unit_tests import UnitTestDataset
 
 
@@ -14,7 +15,11 @@ class MixedDataset:
 
     def __init__(self, config, seed, physics):
         self.share = config.unit_test_probability
-        self.garments = GarmentDataset(config, seed) if self.share < 1 else None
+        self.garments = None
+        if self.share < 1:
+            self.garments = (
+                SomaDataset(config, seed, physics) if config.soma_root is not None else GarmentDataset(config, seed)
+            )
         self.unit_tests = UnitTestDataset(config, seed, physics) if self.share > 0 else None
 
     def __len__(self):
@@ -34,8 +39,13 @@ class MixedDataset:
         if self.garments is not None:
             self.garments.queue = value
 
+    def choose_source(self, generator):
+        """Choose once per episode, including when a source requires retries."""
+        if self.garments is None or (
+            self.unit_tests is not None and float(torch.rand((), generator=generator)) < self.share
+        ):
+            return self.unit_tests
+        return self.garments
+
     def sample(self, generator, *, steps, dt):
-        if self.garments is None or (self.unit_tests is not None
-                                     and float(torch.rand((), generator=generator)) < self.share):
-            return self.unit_tests.sample(generator, steps=steps, dt=dt)
-        return self.garments.sample(generator, steps=steps, dt=dt)
+        return self.choose_source(generator).sample(generator, steps=steps, dt=dt)

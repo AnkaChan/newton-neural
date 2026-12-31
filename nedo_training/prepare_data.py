@@ -1,90 +1,113 @@
-"""Prepare garment assets and motion-only caches for training."""
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["numpy>=2.0"]
+# ///
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Install the frozen SOMA v3 cache without the offline body generator or a GPU."""
 
 import argparse
+import hashlib
 import json
-import math
+import os
+import shutil
+import tempfile
+import urllib.request
+import zipfile
 from pathlib import Path
-import pickle
 
 import numpy as np
-import torch
 
-from leco._src.config import load_config
-
-
-def save_garment(raw, target, *, ccraft=False):
-    if ccraft:
-        if raw.get("gender") not in {"female", "male"} or raw.get("model_type", "smpl") != "smpl":
-            raise ValueError("training garments must use male or female SMPL skinning")
-        if np.asarray(raw.get("button_edges", [])).size:
-            raise ValueError("button constraints are not supported")
-    asset = {key: torch.as_tensor(np.asarray(raw[key]).copy()) for key in ("rest_pos", "faces", "node_type")}
-    asset["rest_pos"], asset["faces"] = asset["rest_pos"].float(), asset["faces"].long()
-    asset["gender"] = str(raw.get("gender", "female"))
-    asset["lbs"] = {key: torch.as_tensor(np.asarray(raw["lbs"][key]).copy()).float()
-                    for key in ("v", "shapedirs", "posedirs", "lbs_weights")}
-    if ccraft:
-        from leco._src.sim.builder import ModelBuilder
-        ModelBuilder(asset["rest_pos"], asset["faces"]).build()
-        n = len(asset["rest_pos"])
-        shapes = {"v": (n, 3), "shapedirs": (n, 3, 10), "posedirs": (207, 3 * n), "lbs_weights": (n, 24)}
-        for key, shape in shapes.items():
-            if asset["lbs"][key].shape != shape or not torch.isfinite(asset["lbs"][key]).all():
-                raise ValueError(f"invalid garment skinning array: {key}")
-    torch.save(asset, target)
-    print(f"Prepared {target.stem}: {len(asset['rest_pos'])} vertices", flush=True)
+ARCHIVE = "/storage/nedo-deformable/soma-v3-e19fbb837bdc/nedo-soma-v3.zip"
+ARCHIVE_SHA256 = "58b1c915da6428a90eb393f17f995d9525e62ed54ef4a4f5d05f3cb66c50bccc"
+MANIFEST_SHA256 = "e19fbb837bdc0e228b79c8c98f60e877b035c6f131ab99d68bd2de7691a15009"
 
 
-def prepare_garments(config):
-    data = config.data
-    output = Path(data.hood_root) / "leco_garments"
-    output.mkdir(exist_ok=True)
-    with (Path(data.hood_root) / "aux_data/garments_dict.pkl").open("rb") as handle:
-        garments = pickle.load(handle)
-    for name in data.garments:
-        save_garment(garments[name], output / f"{name}.pt")
-    output = Path(data.ccraft_root) / "leco_garments"
-    if data.ccraft_garments:
-        output.mkdir(exist_ok=True)
-    for name in data.ccraft_garments:
-        source = Path(data.ccraft_root) / "aux_data/garment_dicts/smpl" / f"{name}.pkl"
-        convert = not source.exists()
-        if convert:
-            source = Path(data.ccraft_root) / "aux_data/garment_dicts/smplx" / f"{name}.pkl"
-        with source.open("rb") as handle:
-            raw = pickle.load(handle, encoding="latin1")
-        if convert:
-            from leco._src.data.garment_transfer import transfer_smplx
-            raw = transfer_smplx(raw, Path(data.ccraft_root) / "aux_data/body_models/canonical_meshes",
-                                 data.smpl_model, config.physics.body_contact_radius)
-        save_garment(raw, output / f"{name}.pt", ccraft=True)
+def check_digest(stream, expected, name):
+    if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+        raise ValueError(f"SHA-256 mismatch for {name}")
 
 
-def prepare_motions(config):
-    data = config.data
-    output = Path(data.motion_root)
-    output.mkdir(exist_ok=True)
-    paths = sorted((Path(data.vto_root) / "simulations").glob("dress_shape01_*.pkl"))
-    for path in paths:
-        with path.open("rb") as handle:
-            raw = pickle.load(handle, encoding="latin1")
-        if not math.isclose(float(raw["conf"]["frame_time"]), 1 / 30, rel_tol=1e-7):
-            raise ValueError(f"{path}: expected 30 Hz source motion")
-        np.savez_compressed(output / (path.stem + ".npz"),
-                            pose=np.asarray(raw["pose"], dtype=np.float32),
-                            translation=np.asarray(raw["translation"], dtype=np.float32),
-                            timestep=1 / 30, source_path=str(path))
-    (output / "manifest.json").write_text(json.dumps({"motions": len(paths), "source": str(Path(data.vto_root)),
-                                                     "shape": "shape01", "timestep": 1 / 30}, indent=2))
-    print(f"Prepared {len(paths)} motion-only sequences", flush=True)
+def verify(cache):
+    """Check all assets against a pinned manifest, including on repeated installation."""
+    manifest = cache / "manifest.json"
+    with manifest.open("rb") as stream:
+        check_digest(stream, MANIFEST_SHA256, manifest.name)
+    files = json.loads(manifest.read_bytes())["files"]
+    for name, digest in files.items():
+        with (cache / name).open("rb") as stream:
+            check_digest(stream, digest, name)
+    return len(files) + 1
 
 
-def prepare(config):
-    prepare_garments(config)
-    prepare_motions(config)
+def decode_window(data):
+    """Reverse integer differences of float32 bit patterns without rounding."""
+    # The archive keeps the original NPY header, then 12 byte planes for each XYZ triple.
+    planes = np.frombuffer(data, dtype=np.uint8, offset=128).reshape(12, 27, 18056)
+    delta = np.ascontiguousarray(planes.transpose(1, 2, 0)).view("<u4")
+    return data[:128] + np.cumsum(delta, axis=0, dtype="<u4").astype("<u4", copy=False).tobytes()
+
+
+def unpack(archive, folder):
+    with archive.open("rb") as stream:
+        check_digest(stream, ARCHIVE_SHA256, "SOMA archive")
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as bundle:
+            manifest = bundle.read("manifest.json")
+            if hashlib.sha256(manifest).hexdigest() != MANIFEST_SHA256:
+                raise ValueError("Unexpected SOMA manifest")
+            (folder / "manifest.json").write_bytes(manifest)
+            for name in json.loads(manifest)["files"]:
+                if Path(name).name != name or name in (".", ".."):
+                    raise ValueError("Invalid asset name")
+                if name.startswith("clip_"):
+                    data = decode_window(bundle.read(name + ".delta"))
+                else:
+                    data = bundle.read(name)
+                (folder / name).write_bytes(data)
+
+
+def install(source, parent):
+    """Stage on the destination filesystem. Preserve existing caches even if verification fails."""
+    cache = parent / "nedo-soma-v3"
+    if cache.exists():
+        return cache, verify(cache)
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix="nedo-soma-v3-") as work:
+        staging = Path(work) / "dataset"
+        staging.mkdir()
+        archive = Path(work) / "cache.zip"
+        if source.startswith("https://"):
+            with urllib.request.urlopen(source, timeout=120) as remote, archive.open("xb") as local:
+                shutil.copyfileobj(remote, local, length=8 * 1024**2)
+        else:
+            path = Path(source).expanduser()
+            if not path.is_file():
+                raise FileNotFoundError("SOMA archive unavailable. Mount /storage or pass --source PATH or HTTPS_URL.")
+            # Spool the mounted archive once. Range reads from an object-store mount are expensive.
+            shutil.copyfile(path, archive)
+        unpack(archive, staging)
+        count = verify(staging)
+        staging.rename(cache)
+    return cache, count
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", default=os.environ.get("NEDO_SOMA_ARCHIVE", ARCHIVE), help="Path or HTTPS URL")
+    parser.add_argument(
+        "--datasets",
+        type=Path,
+        default=os.environ.get("NEDO_DATASETS") or Path(__file__).resolve().parents[1] / "datasets",
+    )
+    args = parser.parse_args()
+    try:
+        path, count = install(args.source, args.datasets.expanduser().resolve())
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        parser.exit(1, f"Could not install SOMA v3. {exc}\n")
+    print(f"Verified {count} files in {path}")  # noqa: T201
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.yaml"))
-    prepare(load_config(parser.parse_args().config))
+    main()

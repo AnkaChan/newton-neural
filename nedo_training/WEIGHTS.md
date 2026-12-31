@@ -46,12 +46,14 @@ the local frame of the vertex. It reads the scalar as it is.
 The training keeps the history and the step scale from one physical step to the
 next. `NeDODeformable` does the same by default (`history_at_step_start="carry"`).
 
-## Reproduce
+## Reproduce the historical training run
+
+Use the [pre-migration revision](https://github.com/AnkaChan/newton-neural/tree/8b77d2d6987f835a7e7ab9581e6f21c6b1111878/nedo_training) for these commands. The current trainer uses SOMA v3 for new garment runs.
 
 ```bash
 pip install -e .
 # Prepare the garment and motion caches first (data is external, not in this repo):
-python prepare_data.py ...
+python prepare_data.py --config configs/grad_h3_logmag.yaml
 # Train the design for 500,000 steps:
 python train.py --config configs/grad_h3_logmag.yaml --output runs/train/grad_h3_logmag
 # Continue to 1,000,000 steps with the longer learning-rate schedule:

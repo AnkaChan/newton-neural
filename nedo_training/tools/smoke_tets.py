@@ -23,6 +23,7 @@ from leco._src.data.sequence import Sequence
 from leco._src.nn.network import LearnedOptimizer
 from leco._src.sim.model import Material
 from leco._src.training.batch import TrainingBatch
+from leco._src.training.data_manager import DataManager
 from leco._src.training.pool import EpisodePool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +88,7 @@ def scene(name, *, cloth, tets, steps=40, dt=1 / 300, gap=0.0015, drop=0.02, tet
 def scene_pool(config, network, device):
     """An EpisodePool for build_episode and accept_many only: it has no garment dataset and cannot reset."""
     pool = EpisodePool.__new__(EpisodePool)
+    pool.data_manager = DataManager(None)
     pool.config, pool.network, pool.device = config, network, device
     pool.episodes, pool.resets, pool._builder_cache, pool._pending, pool._defer_preparation = [], 0, {}, [], False
     return pool

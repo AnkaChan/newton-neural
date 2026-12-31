@@ -8,60 +8,35 @@ with CUDA. Run the commands below from the repository root.
 Each process uses one GPU. Select it with `CUDA_VISIBLE_DEVICES=0` or
 `CUDA_VISIBLE_DEVICES=1`; it appears as `cuda:0` inside the process.
 
-## Setup
+## Prepare deformable data
+
+From the repository root, install the [SOMA v3 cache](tools/soma/README.md) once on the machine that stages the training inputs.
 
 ```bash
-conda env create -f environment.yml
-conda activate leco
-python -m pip install -e . --no-deps
+uv run nedo_training/prepare_data.py
 ```
 
-## Prepare data
-
-Set the dataset paths in `config.yaml`, then prepare the training assets once:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python prepare_data.py --config config.yaml
-```
-
-The default configuration expects HOOD, ContourCraft, VTO and SMPL assets under
-`../datasets/`. Paths in YAML files are relative to the file containing them.
-If the environment variable `NEDO_DATASETS` is set, a data path of the form
-`<prefix>/datasets/<name>` is read as `$NEDO_DATASETS/<name>` instead, so one
-config works on machines that keep the data sets elsewhere.
-
-`configs/deformable_v2.yaml` is the recipe of the deformable data set v2: the
-garment-on-body data plus random deformable unit tests (cloth pieces and tet
-solids with colliders, clamps, pushers and grippers). It also needs the tet
-meshes in `datasets/gaia-tet-meshes` (`*.npz` with `vertices` and `tets`);
-without them the solids are random blocks only.
+The installer reads the versioned private archive on `/storage`. Without that mount, supply an authorized copy via `--source PATH` or `NEDO_SOMA_ARCHIVE`. Use `NEDO_DATASETS` to change the parent of `nedo-soma-v3` for both installation and training. It defaults to `datasets` at the repository root. Allow 2.6 GB for installation and 1.56 GB afterwards. A repeated installation checks the existing files.
 
 ## Train
 
+Stage the installed directory under `$NEDO_DATASETS/nedo-soma-v3` on each training worker. The workers do not need access to the private mount. Run these commands in the training job.
+
 ```bash
-CUDA_VISIBLE_DEVICES=0 python train.py --config config.yaml --output runs/train
+uv run --project nedo_training python nedo_training/train.py --output runs/train
+uv run --project nedo_training python nedo_training/train.py --resume runs/train/checkpoint.pt --output runs/train
 ```
 
-Resume with the same configuration:
+The [default recipe](configs/deformable_v3.yaml) keeps the branch network and solver. It samples SOMA garments and procedural unit scenes with equal probability. It runs one million updates with timesteps sampled uniformly from 1.67 to 6.67 ms. The [placement guide](nedo_placement/README.md) covers multi-GPU jobs.
+
+New garment runs require SOMA. The legacy recipe stays available for [fixed v2 validation](data_review/README.md) and resuming old checkpoints with their original `--config`. If you already have the legacy input assets, use `uv run --project nedo_training python nedo_training/prepare_v2.py` to prepare those caches separately. The v3 installer never touches them.
+
+## Infer on a legacy sequence
+
+From the training directory, use the configuration matching the checkpoint.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python train.py --config config.yaml \
-  --resume runs/train/checkpoint.pt --output runs/train
-```
-
-To fine-tune, set `train.initial_checkpoint` to the input weights and adjust the
-learning-rate schedule. Each save writes `checkpoint.pt`
-for resuming and `weights_XXXXXX.pt` for inference.
-
-The mean-aggregation GNN uses 10 node channels: current gradient, previous
-gradient, previous actual update, and pin flag. It retains separate x/y/z step
-scales. Training, material, timestep, contact, and solver settings live in
-`config.yaml`.
-
-## Infer
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python infer.py --config config.yaml \
+CUDA_VISIBLE_DEVICES=0 python infer.py --config configs/deformable_v2.yaml \
   --checkpoint runs/train/weights_500000.pt \
   --sequence ../datasets/vto-dataset/dress/simulations/dress_shape01_01_01.pkl \
   --steps 300 --output runs/vto.npz

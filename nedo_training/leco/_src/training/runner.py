@@ -53,6 +53,9 @@ def train(config, output, *, resume=None, steps=None, placement=None):
         if checkpoint.get("placement") != expected:
             raise ValueError("Resume requires the original rank and world layout")
         old, new = dict(checkpoint["config"]), config.to_dict()
+        # Legacy checkpoints predate the optional SOMA fields.
+        old["data"].setdefault("soma_root", None)
+        old["train"].setdefault("timestep_range", None)
         for values in (old, new):
             values.pop("device", None)
             values["train"] = {
@@ -122,6 +125,7 @@ def train(config, output, *, resume=None, steps=None, placement=None):
             body_stiffness=config.physics.body_contact_stiffness * scale,
             cloth_stiffness=config.physics.cloth_contact_stiffness * scale,
         )
+        completed = pool.screen_completed(completed, selected_count=len(selected))
         with pool.batch_preparation():
             accepted = {index for index, _ in completed}
             for index in selected:
@@ -162,6 +166,8 @@ def train(config, output, *, resume=None, steps=None, placement=None):
                 "resets": pool.resets,
                 "seconds": time.monotonic() - started,
             }
+            if pool.quality:
+                record["data_quality"] = dict(pool.quality)
             if config.train.static_body_probability or config.train.static_body_slots:
                 record["static_samples"] = static_samples
                 record["static"] = [

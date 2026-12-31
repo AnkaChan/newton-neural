@@ -22,7 +22,7 @@ class GarmentDataset:
         self.names = list(self.garments)
         paths = sorted(Path(config.motion_root).glob("*.npz"))
         if not paths:
-            raise FileNotFoundError("motion cache is empty; run prepare_data.py first")
+            raise FileNotFoundError("motion cache is empty; run prepare_v2.py first")
         generator = torch.Generator().manual_seed(seed)
         names = sorted({p.stem.split("_", 2)[-1] for p in paths})
         names = [names[i] for i in torch.randperm(len(names), generator=generator).tolist()]
@@ -37,7 +37,7 @@ class GarmentDataset:
             with np.load(path, allow_pickle=False) as raw:
                 source_dt = float(raw["timestep"])
                 if not math.isclose(source_dt, 1 / 30, rel_tol=1e-7):
-                    raise ValueError("motion cache must contain original 30 Hz poses; run prepare_data.py")
+                    raise ValueError("motion cache must contain original 30 Hz poses; run prepare_v2.py")
                 self.motions.append((torch.from_numpy(raw["pose"].copy()), torch.from_numpy(raw["translation"].copy())))
         self.queue = []
 
