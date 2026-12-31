@@ -49,3 +49,10 @@ DAT (Divide and Truncate) is off by default. Two flags of `rollout_v2.py` turn i
 
 Runs are not bit-reproducible: a rerun can move the count of finished scenes by
 one or two.
+
+For checkpoint comparisons, run `rollout_v2.py --r-rel` with the fixed v2
+recipe and seed 20261213. Use 48 body and 120 unit scenes, 12 slots and
+128 frames. Compare the remaining free gradient as `100 * r_rel` percent on
+matched screened completions. A zero initial norm has no defined ratio.
+Report completion counts, stretch, pin error, speed and sampled triangle
+intersections alongside the residual. Keep the two DAT flags separate.

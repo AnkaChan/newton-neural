@@ -18,16 +18,38 @@ import time
 import numpy as np
 import torch
 
-from common import REVIEW, SHIPPED_WEIGHT, TRAINING, load_training_config, network_state
 from leco._src.config import resolve_device
 from leco._src.nn.network import LearnedOptimizer
 from leco._src.solver.energy import TERM_NAMES, sum_gradients
 from leco._src.training.batch import TrainingBatch
 from leco._src.training.pool import EpisodePool
 from leco._src.training.schedule import contact_scale
-import rigid_dat
-from intersections import count_intersections
-from rollout_health import screen, summarize
+if __package__:
+    from . import rigid_dat
+    from .common import REVIEW, SHIPPED_WEIGHT, TRAINING, load_training_config, network_state
+    from .intersections import count_intersections
+    from .rollout_health import screen, summarize
+else:
+    import rigid_dat
+    from common import REVIEW, SHIPPED_WEIGHT, TRAINING, load_training_config, network_state
+    from intersections import count_intersections
+    from rollout_health import screen, summarize
+
+
+def gradient_norms(gradient, pinned):
+    """Return L2 norms over all free coordinates and over all coordinates, including reactions."""
+    squared = gradient.double().square().sum(dim=-1)
+    return torch.stack((squared.masked_fill(pinned, 0).sum(), squared.sum())).sqrt()
+
+
+def residual_ratios(initial, final):
+    """Keep the two measured norms. A zero denominator has no defined ratio."""
+    result = {}
+    for suffix, (before, after) in zip(("", "_all"), torch.stack((initial, final), dim=1).tolist()):
+        result["grad_l2_initial" + suffix] = before
+        result["grad_l2_final" + suffix] = after
+        result["r_rel" + suffix] = after / before if before else None
+    return result
 
 
 def main():
@@ -43,6 +65,7 @@ def main():
     parser.add_argument("--max-iterations", type=int, default=400000)
     parser.add_argument("--training-step", type=int, default=500000)
     parser.add_argument("--seed", type=int, default=20261213)
+    parser.add_argument("--r-rel", action="store_true", help="record ||grad E(x_K)|| / ||grad E(x_0)|| per frame")
     parser.add_argument("--weights", default=str(SHIPPED_WEIGHT), help="the weight file to evaluate (default: the shipped weight)")
     parser.add_argument("--self-contact-dat", action="store_true",
                         help="DAT for the pairs inside the deformable surface (cloth and solids), all scenes. "
@@ -172,6 +195,15 @@ def main():
             accepted = {index for index, _ in completed}
             for index, result in completed:
                 episode = pool.episodes[index]
+                if args.r_rel and episode.state.iteration == 0:
+                    # iterate returns a proposal. The pool still holds x_0 until accept_many below.
+                    state, solver = episode.state, episode.solver
+                    initial = solver.energy.gradient(
+                        state.candidate.detach().contiguous(), state.inertial, state.positions, state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_k if episode.cloth_contact else 0., body_stiffness=body_k,
+                        external_forces=episode.control.external_forces)
+                    live[index]["initial_norms"] = gradient_norms(initial, solver.model.pinned)
                 if episode.state.iteration + 1 != episode.solver.config.iterations:
                     continue
                 # The last iteration of a physical step: measure the accepted end state.
@@ -180,7 +212,12 @@ def main():
                 values, gradients = solver.energy._evaluate(
                     x, state.inertial, state.positions, state.body_contact, cloth_pairs=state.collision_snapshot.contacts,
                     cloth_stiffness=cloth_k if episode.cloth_contact else 0., body_stiffness=body_k)
-                residual = sum_gradients(gradients).norm(dim=-1)                       # N per vertex
+                gradient = sum_gradients(gradients, episode.control.external_forces)
+                residual = gradient.norm(dim=-1)
+                extra = {}
+                if args.r_rel:
+                    final = gradient_norms(gradient, model.pinned)
+                    extra = residual_ratios(live[index].pop("initial_norms"), final)
                 # In edge lengths: the move that the residual force would give a free vertex in one step.
                 relative = residual * solver.timestep ** 2 / (model.vertex_mass * model.rest_edge_length.mean())
                 force = gradients.norm(dim=-1)
@@ -198,7 +235,7 @@ def main():
                     self_hits, body_hits = count_intersections(x, model.faces, body, episode.sequence.body_faces)
                     hits = {"self_intersections": self_hits, "body_intersections": body_hits}
                 live[index]["meta"]["steps"].append({
-                    **hits,
+                    **hits, **extra,
                     "speed_max": float((x - state.positions).norm(dim=-1).max() / solver.timestep),
                     "pin_error_max": pin_error,
                     "residual_rms": float(residual.square().mean().sqrt()),
