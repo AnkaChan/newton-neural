@@ -52,11 +52,11 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
 
 @wp.kernel
 def _check_capacity(summary: wp.array[wp.int64], vertex_capacity: int, edge_capacity: int,
-                    vertex_rows: int, edge_rows: int, vertex_unbounded: bool, edge_unbounded: bool,
+                    vertex_rows: int, edge_rows: int,
                     safe: wp.array[int], overflow: wp.array[int], status: wp.array[int], condition: wp.array[int]):
     fits = summary[0] <= wp.int64(vertex_capacity) and summary[2] <= wp.int64(edge_capacity)
-    fits = fits and (not vertex_unbounded or summary[1] <= wp.int64(vertex_rows))
-    fits = fits and (not edge_unbounded or summary[3] <= wp.int64(edge_rows))
+    fits = fits and (summary[1] <= wp.int64(vertex_rows))
+    fits = fits and (summary[3] <= wp.int64(edge_rows))
     safe[0] = wp.int32(fits)
     overflow[0] = wp.int32(not fits)
     status[1] = wp.int32(not fits)
@@ -261,7 +261,6 @@ class IterationGraph:
         self.grid.calculate()
         wp.launch(_check_capacity, 1, inputs=[wp.from_torch(self.grid.summary),
             len(self.pairs.vertex_ids), len(self.pairs.first_edge_ids), *self.grid.capacities,
-            self.grid.limits[0] is None, self.grid.limits[1] is None,
             self.safe_wp, self.overflow_wp, self.status_wp, self.condition_wp])
         wp.capture_if(self.safe_wp, self.pack_snapshot)
 

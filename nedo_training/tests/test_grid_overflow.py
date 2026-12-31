@@ -1,0 +1,25 @@
+"""Dense folds must not silently lose contacts when a grid row fills."""
+
+import pytest
+import torch
+from leco._src.geometry.collision import Detector
+from leco._src.sim.builder import ModelBuilder
+from leco._src.sim.model import PhysicsConfig
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dense_layers():
+    tri = torch.tensor([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]], device="cuda")
+    x = torch.cat([tri + i * tri.new_tensor([0.0, 0.0, 0.001]) for i in range(5)])
+    faces = torch.arange(len(x), device="cuda").view(-1, 3)
+    model = ModelBuilder(x, faces).build(config=PhysicsConfig(vertex_contact_buffer_size=1, edge_contact_buffer_size=1))
+    detector = Detector(model, broad_phase="hash_grid")
+    pairs = detector.detect(x, 0.01)
+    assert detector.grid_query is not None
+    expected = {(i, j) for i in range(15) for j in range(5) if i // 3 != j}
+    assert set(zip(pairs.vertex_ids.tolist(), pairs.face_ids.tolist(), strict=True)) == expected
+    assert len(pairs.vertex_ids) == len(expected)
+    ee = list(zip(pairs.first_edge_ids.tolist(), pairs.second_edge_ids.tolist(), strict=True))
+    assert len(ee) == len(set(ee))
+    assert len(ee) > len(model.edges)
+    assert all((j, i) in ee for i, j in ee)

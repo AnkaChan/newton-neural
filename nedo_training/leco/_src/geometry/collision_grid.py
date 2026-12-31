@@ -25,7 +25,6 @@ class GridQuery:
         self.model = detector.model
         self.radius, self.epsilon = radius, epsilon
         self.capacities = capacities
-        self.limits = (self.model.config.vertex_contact_buffer_size, self.model.config.edge_contact_buffer_size)
         self.filters = []
         self.buffers = []
         self.primitives = (self.model.faces, self.model.edges)
@@ -65,7 +64,8 @@ class GridQuery:
                 i == 1 and self.model.config.undirected_edge_contacts,
                 num_warps=2, enable_fp_fusion=False,
             )
-            kept = counts if self.limits[i] is None else counts.clamp_max(self.limits[i])
+            # Keep true counts. Never pack a row until its storage has been checked.
+            kept = counts
             offsets = torch.cat((counts.new_zeros(1), kept.cumsum(0)))
             self.kept.append(kept)
             self.offsets.append(offsets)
@@ -91,9 +91,8 @@ def query_pairs(detector, positions, radius, epsilon):
         detector.grid_key = key
     graph = detector.grid_query
     summary = graph(positions)
-    if any(limit is None and summary[2*i+1] > graph.capacities[i] for i, limit in enumerate(limits)):
-        capacities = tuple(limit or max(graph.capacities[i], 1 << (summary[2*i+1] - 1).bit_length())
-                           for i, limit in enumerate(limits))
+    while any(summary[2*i+1] > graph.capacities[i] for i in range(2)):
+        capacities = tuple(max(graph.capacities[i], 1 << (summary[2*i+1] - 1).bit_length()) for i in range(2))
         graph = detector.grid_query = GridQuery(detector, positions, radius, epsilon, capacities)
         summary = graph(positions)
     outputs = []

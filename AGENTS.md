@@ -60,3 +60,4 @@ with `nedo_training/data_review/rollout_health.py` before comparing them.
 For CUDA history changes, run `nedo_training/tests/test_iteration_graph.py`.
 Assert that the iteration graph ran. Check H=1, 3 and a longer window, moving
 controls, reset and the accepted displacement after constraints.
+Never discard CUDA hash-grid pairs at a row limit. Test dense layers with a deliberately undersized buffer.
