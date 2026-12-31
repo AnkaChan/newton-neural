@@ -15,7 +15,7 @@ from leco._src.solver.solver_learned import SolverLearned
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-def make_pair(window, **options):
+def make_pair(window, iterations=2, **options):
     wp.init()
     torch.manual_seed(17)
     x = torch.tensor([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.0, 0.1], [0.1, 0.0, 0.1]], device="cuda")
@@ -33,7 +33,7 @@ def make_pair(window, **options):
         .eval()
     )
     torch.nn.init.normal_(net.direction_head[-1].weight, std=0.02)
-    config = SolverConfig(iterations=2, **options)
+    config = SolverConfig(iterations=iterations, **options)
     return tuple(SolverLearned(model, net, faces, config=replace(config, cuda_graph=graph)) for graph in (False, True))
 
 
@@ -114,3 +114,71 @@ def test_broadcast_isotropic_scale():
 
     solvers[0].network.register_forward_hook(isotropic)
     compare(solvers, 3)
+
+
+@pytest.mark.parametrize("passes", [1, 2, 4])
+@torch.no_grad()
+def test_one_step_capture(passes):
+    from leco._src.solver.fixed_step import FixedStep  # noqa: PLC0415
+
+    eager, solver = make_pair(
+        3,
+        iterations=4,
+        dat=True,
+        dat_mode="incremental",
+        collision_detection="dynamic",
+        collision_broad_phase="hash_grid",
+    )
+    x = solver.model.rest
+    shift = x.new_tensor([0.0, 0.0001, 0.0])
+    control = Control(x - 100 * shift, x - 99 * shift, x[:1].clone(), torch.zeros_like(x))
+    start = State(x.clone(), torch.zeros_like(x))
+    step = FixedStep(solver, start, control, detections=passes)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step.record()
+    assert step.work.grid is not None
+    for _ in range(2):
+        step.reset(start)
+        reference = State(x.clone(), torch.zeros_like(x))
+        for frame in range(3):
+            control.pin_targets.copy_(x[:1] + (frame + 1) * shift)
+            control.body_current.copy_(x - (100 - frame) * shift)
+            control.body_next.copy_(control.body_current + shift)
+            control.external_forces.fill_((frame + 1) * 1e-5)
+            graph.replay()
+            eager.step(reference, control, compute_energy=False)
+            assert step.frame.item() == frame + 1 and not step.overflow.item()
+            for field in ("positions", "velocity"):
+                torch.testing.assert_close(getattr(step.state, field), getattr(reference, field))
+            for field in ("last_gradient", "last_update", "log_scale", "older"):
+                torch.testing.assert_close(getattr(step.state.history, field), getattr(reference.history, field))
+
+
+@torch.no_grad()
+def test_overflow_does_not_commit():
+    from leco._src.solver.fixed_step import FixedStep  # noqa: PLC0415
+
+    _, solver = make_pair(
+        3, dat=True, dat_mode="incremental", collision_detection="dynamic", collision_broad_phase="hash_grid"
+    )
+    x = solver.model.rest
+    faces = solver.model.faces
+    folded = torch.cat([x, x + x.new_tensor([0.0, 0.001, 0.0])])
+    model = ModelBuilder(folded, torch.cat([faces, faces + len(x)])).build()
+    solver = SolverLearned(model, solver.network, faces[:0], config=solver.config)
+    start = State(folded.clone(), torch.ones_like(folded))
+    control = Control(x[:0], x[:0])
+    step = FixedStep(solver, start, control, pair_capacity=(1, 1))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step.record()
+    graph.replay()
+    graph.replay()
+    assert step.overflow.item() and step.frame.item() == 0
+    assert step.work.pair_counts[0].item() > 1
+    torch.testing.assert_close(step.state.positions, start.positions)
+    torch.testing.assert_close(step.state.velocity, start.velocity)
+    assert torch.count_nonzero(step.state.history.older) == 0
+    step.reset(start)
+    assert not step.overflow.item()

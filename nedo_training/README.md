@@ -71,3 +71,29 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 WARP_CACHE_PATH=/tmp/leco-warp \
 ```
 
 Tests require the datasets above. See [tests](tests/README.md) for details.
+
+### Fixed-schedule CUDA inference experiment
+
+For cloth, use an evaluation network, incremental DAT, dynamic detection
+and the hash grid. Warm up before capture. Keep the solver, inputs and step
+alive. Edit control tensors in place before each replay.
+
+```python
+from leco._src.solver.fixed_step import FixedStep
+
+step = FixedStep(solver, initial, control, detections=1)
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph):
+    step.record()
+graph.replay()
+```
+
+Read positions and velocities from `step.state` and the device frame counter
+from `step.frame`. Check `step.overflow` outside capture. A failed capacity
+check or a pin outside the displacement budget blocks the commit and later
+replays until reset. Increase `pair_capacity=(vt, ee)` or the grid row
+capacities and rebuild for dense scenes. Reduce excessive pin travel.
+Use `step.reset(initial)` to restart. This experiment schedules 1, 2 or 4
+queries per step. Each proposal refreshes the planes while the displacement
+bound stays anchored at the most recent query. The ordinary solver uses
+a separate dynamic refresh policy with predictor retries.

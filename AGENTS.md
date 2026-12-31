@@ -67,3 +67,7 @@ fixed v2 control unchanged. Rigid contact truncation is a separate option.
 For new SOMA v3 training include K=5, 10, 20 and 30. Resume old checkpoints
 with their original recipe. Keep the v2 validation budget distribution fixed.
 Check position error independently of gradient residual at low K.
+For a caller-owned graph, verify that each replay advances one dt with moving
+controls and reuses the accepted state. Check reset and overflow. An overflow
+must leave positions, velocities, history and the frame counter unchanged.
+Keep fixed-schedule and dynamic DAT measurements separate.

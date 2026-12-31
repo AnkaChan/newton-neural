@@ -223,7 +223,7 @@ class IterationGraph:
         self.remaining.sub_(1)
         self.retry.copy_(projection.needs_refresh & (self.remaining > 0) & (self.overflow == 0))
 
-    def iteration(self):
+    def iteration(self, *, fixed=False):
         s, control, solver = self.state, self.control, self.solver
         candidate = solver.constrain(s.candidate, control)
         body = self.body
@@ -266,7 +266,7 @@ class IterationGraph:
         wp.launch(_accept, len(candidate), inputs=[*arrays, self.status_wp, self.condition_wp,
             wp.from_torch(self.no_refresh if self.grid is not None else refresh), solver.refresh_on_budget,
             wp.from_torch(factors), floor])
-        if self.grid is not None:
+        if self.grid is not None and not fixed:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 
     def refresh(self):
