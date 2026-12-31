@@ -26,6 +26,7 @@ from leco._src.training.batch import TrainingBatch
 from leco._src.training.pool import EpisodePool
 from leco._src.training.schedule import contact_scale
 import rigid_dat
+from rollout_health import screen, summarize
 
 
 def main():
@@ -127,6 +128,8 @@ def main():
         meta = item["meta"]
         meta["end"] = "completed" if completed else reason["value"]
         meta["steps_done"] = len(item["cloth"]) - 1
+        meta["legacy_end"] = meta["end"]
+        meta["end"] = screen(meta)
         if meta["id"] >= args.episodes:                                     # only the first scenes drawn count
             return
         if (meta["id"] in keep_ids) if keep_ids is not None else (meta["id"] < args.keep_states):
@@ -181,7 +184,11 @@ def main():
                 body = episode.body if joint else episode.control.body_next
                 contact = solver.body_query.query(x, body, episode.frame_body if joint else episode.control.body_current)
                 ratio = model.edge_ratios(x)
+                pins = episode.control.pin_targets
+                pin_error = float((x[solver.pin_indices] - pins).norm(dim=-1).max()) if solver.has_pins else 0.0
                 live[index]["meta"]["steps"].append({
+                    "speed_max": float((x - state.positions).norm(dim=-1).max() / solver.timestep),
+                    "pin_error_max": pin_error,
                     "residual_rms": float(residual.square().mean().sqrt()),
                     "relative_p50": float(relative.median()), "relative_p95": float(relative.quantile(0.95)),
                     "relative_rms": float(relative.square().mean().sqrt()),
@@ -212,12 +219,13 @@ def main():
     index = {"config": args.config, "weights": args.weights, "network_config": args.network_config,
              "self_contact_dat": args.self_contact_dat, "rigid_deformable_dat": args.rigid_deformable_dat, "unit_share": config.data.unit_test_probability, "iterations": iteration,
              "training_step": step0, "seed": args.seed, "contact_scale": scale, "contact_radius": radius,
-             "episodes": {str(i): saved[i] for i in sorted(saved)}}
+             "health": summarize(saved.values()), "episodes": {str(i): saved[i] for i in sorted(saved)}}
     (out / "index.json").write_text(json.dumps(index, indent=1))
     ends = {}
     for meta in saved.values():
         ends[meta["end"]] = ends.get(meta["end"], 0) + 1
     print(json.dumps({"event": "done", "iterations": iteration, "stored": len(saved), "ends": ends,
+                      "health": index["health"],
                       "seconds": round(time.monotonic() - started, 1)}), flush=True)
 
 

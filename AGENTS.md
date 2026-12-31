@@ -47,3 +47,13 @@ Tests use `unittest` and register one test per device with `add_function_test`.
 ```bash
 uvx --with virtualenv asv run --launch-method spawn HEAD^!
 ```
+
+## Deformable regression checks
+
+Keep the fixed v2 sampling order, seed 20261213, 48 body and 120 unit scenes.
+Report horizon completion and screened completion separately. A single edge
+above 5 times rest length fails the stretch screen even for a single frame.
+Compare free-vertex gradient residuals only on matched screened completions.
+Report peak and p99 stretch, speed and pin error. A low residual does not
+establish position accuracy or collision safety. Recheck archived indices
+with `nedo_training/data_review/rollout_health.py` before comparing them.
