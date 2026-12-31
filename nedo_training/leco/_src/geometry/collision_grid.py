@@ -8,7 +8,7 @@ from .collision_kernels import _QUERY_CACHE_CAPACITY
 from ..sim.contacts import CollisionInfo
 
 
-@torch.compile(fullgraph=True, dynamic=False)
+@torch.compile(fullgraph=True, dynamic=True)
 def grid_keys(positions, primitives, radius):
     points = positions[primitives]
     centers = (points.amin(1) + points.amax(1)) * .5

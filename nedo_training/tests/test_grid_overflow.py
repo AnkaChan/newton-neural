@@ -23,3 +23,16 @@ def test_dense_layers():
     assert len(ee) == len(set(ee))
     assert len(ee) > len(model.edges)
     assert all((j, i) in ee for i, j in ee)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_grid_keys_across_mesh_sizes():
+    from leco._src.geometry.collision_grid import grid_keys  # noqa: PLC0415
+
+    for size in range(10, 21):
+        points = torch.zeros((size + 2, 3), device="cuda")
+        faces = torch.arange(size + 2, device="cuda").unfold(0, 3, 1).contiguous()
+        keys, cell = grid_keys(points, faces, 0.01)
+        assert keys.shape == (size,)
+        assert keys.count_nonzero() == 0
+        assert cell > 0.01
