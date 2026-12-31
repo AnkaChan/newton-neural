@@ -97,3 +97,9 @@ Use `step.reset(initial)` to restart. This experiment schedules 1, 2 or 4
 queries per step. Each proposal refreshes the planes while the displacement
 bound stays anchored at the most recent query. The ordinary solver uses
 a separate dynamic refresh policy with predictor retries.
+
+For the fixed-schedule plane experiment, set `plane_attempts` between 1
+(default) and 8. This cap applies to each proposal. Retries rebuild planes
+from accepted positions with the same target, candidates and detection
+reference. They stop when the largest coordinate change or remaining move
+is at most 1e-8 m. This setting does not change training or dynamic DAT.

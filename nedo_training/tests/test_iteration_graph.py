@@ -211,3 +211,32 @@ def test_initializer_preserves_scale_storage():
         graph.replay()
         torch.testing.assert_close(sentinel, torch.full_like(x, 17.0))
         assert step.state.history.log_scale.min() >= -7.0
+
+
+@torch.no_grad()
+def test_plane_retries_keep_reference():
+    from leco._src.solver.fixed_step import FixedStep  # noqa: PLC0415
+
+    _, base = make_pair(
+        3, dat=True, dat_mode="incremental", collision_detection="dynamic", collision_broad_phase="hash_grid"
+    )
+    torch.nn.init.zeros_(base.network.direction_head[-1].weight)
+    x = base.model.rest
+    faces = base.model.faces
+    folded = torch.cat([x, x + x.new_tensor([0.0, 0.004, 0.0])])
+    model = ModelBuilder(folded, torch.cat([faces, faces + len(x)])).build()
+    velocity = torch.zeros_like(folded)
+    velocity[4:, 1] = -0.006 / model.config.timestep
+    start = State(folded, velocity)
+    gaps = []
+    for attempts in (1, 4):
+        solver = SolverLearned(model, base.network, faces[:0], config=base.config)
+        step = FixedStep(solver, start, Control(x[:0], x[:0]), plane_attempts=attempts)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step.record()
+        graph.replay()
+        assert step.frame.item() == 1
+        torch.testing.assert_close(step.work.snapshot.reference, folded)
+        gaps.append(step.state.positions[4:, 1].min().item())
+    assert 0 < gaps[1] < gaps[0] < 0.004

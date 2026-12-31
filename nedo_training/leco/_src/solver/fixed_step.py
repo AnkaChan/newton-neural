@@ -29,7 +29,16 @@ class FixedStep:
 
     @torch.no_grad()
     def __init__(
-        self, solver, initial, control, *, detections=1, pair_capacity=None, body_stiffness=None, cloth_stiffness=None
+        self,
+        solver,
+        initial,
+        control,
+        *,
+        detections=1,
+        plane_attempts=1,
+        pair_capacity=None,
+        body_stiffness=None,
+        cloth_stiffness=None,
     ):
         cfg = solver.config
         if (
@@ -43,6 +52,8 @@ class FixedStep:
             raise ValueError("fixed steps require a grid with no rest exclusion")
         if detections not in (1, 2, 4) or detections > cfg.iterations:
             raise ValueError("choose 1, 2 or 4 detections up to the number of iterations")
+        if type(plane_attempts) is not int or not 1 <= plane_attempts <= 8:
+            raise ValueError("choose 1 to 8 plane attempts")
         if pair_capacity is not None and (len(pair_capacity) != 2 or any(c < 1 for c in pair_capacity)):
             raise ValueError("set positive VT and EE capacities")
         self.solver = solver
@@ -57,6 +68,7 @@ class FixedStep:
             solver, seed, control, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness
         )
         g = self.work
+        g.plane_attempts = plane_attempts
         if g.grid is None:
             raise ValueError("no CUDA grid available")
         if pair_capacity is not None:
@@ -83,7 +95,7 @@ class FixedStep:
         if state.history.log_scale is not scale:
             scale.copy_(state.history.log_scale)
             state.history.log_scale = scale
-        proposal = self.solver.dat.project(g.snapshot, target, state.positions, pair_counts=g.pair_counts)
+        proposal = g.project_fixed(target, state.positions)
         state.candidate.copy_(self.solver.constrain(proposal.positions, g.control))
 
     def _iterate(self):

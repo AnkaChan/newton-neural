@@ -230,6 +230,32 @@ class IterationGraph:
         self.remaining.sub_(1)
         self.retry.copy_(projection.needs_refresh & (self.remaining > 0) & (self.overflow == 0))
 
+    def project_fixed(self, target, current):
+        """Rebuild planes from accepted positions, keeping the last grid reference."""
+        dat = self.solver.dat
+        result = dat.project(self.snapshot, target, current, pair_counts=self.pair_counts)
+        if self.plane_attempts == 1:
+            return result
+        self.remaining.fill_(self.plane_attempts - 1)
+
+        def check(before, after):
+            progress = (after - before).abs().amax()
+            residual = (target - after).abs().amax()
+            self.retry.copy_((self.remaining > 0) & (progress > 1e-8) & (residual > 1e-8))
+
+        def retry():
+            previous = result.positions
+            extra = dat.project(self.snapshot, target, previous, pair_counts=self.pair_counts)
+            self.remaining.sub_(1)
+            check(previous, extra.positions)
+            # Each later projection acts on the remaining share of the same target.
+            result.scales.add_((1 - result.scales) * extra.scales)
+            previous.copy_(extra.positions)
+
+        check(current, result.positions)
+        wp.capture_while(wp.from_torch(self.retry), retry)
+        return result
+
     def iteration(self, *, fixed=False):
         s, control, solver = self.state, self.control, self.solver
         candidate = solver.constrain(s.candidate, control)
@@ -263,7 +289,8 @@ class IterationGraph:
         refresh = self.no_refresh
         factors, floor = self.no_factors, 0.0
         if solver.dat is not None:
-            projection = solver.dat.project(self.snapshot, proposal, candidate, pair_counts=self.pair_counts)
+            projection = (self.project_fixed(proposal, candidate) if fixed else
+                          solver.dat.project(self.snapshot, proposal, candidate, pair_counts=self.pair_counts))
             proposal, refresh = projection.positions, projection.needs_refresh
             if solver.config.truncated_scale:
                 factors, floor = projection.scales, TRUNCATED_SCALE_FLOOR
