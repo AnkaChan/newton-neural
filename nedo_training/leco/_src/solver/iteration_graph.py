@@ -67,6 +67,11 @@ def _check_capacity(summary: wp.array[wp.int64], vertex_capacity: int, edge_capa
     status[5] = wp.int32(summary[2])
 
 
+def _copy_history(history):
+    return History(history.last_gradient.clone(), history.last_update.clone(), history.log_scale.clone(),
+                   None if history.older is None else history.older.clone())
+
+
 class IterationGraph:
     def __init__(self, solver, state, control, *, body_stiffness, cloth_stiffness):
         # Release graph pools with the owning solver, not during a later capture's GC.
@@ -75,8 +80,7 @@ class IterationGraph:
         self.key = (body_stiffness, cloth_stiffness, solver.model.pinned._version,
                     control.external_forces is None)
         self.state = State(state.positions.clone(), state.velocity.clone(),
-            history=History(*(t.clone() for t in (
-                state.history.last_gradient, state.history.last_update, state.history.log_scale))),
+            history=_copy_history(state.history),
             candidate=state.candidate.clone(), inertial=state.inertial.clone())
         self.control = replace(control,
             body_current=control.body_current.clone(), body_next=control.body_next.clone(),
@@ -167,6 +171,9 @@ class IterationGraph:
                    self.state.history.last_gradient, self.state.history.last_update, self.state.history.log_scale]
         sources = [state.positions, state.velocity,
                    state.history.last_gradient, state.history.last_update, state.history.log_scale]
+        if self.state.history.older is not None:
+            targets.append(self.state.history.older)
+            sources.append(state.history.older)
         if not prepare:
             targets.extend((self.state.candidate, self.state.inertial))
             sources.extend((state.candidate, state.inertial))
@@ -228,6 +235,10 @@ class IterationGraph:
         if getattr(solver.network, "needs_frames", False):
             inputs["frames"] = local_frames(candidate, solver.graph)[None]
         update, history = solver.network(**inputs)
+        # The network shifted the previous accepted pair. _accept writes the new
+        # pair only after pins and DAT have been applied to this proposal.
+        if s.history.older is not None:
+            s.history.older.copy_(history.older)
         proposal = solver.constrain(candidate + update[0], control)
         refresh = self.no_refresh
         factors, floor = self.no_factors, 0.0
@@ -274,8 +285,7 @@ class IterationGraph:
         state.candidate = self.state.candidate.clone()
         state.inertial = self.state.inertial.clone()
         state.body_contact = self.body
-        state.history = History(*(t.clone() for t in (
-            self.state.history.last_gradient, self.state.history.last_update, self.state.history.log_scale)))
+        state.history = _copy_history(self.state.history)
         if self.grid is not None and self.last_status[3] and not self.last_status[1]:
             sizes = [self.last_status[4]] * 2 + [self.last_status[5]] * 2
             # Allocate by capacity so successive snapshots reuse the allocator's blocks; copy only the used rows.

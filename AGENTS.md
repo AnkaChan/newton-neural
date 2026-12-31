@@ -57,3 +57,6 @@ Compare free-vertex gradient residuals only on matched screened completions.
 Report peak and p99 stretch, speed and pin error. A low residual does not
 establish position accuracy or collision safety. Recheck archived indices
 with `nedo_training/data_review/rollout_health.py` before comparing them.
+For CUDA history changes, run `nedo_training/tests/test_iteration_graph.py`.
+Assert that the iteration graph ran. Check H=1, 3 and a longer window, moving
+controls, reset and the accepted displacement after constraints.

@@ -239,10 +239,8 @@ class SolverLearned:
     @torch.no_grad()
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
-        # The captured step graph carries one (gradient, update) pair; a longer history window uses the Python loop.
         # A model with tets or with several objects also uses the Python loop.
         if (self.config.cuda_graph and not self.network.training
-                and getattr(self.network, "history_window", 1) == 1
                 and self.model.tets is None and self.object_ids is None):
             graph = self.iteration_graph
             prepare = (graph is not None and graph.prepare_in_graph and state.history is not None
