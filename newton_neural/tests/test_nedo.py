@@ -1127,6 +1127,38 @@ def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> Non
             test.assertLess(float(s0.particle_q.numpy()[:, 2].max()), model.particle_q.numpy()[:, 2].max())
 
 
+def test_independent_precisions(test: TestSolverNeDO, device: torch.device) -> None:
+    """A network override takes precedence over the shared setting and leaves the other side alone."""
+    model = _box_model(device, height=0.3, cloth=True)
+    default = SolverNeDO(model, compile=False)
+    for options, particle, rigid in (
+        ({"rigid_precision": "fp32"}, default.deformable_precision, Precision.FP32),
+        ({"deformable_precision": "fp32"}, Precision.FP32, default.rigid_precision),
+        ({"precision": "fp16", "rigid_precision": Precision.FP32}, Precision.FP16, Precision.FP32),
+        ({"precision": "fp32", "deformable_precision": "fp16"}, Precision.FP16, Precision.FP32),
+        ({"rigid_precision": "fp16", "deformable_precision": "fp32"}, Precision.FP32, Precision.FP16),
+    ):
+        with test.subTest(options=options):
+            solver = SolverNeDO(model, compile=False, **options)
+            test.assertEqual(solver.precision, particle)
+            test.assertEqual(solver.deformable_precision, particle)
+            test.assertEqual(solver.particle_optimizer.precision, particle)
+            test.assertEqual(solver.rigid_precision, rigid)
+            test.assertEqual(solver.rigid_optimizer.precision, rigid)
+            if particle is Precision.FP32:
+                test.assertEqual(solver.inference_backend, "torch")
+            else:
+                test.assertEqual(solver.inference_backend, default.inference_backend)
+
+    tf32 = Precision.TF32 if device.type == "cuda" else Precision.FP32
+    rigid_only = SolverNeDO(_box_model(device), rigid_precision="tf32", deformable_precision="fp16")
+    test.assertEqual(rigid_only.precision, tf32)
+    test.assertEqual(rigid_only.rigid_optimizer.precision, tf32)
+    for key in ("deformable_precision", "rigid_precision"):
+        with test.assertRaisesRegex(ValueError, "precision|Precision"):
+            SolverNeDO(model, **{key: "fp8"})
+
+
 def test_eager_without_triton(test: TestSolverNeDO, device: torch.device) -> None:
     """The default CUDA solver can step without Inductor's Triton backend."""
     model = _cloth_model(device, 3)
@@ -2362,6 +2394,7 @@ for _name, _function in (
     ("test_step_contacts", test_step_contacts),
     ("test_world_and_solver_isolation", test_world_and_solver_isolation),
     ("test_default_solver_steps", test_default_solver_steps),
+    ("test_independent_precisions", test_independent_precisions),
     ("test_constructor_checks", test_constructor_checks),
     ("test_fixed_joint_penalty", test_fixed_joint_penalty),
     ("test_rigid_chain_follows_the_vbd_reference", test_rigid_chain_follows_the_vbd_reference),

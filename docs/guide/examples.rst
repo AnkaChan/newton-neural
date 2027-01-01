@@ -99,9 +99,12 @@ Deformable inference in SolverNeDO
 On CUDA with Triton, ``SolverNeDO(model)`` selects FP16 products for the G12 particle network
 and TF32 products for the rigid network. On CPU or without Triton, both default to FP32.
 The G12 residual stream, layer normalization, neighbor sums, history and physical state stay in FP32.
-A value passed to ``precision`` applies to both networks. Read ``solver.precision`` for the
-particle precision (or the rigid precision in a rigid-only model) and ``solver.rigid_precision``
-for the rigid precision.
+Use ``deformable_precision`` and ``rigid_precision`` to select the two network precisions independently.
+Each option accepts ``"fp16"``, ``"bf16"``, ``"tf32"`` or ``"fp32"``. An omitted option inherits
+``precision`` when supplied and otherwise uses that network's default. On CPU, TF32 resolves to FP32.
+Read ``solver.deformable_precision`` and ``solver.rigid_precision`` to check the resolved values.
+For compatibility, ``solver.precision`` reports the deformable precision when the model has particles
+and the rigid precision otherwise.
 
 The default ``inference_backend="auto"`` fuses the G12 encoders, graph block and output heads
 when Triton is installed on CUDA devices with compute capability 8.0 or later. Fusion supports
@@ -114,8 +117,8 @@ to require fusion.
 
    from newton_neural.nedo import SolverNeDO
 
-   solver = SolverNeDO(model)
-   unfused = SolverNeDO(model, inference_backend="torch")
+   solver = SolverNeDO(model, deformable_precision="fp16", rigid_precision="fp32")
+   unfused = SolverNeDO(model, rigid_precision="fp32", inference_backend="torch")
    reference = SolverNeDO(model, precision="fp32", inference_backend="torch", compile=False)
 
 To compare both paths with the same collision detector, run the cloth on boxes example twice.
@@ -206,9 +209,10 @@ because they compute distances differently. Row order can vary between runs. If 
 the solver can keep different pairs.
 Increase ``particle_vertex_contact_buffer_size`` or ``particle_edge_contact_buffer_size`` for dense contact.
 
-If the solver rejects the first network output, try ``precision="fp32"`` with ``inference_backend="auto"``
-for either detector. Both detectors read single-precision
-particle positions.
+If the solver rejects the first network output, try ``"fp32"`` for the affected network.
+With ``inference_backend="auto"``, setting ``deformable_precision="fp32"`` selects PyTorch.
+Changing only ``rigid_precision`` leaves the particle backend unchanged.
+Both detectors read single-precision particle positions.
 
 Run the same scene with each detector using the following commands.
 

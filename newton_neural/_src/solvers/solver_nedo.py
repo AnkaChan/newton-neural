@@ -95,9 +95,12 @@ class SolverNeDO(SolverVBD):
         rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigidMaximal` with the weights of the
             package. NeDO rigid is an experiment: it may change drastically at any time, and its performance is
             not guaranteed.
-        precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
-            On CUDA with Triton, ``None`` selects ``"fp16"`` for G12 and ``"tf32"`` for rigid inference.
-            Otherwise both default to ``"fp32"``. An explicit precision applies to both networks.
+        precision: Shared network product precision, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
+            The per-network options take precedence. On CPU, ``"tf32"`` resolves to ``"fp32"``.
+        deformable_precision: Override ``precision`` for the particle network only. With neither option set,
+            G12 uses ``"fp16"`` on CUDA with Triton and ``"fp32"`` otherwise.
+        rigid_precision: Override ``precision`` for the rigid network only. With neither option set,
+            the rigid network uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
         inference_backend: Deformable inference. ``"auto"`` uses fused Triton inference for supported
             CUDA models and falls back to ``"torch"``. ``"fused"`` requires a supported model and device.
         compile: Use ``torch.compile`` for the PyTorch parts of each network. The default enables it
@@ -107,6 +110,7 @@ class SolverNeDO(SolverVBD):
         rigid_optimizer: The optimizer of the bodies, or ``None`` when the solver moves no body.
         particle_optimizer: The optimizer of the particles, or ``None`` when the model has no particle.
         precision: Resolved particle network precision, or rigid precision for a rigid-only model.
+        deformable_precision: Resolved precision for the particle network.
         rigid_precision: Resolved precision for the rigid network.
         inference_backend: Resolved deformable backend, or ``None`` for a custom or absent particle optimizer.
         compiled: Whether the networks run through ``torch.compile``.
@@ -148,6 +152,8 @@ class SolverNeDO(SolverVBD):
         collision_frequency: Mapping[SolverBase.CollisionSlot, int] | None = None,
         collision_frequency_type: Mapping[SolverBase.CollisionSlot, SolverBase.CollisionFrequencyType] | None = None,
         precision: Precision | str | None = None,
+        deformable_precision: Precision | str | None = None,
+        rigid_precision: Precision | str | None = None,
         compile: bool | None = None,
         inference_backend: str = "auto",
     ) -> None:
@@ -177,14 +183,20 @@ class SolverNeDO(SolverVBD):
         # tolerance, so use the FP32 reference precision when Triton is unavailable.
         cuda_with_triton = model.device.is_cuda and importlib.util.find_spec("triton") is not None
         self.compiled = cuda_with_triton if compile is None else bool(compile)
-        if precision is None:
-            self.rigid_precision = Precision.TF32 if cuda_with_triton else Precision.FP32
-            self.precision = Precision.FP16 if cuda_with_triton and uses_g12 else self.rigid_precision
-        else:
-            self.precision = Precision(precision)
-            if self.precision is Precision.TF32 and not model.device.is_cuda:
-                self.precision = Precision.FP32  # TF32 is CUDA-only
-            self.rigid_precision = self.precision
+        shared = Precision(precision) if precision is not None else None
+
+        def resolve_precision(override: Precision | str | None, default: Precision) -> Precision:
+            mode = Precision(override) if override is not None else shared or default
+            if mode is Precision.TF32 and not model.device.is_cuda:
+                return Precision.FP32
+            return mode
+
+        rigid_default = Precision.TF32 if cuda_with_triton else Precision.FP32
+        particle_default = Precision.FP16 if cuda_with_triton and uses_g12 else rigid_default
+        self.deformable_precision = resolve_precision(deformable_precision, particle_default)
+        self.rigid_precision = resolve_precision(rigid_precision, rigid_default)
+        # Preserve the single precision attribute for callers that inspect the active network.
+        self.precision = self.deformable_precision if model.particle_count else self.rigid_precision
 
         # Always pass both distances. Newton 1.8 treats a margin alone as a legacy query radius.
         if particle_self_contact_margin is None:
@@ -315,9 +327,9 @@ class SolverNeDO(SolverVBD):
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
             f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
-            f"precision={self.precision.value!r}, rigid_precision={self.rigid_precision.value!r}, "
-            f"compiled={self.compiled}, "
-            f"inference_backend={self.inference_backend!r})"
+            f"deformable_precision={self.deformable_precision.value!r}, "
+            f"rigid_precision={self.rigid_precision.value!r}, "
+            f"compiled={self.compiled}, inference_backend={self.inference_backend!r})"
         )
 
     def _bind_optimizer(
