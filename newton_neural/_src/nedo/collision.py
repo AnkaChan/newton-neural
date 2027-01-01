@@ -4,7 +4,7 @@
 """Bind the standalone NeDO Triton hash grid to the self-contact buffers of SolverNeDO.
 
 The launch sequence follows GridQuery in nedo/collision/hash.py at zhojyu/nedo@7fdfb8c.
-Warp supplies the scan and stable radix sort over preallocated storage. The caller captures
+A counting scatter uses the histogram prefix scan and each primitive's rank within its cell. The caller captures
 the whole solver step on one stream, including the queries. No pair counts leave the GPU.
 """
 
@@ -99,7 +99,7 @@ class HashGridDetector:
                     )
                 )
 
-            # Reuse the same buffers for the two grids. Radix sort needs a second half for scratch.
+            # Reuse the same buffers for the two grids.
             n = max(model.tri_count, model.edge_count)
             device = self.rest.device
             self.centers = torch.empty(3 * n, dtype=torch.float32, device=device)
@@ -107,11 +107,11 @@ class HashGridDetector:
                 query.center_axes = self.centers[: 3 * query.n].view(3, query.n).unbind()
             self.extent = torch.empty(1, dtype=torch.int32, device=device)
             self.cell = torch.empty(1, dtype=torch.float32, device=device)
-            self.keys = torch.empty(2 * n, dtype=torch.int32, device=device)
+            self.keys = torch.empty(n, dtype=torch.int32, device=device)
             self.order = torch.empty_like(self.keys)
             self.histogram = torch.empty(64**3 + 1, dtype=torch.int32, device=device)
             self.offsets = torch.empty_like(self.histogram)
-            self.sort_buffers = wp.from_torch(self.keys), wp.from_torch(self.order)
+            self.ranks = torch.empty_like(self.keys)
             self.scan_buffers = wp.from_torch(self.histogram), wp.from_torch(self.offsets)
             self.vertices = torch.empty(3 * n, dtype=torch.int32, device=device)
             self.coordinates = torch.empty(9 * n, dtype=torch.float32, device=device)
@@ -131,7 +131,7 @@ class HashGridDetector:
                 *query.center_axes,
                 self.extent,
                 self.keys,
-                self.order,
+                self.ranks,
                 self.histogram,
                 self.cell,
                 radius,
@@ -140,9 +140,18 @@ class HashGridDetector:
                 256,
             )
             wp.utils.array_scan(*self.scan_buffers, inclusive=False)
-            wp.utils.radix_sort_pairs(*self.sort_buffers, n)
             self.kernels.pack_primitives[query.grid](
-                positions, query.primitives, self.order, self.vertices, self.coordinates, n, k, 256
+                positions,
+                query.primitives,
+                self.keys,
+                self.ranks,
+                self.offsets,
+                self.order,
+                self.vertices,
+                self.coordinates,
+                n,
+                k,
+                256,
             )
             if query.undirected:
                 query.counts.zero_()

@@ -1,0 +1,1 @@
+Accelerate SolverNeDO particle self-contact with a GPU counting scatter. Use fused deformable inference on supported CUDA models by default. Select `inference_backend="torch"` to run the original network.

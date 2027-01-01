@@ -5,7 +5,8 @@
 
 Adapted from nedo/collision/hash_kernels.py by the NeDO authors (Apache-2.0),
 https://github.com/zhojyu/nedo/blob/7fdfb8c074c44d8257089f992e37cb431ed58933/nedo/collision/hash_kernels.py.
-This subset uses an in-place key sort, Newton's filter rows, world and rest exclusions, and
+The histogram, rank and scatter follow zhojyu/nedo collision/counting.py at b857e45.
+This version uses Newton's filter rows, world and rest exclusions, and
 writes Newton's directed contact rows directly. It omits the flat pair pack and cross-mesh query.
 """
 
@@ -51,7 +52,7 @@ def grid_keys_histogram(
     CZ,
     MAX_EXT_I32,
     KEYS,
-    ORDER,
+    RANKS,
     COUNTS,
     CELL,
     radius,
@@ -72,15 +73,21 @@ def grid_keys_histogram(
     kz = tl.floor(tl.load(CZ + row, m, 0.0) / cell).to(tl.int32) & 63
     key = kx + 64 * ky + 4096 * kz
     tl.store(KEYS + row, key, m)
-    tl.store(ORDER + row, row, m)
-    tl.atomic_add(COUNTS + key, 1, m, sem="relaxed")
+    rank = tl.atomic_add(COUNTS + key, 1, m, sem="relaxed")
+    tl.store(RANKS + row, rank, m)
 
 
 @_jit
-def pack_primitives(X, PRIMS, ORDER, VERTICES, COORDINATES, N: tl.constexpr, K: tl.constexpr, B: tl.constexpr):
-    row = tl.program_id(0) * B + tl.arange(0, B)
-    valid = row < N
-    primitive = tl.load(ORDER + row, valid, 0)
+def pack_primitives(
+    X, PRIMS, KEYS, RANKS, OFFSETS, ORDER, VERTICES, COORDINATES, N: tl.constexpr, K: tl.constexpr, B: tl.constexpr
+):
+    # The exclusive scan gives the start of the cell. The atomic rank is
+    # unique within that cell. Pack coordinates directly at their final row.
+    primitive = tl.program_id(0) * B + tl.arange(0, B)
+    valid = primitive < N
+    key = tl.load(KEYS + primitive, valid, 0)
+    row = tl.load(OFFSETS + key, valid, 0) + tl.load(RANKS + primitive, valid, 0)
+    tl.store(ORDER + row, primitive, valid)
     for vertex in tl.static_range(K):
         v = tl.load(PRIMS + primitive * K + vertex, valid, 0)
         tl.store(VERTICES + vertex * N + row, v, valid)
@@ -292,7 +299,7 @@ def query_contacts(
         cz = tl.floor(p[2] / cell).to(tl.int32)
     else:
         source = tl.load(ORDER + row)
-        key = tl.load(KEYS + row)  # Keys are sorted with ORDER.
+        key = tl.load(KEYS + source)
         cx, cy, cz = key & 63, (key >> 6) & 63, (key >> 12) & 63
         a = tl.load(VERTICES + row)
         b = tl.load(VERTICES + N + row)

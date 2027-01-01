@@ -1200,6 +1200,8 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
         SolverNeDO(model, rigid_optimizer="nedo_rigid")
     with test.assertRaisesRegex(ValueError, "precision|Precision"):
         SolverNeDO(model, precision="fp8")
+    with test.assertRaisesRegex(ValueError, "inference_backend"):
+        SolverNeDO(model, inference_backend="unknown")
     optimizer = NeDORigidMaximal()
     owner = SolverNeDO(model, rigid_optimizer=optimizer)
     with test.assertRaisesRegex(ValueError, "already bound"):
@@ -2122,6 +2124,34 @@ def test_contact_laws(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertGreater(force["quadratic"], 1.2 * force["cubic"])
 
 
+def test_deformable_backends(test: TestSolverNeDO, device: torch.device) -> None:
+    """Compare two groups and a partial final tile, with changing inputs through the same graph."""
+    model = layered_cloth_model(device, 0.02, copies=2)
+    test.assertEqual(SolverNeDO(model, precision="fp32").inference_backend, "torch")
+    with test.assertRaisesRegex(ValueError, "Fused NeDO"):
+        SolverNeDO(model, precision="fp32", inference_backend="fused")
+    if importlib.util.find_spec("triton") is None or torch.cuda.get_device_capability(device)[0] < 8:
+        test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
+    test.assertEqual(SolverNeDO(model).inference_backend, "fused")
+    outputs = []
+    for backend in ("torch", "fused"):
+        solver = SolverNeDO(model, precision="fp16", compile=False, iterations=3, inference_backend=backend)
+        test.assertEqual(solver.inference_backend, backend)
+        optimizer = solver.particle_optimizer
+        test.assertGreater(optimizer.network.history_window, 1)
+        test.assertEqual(optimizer.graph.group_count, 2)
+        s0, s1, control = model.state(), model.state(), model.control()
+        solver.step(s0, s1, control, None, 1.0 / 300.0)
+        with wp.ScopedCapture(device=model.device) as capture:
+            solver.step(s0, s1, control, None, 1.0 / 300.0)
+        for _ in range(5):
+            wp.capture_launch(capture.graph)
+            s0.assign(s1)
+        outputs.append((s1.particle_q.numpy().copy(), optimizer.log_scale.cpu().numpy().copy()))
+    for reference, actual in zip(*outputs, strict=True):
+        np.testing.assert_allclose(actual, reference, rtol=2e-3, atol=1e-5)
+
+
 def test_precisions(test: TestSolverNeDO, device: torch.device) -> None:
     """Every precision steps the same scene close to IEEE float32, and the first step passes its check."""
     results = {}
@@ -2320,6 +2350,7 @@ add_function_test(
     filters=False,
 )
 add_function_test(TestSolverNeDO, "test_grid_capture", test_grid_capture, devices=get_cuda_test_devices())
+add_function_test(TestSolverNeDO, "test_deformable_backends", test_deformable_backends, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(
     TestSolverNeDO,

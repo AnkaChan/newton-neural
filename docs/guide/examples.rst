@@ -92,6 +92,22 @@ example records one frame into a CUDA graph and replays it.
 The NeDO examples take Newton's standard example flags. They have no ``--train-steps``, ``--cache-dir`` or
 ``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``.
 
+Deformable inference in SolverNeDO
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Select the deformable network implementation with ``inference_backend``. The default ``"auto"``
+uses a fused encoder and graph block on CUDA devices with compute capability 8.0 or later
+when Triton is installed. It supports the packaged 96-wide, one-block network, including
+its three-step history, with up to 32 input channels and 64 neighbors per node including
+the node itself. It supports ``"tf32"``, ``"fp16"`` and ``"bf16"``. Other configurations use PyTorch.
+Select ``"torch"`` for the original implementation or ``"fused"`` to require fusion.
+Read ``solver.inference_backend`` to see which implementation the solver selected.
+
+The ``precision`` option still selects the product precision. The ``compile`` option controls
+``torch.compile`` for the PyTorch portion of the network. The fused path keeps the direction
+and step scale heads in PyTorch. It leaves the rigid optimizer unchanged. Warm up one step
+before recording a full ``solver.step`` with ``wp.ScopedCapture``.
+
 Particle self-contact in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -120,7 +136,8 @@ solver-owned collision pipeline. Rigid contacts, body-particle contacts and dire
 pipeline keep their usual detectors.
 
 The grid uses NeDO's Triton kernels to build the grid, pack the primitives and test distances.
-Warp scans and sorts the grid. Newton still builds its mesh acceleration structures and filters at
+Warp scans the cell counts. Each primitive uses its rank within the cell to write directly to
+its final slot on the GPU. Newton still builds its mesh acceleration structures and filters at
 setup. The grid rebuilds at each scheduled query. A large primitive increases the cell size for the
 whole grid and can slow detection.
 

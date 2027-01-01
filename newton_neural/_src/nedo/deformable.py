@@ -151,7 +151,6 @@ class NeDODeformable(LearnedOptimizer):
         """Attach to ``solver``: the mesh graph, the group of each particle, the rest frames and a fresh
         history."""
         super().bind(solver)
-        self._deploy(solver)
         model = solver.model
         device = torch.device(wp.device_to_torch(model.device))
         count = int(model.particle_count)
@@ -168,6 +167,7 @@ class NeDODeformable(LearnedOptimizer):
         else:
             group = torch.as_tensor(object_groups(model), device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), count, group, free, world)
+        self._deploy(solver, backend=solver._inference_backend)
         graph = self.graph
         with torch.inference_mode(False):
             rest = wp.to_torch(model.particle_q).clone()
