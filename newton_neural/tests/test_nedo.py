@@ -237,8 +237,9 @@ class TestSolverNeDO(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------- checkpoints
 def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.device) -> None:
-    """The two files of the package load into their classes, with the networks of the trainings."""
+    """The checkpoints of the package load into their classes, with the networks of the trainings."""
     for name, digest in (
+        ("nedo_deformable_g11.pt", "763a869e6675d1727e64bfae534f05f6857d30d84e253b0d8b83fe867d9d986f"),
         ("nedo_rigid.pt", "766e5fa603aeee1694c1cf5689e5b7ebd49c48bbf8ee415dde078e636710e53d"),
         ("nedo_deformable.pt", "996f533c008d34505de1a81e0e2b02581ab55c5fdf078156def78f7103ef2e2d"),
     ):
@@ -456,6 +457,10 @@ def test_deformable_network_parity(test: TestNeDONetwork, device: torch.device) 
                 squares,
                 free_count,
                 _view(scale),
+                _view(graph.source.int()),
+                _view(graph.row_ptr.int()),
+                free,
+                False,
             ],
             [features],
         )
@@ -2124,34 +2129,98 @@ def test_contact_laws(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertGreater(force["quadratic"], 1.2 * force["cubic"])
 
 
-def test_fused_gradient_statistics(test: TestSolverNeDO, device: torch.device) -> None:
-    """Check pinning, a partial tile and finite RMS statistics for forces whose squares overflow FP32."""
-    model = layered_cloth_model(device, 0.02, cells=16)
-    solver = SolverNeDO(model, compile=False)
+@torch.inference_mode()
+def test_g11_parity(test: TestNeDONetwork, device: torch.device) -> None:
+    """Compare four G11 iterations to the v3 training network with the same force and history at each call."""
+    recorded = torch.load(REFERENCE / "nedo_g11_parity.pt", weights_only=True, map_location=device)
+    model = layered_cloth_model(device, 0.02, cells=4)
+    optimizer = NeDODeformable.g11()
+    solver = SolverNeDO(model, particle_optimizer=optimizer, iterations=1, precision="fp32", compile=False)
+    solver.step(model.state(), model.state(), model.control(), None, 1.0 / 300.0)
+    test.assertEqual(optimizer.metadata["source"], "deformable_v3_h3_g11_1m")
+    test.assertEqual(optimizer.metadata["training_step"], 1_000_000)
+    test.assertEqual(optimizer.log_scale.shape, (model.particle_count, 1))
+    with solver._work.scope():
+        optimizer.reset(None)
+        for sample in recorded:
+            solver._data.particle_forces.copy_(sample["forces"])
+            proposal = optimizer.iterate(solver._data, False)
+            torch.testing.assert_close(proposal, sample["proposal"], rtol=2e-5, atol=3e-8)
+            torch.testing.assert_close(optimizer._new_log_scale, sample["logs"], rtol=2e-6, atol=5e-6)
+            optimizer.commit(sample["proposal"])
+
+
+def test_g11_capture(test: TestSolverNeDO, device: torch.device) -> None:
+    """Check G11 with distinct object messages, per-vertex scales, three history entries and a masked reset."""
+    model = layered_cloth_model(device, 0.006, copies=2)
+    optimizer = NeDODeformable.g11()
+    solver = SolverNeDO(
+        model,
+        iterations=3,
+        particle_optimizer=optimizer,
+        compile=False,
+        precision="fp16",
+        particle_enable_self_contact=True,
+        particle_self_contact_margin=0.005,
+        particle_self_contact_gap=0.005,
+    )
     if solver.inference_backend != "fused":
         test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
-    optimizer = solver.particle_optimizer
-    test.assertEqual(optimizer.graph.group_count, 1)
+    x, y, control = model.state(), model.state(), model.control()
+    solver.step(x, y, control, None, 1.0 / 300.0)
+    with wp.ScopedCapture(device=model.device) as capture:
+        solver.step(x, y, control, None, 1.0 / 300.0)
+    for _ in range(5):
+        wp.capture_launch(capture.graph)
+        x.assign(y)
+    test.assertTrue(np.isfinite(y.particle_q.numpy()).all())
+    g = optimizer.graph
+    test.assertEqual(g.group_count, 2)
     with solver._work.scope():
-        forces = torch.zeros_like(optimizer.last_gradient)
-        gradient, peak, squares = optimizer._statistics
+        features = optimizer._features.clone()
+        features[g.group == 1, :3] += 0.2
+        expected = optimizer.network(
+            features, g.source, g.target, g.inv_degree, g.group, g.inv_group_size, optimizer.log_scale
+        )
+        actual = optimizer._fused_network(features, optimizer.log_scale)
+        for result, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0.02, atol=0.015)
+        saved = optimizer.log_scale.clone()
+        optimizer.reset(wp.array([True, False, False], dtype=wp.bool, device=model.device))
+        mask = optimizer.node_world == 0
+        test.assertTrue(bool(mask.any() and (~mask).any()))
+        torch.testing.assert_close(optimizer.log_scale[mask], optimizer.initial_log_scale[mask])
+        torch.testing.assert_close(optimizer.log_scale[~mask], saved[~mask])
 
-        def evaluate():
-            optimizer._fused_network.gradient_statistics(forces, gradient, peak, squares)
 
-        evaluate()
-        with wp.ScopedCapture(device=model.device) as capture:
-            evaluate()
-        for scale in (1.0e20, 1.0e-20, 0.0):
-            forces.copy_(torch.linspace(-scale, scale, forces.numel(), device=device).reshape_as(forces))
-            forces[~optimizer.graph.free] = 1.0e25
-            wp.capture_launch(capture.graph)
-            expected = torch.where(optimizer.graph.free[:, None], -forces, 0.0)
-            maximum = expected.abs().max()
-            total = (expected.double() / (maximum if scale else 1.0)).square().sum()
-            torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
-            torch.testing.assert_close(peak.squeeze(), maximum, rtol=0, atol=0)
-            torch.testing.assert_close(squares.squeeze(), total.float(), rtol=2e-6, atol=0)
+def test_fused_gradient_statistics(test: TestSolverNeDO, device: torch.device) -> None:
+    """Check pinning, a partial tile and finite RMS statistics for forces whose squares overflow FP32."""
+    for copies in (1, 2):
+        model = layered_cloth_model(device, 0.02, cells=16, copies=copies)
+        solver = SolverNeDO(model, compile=False)
+        if solver.inference_backend != "fused":
+            test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
+        optimizer = solver.particle_optimizer
+        test.assertEqual(optimizer.graph.group_count, copies)
+        with solver._work.scope():
+            forces = torch.zeros_like(optimizer.last_gradient)
+            gradient, peak, squares = optimizer._statistics
+
+            evaluate = optimizer._fused_network.gradient_statistics
+            evaluate(forces, gradient, peak, squares)
+            with wp.ScopedCapture(device=model.device) as capture:
+                evaluate(forces, gradient, peak, squares)
+            for scale in (1.0e20, 1.0e-20, 0.0):
+                forces.copy_(torch.linspace(-scale, scale, forces.numel(), device=device).reshape_as(forces))
+                forces[~optimizer.graph.free] = 1.0e25
+                wp.capture_launch(capture.graph)
+                expected = torch.where(optimizer.graph.free[:, None], -forces, 0.0)
+                expected_groups = expected.view(copies, -1)
+                maximum = expected_groups.abs().amax(dim=1, keepdim=True)
+                total = (expected_groups.double() / (maximum if scale else 1.0)).square().sum(dim=1, keepdim=True)
+                torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
+                torch.testing.assert_close(peak, maximum, rtol=0, atol=0)
+                torch.testing.assert_close(squares, total.float(), rtol=2e-6, atol=0)
 
 
 def test_deformable_backends(test: TestSolverNeDO, device: torch.device) -> None:
@@ -2279,6 +2348,7 @@ for _name, _function in (
 for _name, _function in (
     ("test_rigid_network_parity", test_rigid_network_parity),
     ("test_rigid_history_transport_parity", test_rigid_history_transport_parity),
+    ("test_g11_parity", test_g11_parity),
     ("test_deformable_network_parity", test_deformable_network_parity),
     ("test_history_store", test_history_store),
     ("test_applied_direction", test_applied_direction),
@@ -2383,6 +2453,7 @@ add_function_test(TestSolverNeDO, "test_grid_capture", test_grid_capture, device
 add_function_test(
     TestSolverNeDO, "test_fused_gradient_statistics", test_fused_gradient_statistics, devices=get_cuda_test_devices()
 )
+add_function_test(TestSolverNeDO, "test_g11_capture", test_g11_capture, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_deformable_backends", test_deformable_backends, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(

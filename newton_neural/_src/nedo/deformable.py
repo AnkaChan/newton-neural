@@ -7,7 +7,8 @@ One node per particle, one edge per mesh edge. The inputs of a particle are the 
 update) pairs of the last ``history_window`` iterations, each a 3-vector in the particle's local frame. A network
 with one more input also reads the size of the gradient: the base-10 logarithm of the gradient RMS of the particle's
 normalisation group. The frame is the particle's rest frame carried by the best rotation of its rest 1-ring onto the
-current one; it is fitted again at every iteration.
+current one. It is fitted again at every iteration. G11 uses the RMS of each closed one-ring, adds
+the previous log scale as input and predicts a separate step size per vertex.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from torch import Tensor
 
 from . import optimizer_kernels as OK
 from .kernels import KINEMATIC, fit_local_frames
-from .learned import LearnedOptimizer
+from .learned import WEIGHTS, LearnedOptimizer
 from .optimizer import NeDOStateData
 from .rigid import _check_closed_settings
 
@@ -37,7 +38,7 @@ _SETTINGS = {
     "depth": (1,),
     "initial_rotational_scale": (None,),
     "scale_carry_ratio": (None,),
-    "scale_response": ("original",),
+    "scale_response": ("original", "absolute"),
 }
 """Network settings of a deformable checkpoint with the values this optimizer supports. ``history_window`` and
 ``input_size`` are checked on their own."""
@@ -121,7 +122,8 @@ class NeDODeformable(LearnedOptimizer):
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the deformable file of the package.
         scale_by: The particles that share one gradient RMS and one step scale. ``"object"``: the particles of one
             deformable object of Newton, which is one cloth or one volume as one ``add_cloth_*`` or ``add_soft_*``
-            call adds it; an object can have several unconnected parts. ``"world"``: all particles of one world.
+            call adds it. An object can have several unconnected parts. ``"world"`` groups all particles of a world.
+            G11 uses this grouping for the global message only.
         history_at_step_start: History policy at the first iteration. Defaults to ``"carry"`` regardless of
             checkpoint metadata. Pass the policy used in training, for example ``"keep_scale"``, explicitly.
     """
@@ -130,12 +132,28 @@ class NeDODeformable(LearnedOptimizer):
     history_at_step_start_default = "carry"
     packaged_checkpoint = "nedo_deformable.pt"
 
+    @classmethod
+    def g11(cls, *, scale_by: str | None = None, history_at_step_start: str | None = None) -> NeDODeformable:
+        """Load the packaged G11 weights with one-ring RMS and one absolute step size per particle.
+
+        ``scale_by`` selects the groups for the global message. The history policy defaults to ``"carry"``.
+        """
+        return cls(
+            checkpoint=WEIGHTS / "nedo_deformable_g11.pt",
+            scale_by=scale_by,
+            history_at_step_start=history_at_step_start,
+        )
+
     def _check_settings(self, settings: dict[str, Any]) -> None:
         _check_closed_settings(self.checkpoint, settings, _SETTINGS)
         window = settings["history_window"]
         if type(window) is not int or window < 1:
             raise ValueError(f"{self.checkpoint}: history_window = {window!r}; it must be a positive integer")
         size = vector_inputs(window)
+        if settings["scale_response"] == "absolute":
+            if window != 3 or settings["input_size"] != 23:
+                raise ValueError("G11 requires history_window=3 and input_size=23")
+            return
         if settings["input_size"] not in (size, size + 1):
             raise ValueError(
                 f"{self.checkpoint}: input_size = {settings['input_size']!r}; a deformable network with a history "
@@ -145,7 +163,7 @@ class NeDODeformable(LearnedOptimizer):
     @property
     def reads_gradient_size(self) -> bool:
         """True for a network that reads the logarithm of the gradient RMS as one more input."""
-        return self.network.input_size == vector_inputs(self.network.history_window) + 1
+        return self.network.input_size >= vector_inputs(self.network.history_window) + 1
 
     def bind(self, solver: SolverNeDO) -> None:
         """Attach to ``solver``: the mesh graph, the group of each particle, the rest frames and a fresh
@@ -194,7 +212,7 @@ class NeDODeformable(LearnedOptimizer):
         self._peak = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
         self._scaled_squares = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
         self._statistics = None
-        if self._fused_network is not None and graph.group_count == 1:
+        if not self.network.per_vertex and self._fused_network is not None:
             self._statistics = (wp.to_torch(self._gradient), wp.to_torch(self._peak), wp.to_torch(self._scaled_squares))
         self._update = wp.zeros((count, 3), dtype=float, device=self._device)  # the update that the history stores
 
@@ -220,7 +238,9 @@ class NeDODeformable(LearnedOptimizer):
         if clear_history:
             self._apply_history_option()
         count = self.graph.node_count
-        if self._statistics is not None:
+        if self.network.per_vertex:
+            self._launch(OK.particle_ring_gradient, count, [self._particle_forces, self._free], [self._gradient])
+        elif self._statistics is not None:
             self._fused_network.gradient_statistics(data.particle_forces, *self._statistics)
         else:
             self._peak.zero_()
@@ -249,6 +269,10 @@ class NeDODeformable(LearnedOptimizer):
                 self._scaled_squares,
                 self._free_count,
                 self._wp_log_scale,
+                self._wp_source,
+                self._wp_row_ptr,
+                self._free,
+                self.network.per_vertex,
             ],
             [self._wp_features],
         )

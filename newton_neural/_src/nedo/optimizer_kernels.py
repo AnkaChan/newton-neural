@@ -321,6 +321,35 @@ def to_local(frame: wp.mat33, v: wp.vec3) -> wp.vec3:
 
 
 @wp.kernel
+def particle_ring_gradient(forces: wp.array[wp.vec3], free: wp.array[wp.bool], gradient: wp.array2d[float]):
+    i = wp.tid()
+    value = wp.vec3(0.0)
+    if free[i]:
+        value = -forces[i]
+    write3(gradient, i, 0, value)
+
+
+@wp.func
+def ring_denominator(
+    i: int, gradient: wp.array2d[float], source: wp.array[int], row_ptr: wp.array[int], free: wp.array[wp.bool]
+):
+    # Closed one-ring of free XYZ coordinates. Scale before squaring and apply the G11 soft floor.
+    peak = float(0.001)
+    count = int(0)
+    for k in range(row_ptr[i], row_ptr[i + 1]):
+        j = source[k]
+        if free[j]:
+            peak = wp.max(peak, largest_magnitude(read3(gradient, j, 0)))
+            count += 1
+    total = float(0.0)
+    for k in range(row_ptr[i], row_ptr[i + 1]):
+        v = read3(gradient, source[k], 0) / peak
+        total += wp.dot(v, v)
+    floor = 0.001 / peak
+    return peak * wp.sqrt(total / float(3 * wp.max(1, count)) + floor * floor)
+
+
+@wp.kernel
 def evaluate_particle_features(
     gradient: wp.array2d[float],
     last_gradient: wp.array2d[float],
@@ -332,17 +361,26 @@ def evaluate_particle_features(
     scaled_squares: wp.array2d[float],
     free_count: wp.array[float],
     log_scale: wp.array2d[float],  # [G, 1]
+    source: wp.array[int],
+    row_ptr: wp.array[int],
+    free: wp.array[wp.bool],
+    per_vertex: wp.bool,
     # output
     features: wp.array2d[float],  # [P, 3 + 6 history_window], or one more for the gradient size
 ):
     """Node inputs of NeDO deformable. The vectors are in the local frame of the particle: the gradient, then the
     (gradient, update) pairs of the last ``history_window`` iterations, newest first. A gradient is over the
     gradient RMS of the group, an update over the step scale of the group. A network with one more input also
-    reads the base-10 logarithm of the gradient RMS of the group. Every value is soft-clipped."""
+    reads the base-10 logarithm of the gradient RMS. G11 uses the one-ring denominator and appends the previous
+    log step scale without clipping."""
     p = wp.tid()
     g = group[p]
-    rms = group_rms(peak[g, 0], scaled_squares[g, 0], free_count[g])
-    scale = wp.exp(log_scale[g, 0])
+    rms = float(0.0)
+    if per_vertex:
+        rms = ring_denominator(p, gradient, source, row_ptr, free)
+    else:
+        rms = group_rms(peak[g, 0], scaled_squares[g, 0], free_count[g])
+    scale = wp.max(wp.exp(log_scale[g, 0]), 1.17549435e-38)
     frame = frames[p]
     current = read3(gradient, p, 0)
     last = read3(last_gradient, p, 0)
@@ -363,6 +401,8 @@ def evaluate_particle_features(
             features[p, 12 + start + c] = soft_clip(old_update[c] / scale)
     if features.shape[1] > 9 + width:
         features[p, 9 + width] = soft_clip(wp.log10(rms))
+    if per_vertex:
+        features[p, 10 + width] = log_scale[g, 0]
 
 
 @wp.kernel

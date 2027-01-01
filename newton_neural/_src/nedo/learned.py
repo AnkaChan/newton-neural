@@ -242,7 +242,9 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             self.last_update = torch.zeros(node_count, vector, dtype=torch.float32, device=device)
             # start log step scale of each group [G, S]: the history takes it at the start and at every reset
             start = torch.tensor(self.network.initial_log_scale, dtype=torch.float32, device=device)
-            self.initial_log_scale = start.expand(self.graph.group_count, -1).clone()
+            # G11 pools messages per object but stores a separate step scale and history flag per vertex.
+            scale_count = node_count if self.network.per_vertex else self.graph.group_count
+            self.initial_log_scale = start.expand(scale_count, -1).clone()
             self.log_scale = self.initial_log_scale.clone()
             # the (gradient, update) pairs before the last pair, newest first; only a network with a window > 1
             window = self.network.history_window
@@ -271,10 +273,14 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         # arrays that only the kernels use
         graph = self.graph
         self._gradient = wp.zeros((node_count, vector), dtype=float, device=self._device)
-        self._group = wp.array(graph.group.cpu().numpy(), dtype=wp.int32, device=self._device)
+        self._group = wp.array(
+            range(node_count) if self.network.per_vertex else graph.group.cpu().numpy(),
+            dtype=wp.int32,
+            device=self._device,
+        )
         self._free = wp.array(graph.free.cpu().numpy(), dtype=wp.bool, device=self._device)
         self._node_world = wp.array(self.node_world.cpu().numpy(), dtype=wp.int32, device=self._device)
-        self._group_flag = wp.zeros(graph.group_count, dtype=wp.int32, device=self._device)
+        self._group_flag = wp.zeros(scale_count, dtype=wp.int32, device=self._device)
 
     def _launch(self, kernel: wp.Kernel, dim: int, inputs: list[Any], outputs: list[Any]) -> None:
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self._device)
@@ -297,7 +303,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         not finite gets the start history. No host read."""
         graph = self.graph
         flag = self._group_flag
-        self._launch(OK.start_history_check, graph.group_count, [self._wp_new_log_scale], [flag])
+        self._launch(OK.start_history_check, flag.shape[0], [self._wp_new_log_scale], [flag])
         self._launch(
             OK.flag_history_not_finite,
             graph.node_count,
@@ -312,7 +318,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         )
         self._launch(
             OK.store_log_scale,
-            graph.group_count,
+            flag.shape[0],
             [self._wp_new_log_scale, self._wp_initial_log_scale, flag],
             [self._wp_log_scale],
         )
@@ -335,7 +341,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             [self._group, flag],
             [self._wp_last_gradient, self._wp_last_update, self._wp_older],
         )
-        self._launch(OK.reset_log_scale, graph.group_count, [self._wp_initial_log_scale, flag], [self._wp_log_scale])
+        self._launch(OK.reset_log_scale, flag.shape[0], [self._wp_initial_log_scale, flag], [self._wp_log_scale])
 
 
 def _with_linear_dtype(network: NeDONetwork, dtype: torch.dtype) -> NeDONetwork:
