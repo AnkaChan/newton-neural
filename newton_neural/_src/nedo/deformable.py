@@ -167,7 +167,7 @@ class NeDODeformable(LearnedOptimizer):
         else:
             group = torch.as_tensor(object_groups(model), device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), count, group, free, world)
-        self._deploy(solver, backend=solver._inference_backend)
+        self._deploy(solver, precision=solver.deformable_precision, backend=solver._inference_backend)
         graph = self.graph
         with torch.inference_mode(False):
             rest = wp.to_torch(model.particle_q).clone()

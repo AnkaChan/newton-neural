@@ -90,17 +90,24 @@ class SolverNeDO(SolverVBD):
             not guaranteed.
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
             ``None`` uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
+        deformable_precision: Override ``precision`` for the particle network only.
+        rigid_precision: Override ``precision`` for the rigid network only.
         inference_backend: Deformable inference. ``"auto"`` uses the fused Triton trunk for supported
             CUDA models and falls back to ``"torch"``. ``"fused"`` requires a supported model and device.
+        rigid_inference_backend: Rigid inference. Use ``"auto"`` for fusion when supported, ``"torch"``
+            for PyTorch or ``"fused"`` to require fusion.
         compile: Use ``torch.compile`` for the PyTorch parts of each network. The default enables it
             on CUDA when Triton is installed.
 
     Attributes:
         rigid_optimizer: The optimizer of the bodies, or ``None`` when the solver moves no body.
         particle_optimizer: The optimizer of the particles, or ``None`` when the model has no particle.
-        precision: Resolved :class:`~newton_neural.models.Precision`.
+        precision: Resolved particle network precision, or rigid precision for a rigid-only model.
+        deformable_precision: Resolved precision for the particle network.
+        rigid_precision: Resolved precision for the rigid network.
         inference_backend: Resolved deformable backend, or ``None`` for a custom or absent particle optimizer.
-        compiled: Whether the networks run through ``torch.compile``.
+        rigid_inference_backend: Resolved rigid backend, or ``None`` for a custom or absent rigid optimizer.
+        compiled: Whether to use ``torch.compile`` for PyTorch inference.
     """
 
     # Newton 1.9 opts solvers into reduced contacts by default. NeDO has been
@@ -139,8 +146,11 @@ class SolverNeDO(SolverVBD):
         collision_frequency: Mapping[SolverBase.CollisionSlot, int] | None = None,
         collision_frequency_type: Mapping[SolverBase.CollisionSlot, SolverBase.CollisionFrequencyType] | None = None,
         precision: Precision | str | None = None,
+        deformable_precision: Precision | str | None = None,
+        rigid_precision: Precision | str | None = None,
         compile: bool | None = None,
         inference_backend: str = "auto",
+        rigid_inference_backend: str = "auto",
     ) -> None:
         if initialization not in INITIALIZATION:
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
@@ -148,6 +158,9 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
         if inference_backend not in ("auto", "torch", "fused"):
             raise ValueError("inference_backend must be one of 'auto', 'torch', 'fused'")
+        if rigid_inference_backend not in ("auto", "torch", "fused"):
+            raise ValueError("rigid_inference_backend must be one of 'auto', 'torch', 'fused'")
+        self._rigid_inference_backend = rigid_inference_backend
         if inference_backend == "fused" and (
             not model.particle_count
             or (particle_optimizer is not None and not isinstance(particle_optimizer, NeDODeformable))
@@ -169,9 +182,17 @@ class SolverNeDO(SolverVBD):
         cuda_with_triton = model.device.is_cuda and importlib.util.find_spec("triton") is not None
         self.compiled = cuda_with_triton if compile is None else bool(compile)
         default_precision = Precision.TF32 if cuda_with_triton else Precision.FP32
-        self.precision = default_precision if precision is None else Precision(precision)
-        if self.precision is Precision.TF32 and not model.device.is_cuda:
-            self.precision = Precision.FP32  # TF32 is CUDA-only
+        shared = default_precision if precision is None else Precision(precision)
+
+        def resolve_precision(override: Precision | str | None) -> Precision:
+            mode = Precision(override) if override is not None else shared
+            if mode is Precision.TF32 and not model.device.is_cuda:
+                return Precision.FP32
+            return mode
+
+        self.deformable_precision = resolve_precision(deformable_precision)
+        self.rigid_precision = resolve_precision(rigid_precision)
+        self.precision = self.deformable_precision if model.particle_count else self.rigid_precision
 
         with warnings.catch_warnings():
             # Select the VBD penalty branch where it exists. Newer VBD supplies geometry and
@@ -273,8 +294,14 @@ class SolverNeDO(SolverVBD):
             self._unused_body_forces = wp.zeros(1, dtype=wp.vec3, device=device)
             self._no_body_q = wp.empty(0, dtype=wp.transform, device=device)
 
+        if rigid_inference_backend == "fused" and (
+            not self._integrate_bodies
+            or (rigid_optimizer is not None and not isinstance(rigid_optimizer, NeDORigidMaximal))
+        ):
+            raise ValueError("rigid_inference_backend='fused' requires a NeDORigidMaximal optimizer")
         self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeDORigidMaximal, self._integrate_bodies)
         self.particle_optimizer = self._bind_optimizer(particle_optimizer, NeDODeformable, has_particles)
+        self.rigid_inference_backend = getattr(self.rigid_optimizer, "inference_backend", None)
         self.inference_backend = getattr(self.particle_optimizer, "inference_backend", None)
         # Share the Warp stream and use a private Torch pool during caller capture.
         self._work = GraphedWork(None, device, use_cuda_graph=False)
@@ -298,8 +325,10 @@ class SolverNeDO(SolverVBD):
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
             f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
-            f"precision={self.precision.value!r}, compiled={self.compiled}, "
-            f"inference_backend={self.inference_backend!r})"
+            f"deformable_precision={self.deformable_precision.value!r}, "
+            f"rigid_precision={self.rigid_precision.value!r}, "
+            f"rigid_inference_backend={self.rigid_inference_backend!r}, "
+            f"compiled={self.compiled}, inference_backend={self.inference_backend!r})"
         )
 
     def _bind_optimizer(
