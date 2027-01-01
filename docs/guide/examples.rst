@@ -97,7 +97,7 @@ Deformable inference in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Select the deformable network implementation with ``inference_backend``. The default ``"auto"``
-uses a fused encoder and graph block on CUDA devices with compute capability 8.0 or later
+fuses the encoder, graph block and output heads on CUDA devices with compute capability 8.0 or later
 when Triton is installed. It supports the packaged 96-wide, one-block network, including
 its three-step history, with up to 32 input channels and 64 neighbors per node including
 the node itself. It supports ``"tf32"``, ``"fp16"`` and ``"bf16"``. Other configurations use PyTorch.
@@ -110,10 +110,11 @@ To compare both paths with the same collision detector, run the cloth on boxes e
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend fused --viewer null --num-frames 180 --test
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend torch --viewer null --num-frames 180 --test
 
-The ``precision`` option still selects the product precision. The ``compile`` option controls
-``torch.compile`` for the PyTorch portion of the network. The fused path keeps the direction
-and step scale heads in PyTorch. It leaves the rigid optimizer unchanged. Warm up one step
-before recording a full ``solver.step`` with ``wp.ScopedCapture``.
+The ``precision`` option selects the product precision. The ``compile`` option controls
+``torch.compile`` on the PyTorch path. The fused path computes the direction and accumulates
+group features in the graph kernel. A separate kernel predicts one step scale per group.
+Both paths use the same weights. Rigid inference is unchanged. Warm up one step before
+recording a full ``solver.step`` with ``wp.ScopedCapture``. One replay advances one time step.
 
 Particle self-contact in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -142,11 +143,17 @@ sets the force range. The selection applies to self-contact inside ``solver.step
 solver-owned collision pipeline. Rigid contacts, body-particle contacts and direct calls to the Newton
 pipeline keep their usual detectors.
 
-The grid uses NeDO's Triton kernels to build the grid, pack the primitives and test distances.
-Warp scans the cell counts. Each primitive uses its rank within the cell to write directly to
-its final slot on the GPU. Newton still builds its mesh acceleration structures and filters at
-setup. The grid rebuilds at each scheduled query. A large primitive increases the cell size for the
-whole grid and can slow detection.
+Each scheduled query rebuilds two grid levels on the GPU. Large triangles and edges go
+into a coarser grid so that they do not set the cell size for small primitives. Both levels
+share a histogram. The vertex-triangle and edge-edge queries reuse the same candidate buffer.
+If it fills, a tiled GPU scan repeats that query over all pairs. This can be slow on dense
+meshes. It does not change the detection schedule or require a host readback.
+
+For particle self-contact, each optimizer iteration recomputes separating planes at the
+latest accepted positions. The candidate set and the displacement reference stay fixed
+until the next detection scheduled by VBD. The solver clips each move along the proposed
+segment to keep the particle inside its displacement bound. When ``rigid_soft_enable_dat``
+is active, VBD retains its shared truncation reference for the two sides.
 
 The kernels write directly to Newton's fixed contact rows. Each edge pair normally produces two
 entries from one distance test. With an external edge filter, the grid checks each direction separately

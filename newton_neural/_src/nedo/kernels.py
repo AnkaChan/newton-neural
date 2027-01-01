@@ -589,6 +589,44 @@ def filter_particle_update(
 
 
 @wp.kernel
+def apply_incremental_dat(
+    reference: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
+    update: wp.array[wp.vec3],
+    fractions: wp.array[float],
+    radius: float,
+    # outputs
+    displacement: wp.array[wp.vec3],
+    positions: wp.array[wp.vec3],
+    applied: wp.array[wp.vec3],
+):
+    """Clip the accepted segment to the motion budget around the last detection.
+
+    The division plane bounds motion from the current iterate. A radial projection
+    of the end point could leave that segment and violate the plane. Instead find
+    the exit of the segment from the sphere, using the stable quadratic root.
+    """
+    i = wp.tid()
+    start = current[i]
+    offset = start - reference[i]
+    delta = fractions[i] * update[i]
+    a = wp.dot(delta, delta)
+    end = offset + delta
+    if wp.dot(end, end) > radius * radius and a > 0.0:
+        b = wp.dot(offset, delta)
+        c = wp.min(0.0, wp.dot(offset, offset) - radius * radius)
+        root = wp.sqrt(wp.max(0.0, b * b - a * c))
+        t = (root - b) / a
+        if b > 0.0:
+            t = -c / (root + b)
+        delta = wp.clamp(t, 0.0, 1.0) * delta
+    accepted = start + delta
+    positions[i] = accepted
+    displacement[i] = accepted - reference[i]
+    applied[i] = accepted - start
+
+
+@wp.kernel
 def add_particle_update(
     particle_update: wp.array[wp.vec3],
     # in/out

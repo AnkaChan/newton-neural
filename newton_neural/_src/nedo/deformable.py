@@ -193,6 +193,9 @@ class NeDODeformable(LearnedOptimizer):
         # largest magnitude and sum of the scaled squares of the gradient per group, [G, 1]
         self._peak = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
         self._scaled_squares = wp.zeros((graph.group_count, 1), dtype=float, device=self._device)
+        self._statistics = None
+        if self._fused_network is not None and graph.group_count == 1:
+            self._statistics = (wp.to_torch(self._gradient), wp.to_torch(self._peak), wp.to_torch(self._scaled_squares))
         self._update = wp.zeros((count, 3), dtype=float, device=self._device)  # the update that the history stores
 
     def fit_frames(self, particle_q: wp.array[wp.vec3]) -> Tensor:
@@ -217,17 +220,20 @@ class NeDODeformable(LearnedOptimizer):
         if clear_history:
             self._apply_history_option()
         count = self.graph.node_count
-        self._peak.zero_()
-        self._scaled_squares.zero_()
-        self._launch(
-            OK.evaluate_particle_gradient,
-            count,
-            [self._particle_forces, self._free, self._group],
-            [self._gradient, self._peak],
-        )
-        self._launch(
-            OK.accumulate_scaled_squares, count, [self._gradient, self._group, self._peak], [self._scaled_squares]
-        )
+        if self._statistics is not None:
+            self._fused_network.gradient_statistics(data.particle_forces, *self._statistics)
+        else:
+            self._peak.zero_()
+            self._scaled_squares.zero_()
+            self._launch(
+                OK.evaluate_particle_gradient,
+                count,
+                [self._particle_forces, self._free, self._group],
+                [self._gradient, self._peak],
+            )
+            self._launch(
+                OK.accumulate_scaled_squares, count, [self._gradient, self._group, self._peak], [self._scaled_squares]
+            )
         self.fit_frames(self._wp_particle_q)
         self._launch(
             OK.evaluate_particle_features,

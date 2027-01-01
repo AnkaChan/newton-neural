@@ -2124,6 +2124,36 @@ def test_contact_laws(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertGreater(force["quadratic"], 1.2 * force["cubic"])
 
 
+def test_fused_gradient_statistics(test: TestSolverNeDO, device: torch.device) -> None:
+    """Check pinning, a partial tile and finite RMS statistics for forces whose squares overflow FP32."""
+    model = layered_cloth_model(device, 0.02, cells=16)
+    solver = SolverNeDO(model, compile=False)
+    if solver.inference_backend != "fused":
+        test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
+    optimizer = solver.particle_optimizer
+    test.assertEqual(optimizer.graph.group_count, 1)
+    with solver._work.scope():
+        forces = torch.zeros_like(optimizer.last_gradient)
+        gradient, peak, squares = optimizer._statistics
+
+        def evaluate():
+            optimizer._fused_network.gradient_statistics(forces, gradient, peak, squares)
+
+        evaluate()
+        with wp.ScopedCapture(device=model.device) as capture:
+            evaluate()
+        for scale in (1.0e20, 1.0e-20, 0.0):
+            forces.copy_(torch.linspace(-scale, scale, forces.numel(), device=device).reshape_as(forces))
+            forces[~optimizer.graph.free] = 1.0e25
+            wp.capture_launch(capture.graph)
+            expected = torch.where(optimizer.graph.free[:, None], -forces, 0.0)
+            maximum = expected.abs().max()
+            total = (expected.double() / (maximum if scale else 1.0)).square().sum()
+            torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
+            torch.testing.assert_close(peak.squeeze(), maximum, rtol=0, atol=0)
+            torch.testing.assert_close(squares.squeeze(), total.float(), rtol=2e-6, atol=0)
+
+
 def test_deformable_backends(test: TestSolverNeDO, device: torch.device) -> None:
     """Compare two groups and a partial final tile, with changing inputs through the same graph."""
     model = layered_cloth_model(device, 0.02, copies=2)
@@ -2350,6 +2380,9 @@ add_function_test(
     filters=False,
 )
 add_function_test(TestSolverNeDO, "test_grid_capture", test_grid_capture, devices=get_cuda_test_devices())
+add_function_test(
+    TestSolverNeDO, "test_fused_gradient_statistics", test_fused_gradient_statistics, devices=get_cuda_test_devices()
+)
 add_function_test(TestSolverNeDO, "test_deformable_backends", test_deformable_backends, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(

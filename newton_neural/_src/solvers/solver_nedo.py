@@ -3,7 +3,8 @@
 
 """``SolverNeDO``: the Newton solver of the Neural Dynamics Optimizer.
 
-The solver uses the collision schedules, predictors, truncation and velocity updates of ``SolverVBD``.
+The solver uses the collision schedules, predictors and velocity updates of ``SolverVBD``.
+Particle self-contact refreshes the truncation planes at each iterate unless rigid-soft DAT is active.
 Each iteration evaluates forces on one configuration. Both optimizers propose changes before either
 side moves. Both commit the changes that remain after truncation.
 
@@ -90,7 +91,7 @@ class SolverNeDO(SolverVBD):
             not guaranteed.
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
             ``None`` uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
-        inference_backend: Deformable inference. ``"auto"`` uses the fused Triton trunk for supported
+        inference_backend: Deformable inference. ``"auto"`` uses fused Triton inference for supported
             CUDA models and falls back to ``"torch"``. ``"fused"`` requires a supported model and device.
         compile: Use ``torch.compile`` for the PyTorch parts of each network. The default enables it
             on CUDA when Triton is installed.
@@ -229,8 +230,6 @@ class SolverNeDO(SolverVBD):
                 self.trimesh_collision_info,
                 vbd_access.self_contact_filters(self),
                 particle_edge_parallel_epsilon,
-                # External exclusion maps may remove only one direction of an edge pair.
-                directed_edges=bool(particle_external_edge_contact_filtering_map),
             )
 
         self._data = NeDOStateData()
@@ -643,10 +642,45 @@ class SolverNeDO(SolverVBD):
                 device=self.device,
             )
 
+    def _apply_incremental_dat(self, state: newton.State) -> None:
+        """Rebuild separating planes at each accepted iterate, keeping the candidate set fixed."""
+        self.truncation_ts.fill_(1.0)
+        model = self.model
+        gamma = self.dat_conservative_bound_relaxation
+        wp.launch(
+            vbd_access.apply_planar_truncation_parallel_by_collision,
+            dim=self.particle_self_contact_evaluation_kernel_launch_size,
+            inputs=[
+                state.particle_q,
+                self._particle_update,
+                model.tri_indices,
+                model.edge_indices,
+                self.trimesh_collision_info,
+                gamma,
+            ],
+            outputs=[self.truncation_ts],
+            device=self.device,
+        )
+        wp.launch(
+            K.apply_incremental_dat,
+            dim=model.particle_count,
+            inputs=[
+                self.pos_prev_collision_detection,
+                state.particle_q,
+                self._particle_update,
+                self.truncation_ts,
+                self._self_contact_query_radius * gamma * 0.5,
+            ],
+            outputs=[self.particle_displacements, state.particle_q, self._particle_applied],
+            device=self.device,
+        )
+
     def _apply_updates(self, state_in: newton.State, contacts: newton.Contacts | None, dt: float) -> None:
         """Measure the changes across the whole iteration. Either DAT pass can move both sides."""
         model = self.model
-        if self.particle_optimizer is not None:
+        # Joint rigid-soft DAT must keep both sides on VBD's shared trajectory.
+        incremental = self.particle_enable_self_contact and not self.rigid_soft_enable_dat
+        if self.particle_optimizer is not None and not incremental:
             wp.copy(self._particle_q_before, state_in.particle_q)
         if self.rigid_optimizer is not None:
             if self._measure_body_change:
@@ -672,7 +706,9 @@ class SolverNeDO(SolverVBD):
                     self._projection_deltas,
                     dt,
                 )
-        if self.particle_optimizer is not None:
+        if self.particle_optimizer is not None and incremental:
+            self._apply_incremental_dat(state_in)
+        elif self.particle_optimizer is not None:
             wp.launch(
                 K.add_particle_update,
                 dim=model.particle_count,

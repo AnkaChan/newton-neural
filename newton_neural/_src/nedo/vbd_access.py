@@ -32,6 +32,7 @@ try:
     from newton._src.solvers.vbd import rigid_vbd_kernels as rigid
     from newton._src.solvers.vbd.particle_vbd_kernels import (
         NUM_THREADS_PER_COLLISION_PRIMITIVE,
+        apply_planar_truncation_parallel_by_collision,
         damp_collision,
         evaluate_dihedral_angle_based_bending_force_hessian,
         evaluate_neo_hookean_membrane_force_hessian,
@@ -134,6 +135,8 @@ PARTICLE_ATTRIBUTES = (
 """Attributes that ``SolverVBD`` builds for a model with particles."""
 
 SELF_CONTACT_ATTRIBUTES = (
+    "truncation_ts",
+    "dat_conservative_bound_relaxation",
     "trimesh_collision_info",
     "_self_contact_query_radius",
     "particle_rest_shape_contact_exclusion_radius",
@@ -217,6 +220,7 @@ __all__ = [
     "SOLVER_METHODS",
     "SoftContactFilterData",
     "TriMeshCollisionInfo",
+    "apply_planar_truncation_parallel_by_collision",
     "average_contact_material",
     "compute_projected_isotropic_friction",
     "contact_surface_point",

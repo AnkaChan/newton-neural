@@ -290,20 +290,105 @@ def test_grid_replay_rows(test: TestNeDOCollision, device: torch.device) -> None
     near = model.particle_q.numpy().copy()
     near -= (0.033, 0.031, 0.501)
     far = near.copy()
-    # With 20 mm edges, 3.844 m is nearly three periods of the triangle grid and two
-    # periods of the edge grid. Primitives share buckets but are outside the query radius.
+    # Separate the layers beyond the hash period. A shared bucket does not imply contact.
     far[len(far) // 2 :, 0] += 3.844
     stretched = near.copy()
     stretched[:, 0] *= 2.5
-    for frame, positions in enumerate((near, far, stretched, near)):
+    mixed = near.copy()
+    mixed[0, 0] -= 0.10
+    for frame, positions in enumerate((near, far, stretched, mixed, near)):
         with test.subTest(frame=frame):
             s0.particle_q.assign(positions)
             s0.particle_qd.zero_()
             wp.capture_launch(capture.graph)
             _check_rows(test, solver.trimesh_collision_info, _all_pairs(model, positions), radius)
+            if positions is mixed:
+                large = solver._hash_grid_detector.engine.scalars[6:8].cpu().numpy()
+                test.assertTrue(0 < large[0] < model.tri_count)
+                test.assertTrue(0 < large[1] < model.edge_count)
             test.assertTrue(np.isfinite(s1.particle_q.numpy()).all())
 
 
+def test_counting_overflow(test: TestNeDOCollision, device: torch.device) -> None:
+    """Force the bounded candidate scratch to overflow during replay. Preserve Newton's counts and minima."""
+    model = layered_cloth_model(device, 0.003, cells=3)
+    radius = 0.01
+    solver = _solver(model, "hash_grid", radius)
+    engine = solver._hash_grid_detector.engine
+    engine.cand_cap = 1
+    state = model.state()
+    with solver._work.scope():
+        solver._collision_detection_penetration_free(state)
+    with wp.ScopedCapture(device=model.device) as capture:
+        with solver._work.scope():
+            solver._collision_detection_penetration_free(state)
+    wp.capture_launch(capture.graph)
+    test.assertGreater(int(engine.scalars[2]), 1)
+    test.assertGreater(int(engine.scalars[3]), 1)
+    _check_rows(test, solver.trimesh_collision_info, _all_pairs(model, state.particle_q.numpy()), radius)
+
+
+def test_incremental_dat(test: TestNeDOCollision, device: torch.device) -> None:
+    """The second update can advance past the first plane without changing the detection reference."""
+    model = layered_cloth_model(device, 0.003, cells=6)
+    detector = "hash_grid" if device.type == "cuda" else "bvh"
+    solver = _solver(model, detector, 0.01, rings=2)
+    state = model.state()
+    # Warm up one complete step. Freeze its collision set and drive the same update repeatedly.
+    solver.step(state, model.state(), model.control(), None, 1.0 / 300.0)
+    state = model.state()
+    with solver._work.scope():
+        solver._collision_detection_penetration_free(state)
+    reference = state.particle_q.numpy().copy()
+    top = reference[:, 2] > 0.501
+    update = np.zeros_like(reference)
+    update[top, 2] = -0.003
+    solver._particle_update.assign(update)
+
+    def advance():
+        solver._apply_updates(state, None, 1.0 / 300.0)
+
+    if device.type == "cuda":
+        with wp.ScopedCapture(device=model.device) as capture:
+            advance()
+
+    for i in range(4):
+        before = state.particle_q.numpy().copy()
+        if device.type == "cuda":
+            wp.capture_launch(capture.graph)
+        else:
+            advance()
+        current = state.particle_q.numpy().copy()
+        np.testing.assert_array_equal(solver.pos_prev_collision_detection.numpy(), reference)
+        np.testing.assert_allclose(solver._particle_applied.numpy(), current - before, atol=1e-7)
+        np.testing.assert_allclose(solver.particle_displacements.numpy(), current - reference, atol=1e-7)
+        travel = reference[top, 2] - current[top, 2]
+        if i == 0:
+            test.assertLess(float(travel.max()), 0.0026)
+        if i == 1:
+            test.assertGreater(float(travel.min()), 0.0028)
+        test.assertTrue(np.all(current[top, 2] > 0.5))
+
+    # Isolate Dmax from oblique contact planes. Start another interval with separated layers.
+    state = model.state()
+    reference[top, 2] += 0.05
+    state.particle_q.assign(reference)
+    with solver._work.scope():
+        solver._collision_detection_penetration_free(state)
+    update[top] = (0.0, 0.0, -0.002)
+    solver._particle_update.assign(update)
+    advance()
+    # A tangential step hits the original sphere while preserving the previous normal advance.
+    update[top] = (0.02, 0.0, 0.0)
+    solver._particle_update.assign(update)
+    advance()
+    delta = state.particle_q.numpy() - reference
+    np.testing.assert_allclose(np.linalg.norm(delta[top], axis=1), 0.00425, atol=2e-7)
+    np.testing.assert_allclose(-delta[top, 2], 0.002, atol=1e-7)
+
+
+add_function_test(TestNeDOCollision, "test_incremental_dat", test_incremental_dat)
+add_function_test(TestNeDOCollision, "test_counting_overflow", test_counting_overflow, devices=get_cuda_test_devices())
 add_function_test(TestNeDOCollision, "test_detector_selection", test_detector_selection)
 add_function_test(TestNeDOCollision, "test_grid_worlds", test_grid_worlds, devices=get_cuda_test_devices())
 add_function_test(TestNeDOCollision, "test_grid_replay_rows", test_grid_replay_rows, devices=get_cuda_test_devices())

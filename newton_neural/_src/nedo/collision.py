@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bind the standalone NeDO Triton hash grid to the self-contact buffers of SolverNeDO.
+"""Bind the two-level NeDO counting grid to SolverNeDO self-contact buffers.
 
-The launch sequence follows GridQuery in nedo/collision/hash.py at zhojyu/nedo@7fdfb8c.
-A counting scatter uses the histogram prefix scan and each primitive's rank within its cell. The caller captures
-the whole solver step on one stream, including the queries. No pair counts leave the GPU.
+Use Warp for the counting grid and Triton for the distance tests and grouped
+writes. All operations in a detection run on the caller's CUDA stream.
 """
 
 from __future__ import annotations
@@ -47,27 +46,29 @@ def resolve_detector(model: newton.Model, enabled: bool, requested: str) -> str:
 class _Query:
     """Bind the primitive indices, exclusions and uniform Newton rows for one query kind."""
 
-    def __init__(self, primitives, filters, pairs, counts, nearest, *, undirected: bool = False):
+    def __init__(self, primitives, filters, pairs, counts, nearest):
         self.primitives = primitives
         self.n, self.width = primitives.shape
-        self.grid = ((self.n + 255) // 256,)
         self.rows = counts.shape[0]
         self.capacity = pairs.shape[0] // (2 * self.rows)
         self.pairs = wp.to_torch(pairs)
         self.counts = wp.to_torch(counts)
         self.nearest = wp.to_torch(nearest)
-        self.undirected = undirected
         values, offsets = filters
         self.filters = wp.to_torch(values) if values is not None and values.size else None
         self.filter_offsets = wp.to_torch(offsets) if self.filters is not None else None
+
+    def filter_keys(self):
+        if self.filters is None:
+            return self.primitives.new_empty(0, dtype=torch.long)
+        rows = torch.arange(self.rows, device=self.filters.device)
+        return torch.repeat_interleave(rows, self.filter_offsets.diff()) * self.n + self.filters.long()
 
 
 class HashGridDetector:
     """Run NeDO's grid on CUDA and write the contact rows consumed by Newton and NeDO."""
 
-    def __init__(
-        self, model: newton.Model, info: TriMeshCollisionInfo, filters: tuple, epsilon: float, *, directed_edges: bool
-    ):
+    def __init__(self, model: newton.Model, info: TriMeshCollisionInfo, filters: tuple, epsilon: float):
         from . import hash_kernels  # noqa: PLC0415 - Only the CUDA grid needs Triton.
 
         self.kernels = hash_kernels
@@ -95,90 +96,60 @@ class HashGridDetector:
                         info.edge_colliding_edges,
                         info.edge_colliding_edges_count,
                         info.edge_colliding_edges_min_dist,
-                        undirected=not directed_edges,
                     )
                 )
 
-            # Reuse the same buffers for the two grids.
-            n = max(model.tri_count, model.edge_count)
-            device = self.rest.device
-            self.centers = torch.empty(3 * n, dtype=torch.float32, device=device)
-            for query in self.queries:
-                query.center_axes = self.centers[: 3 * query.n].view(3, query.n).unbind()
-            self.extent = torch.empty(1, dtype=torch.int32, device=device)
-            self.cell = torch.empty(1, dtype=torch.float32, device=device)
-            self.keys = torch.empty(n, dtype=torch.int32, device=device)
-            self.order = torch.empty_like(self.keys)
-            self.histogram = torch.empty(64**3 + 1, dtype=torch.int32, device=device)
-            self.offsets = torch.empty_like(self.histogram)
-            self.ranks = torch.empty_like(self.keys)
-            self.scan_buffers = wp.from_torch(self.histogram), wp.from_torch(self.offsets)
-            self.vertices = torch.empty(3 * n, dtype=torch.int32, device=device)
-            self.coordinates = torch.empty(9 * n, dtype=torch.float32, device=device)
+            from .counting import CountingEngine  # noqa: PLC0415
+
+            faces = self.queries[0].primitives
+            edges = self.queries[1].primitives if len(self.queries) > 1 else faces.new_empty((0, 2))
+            vt = self.queries[0].filter_keys()
+            ee = self.queries[1].filter_keys() if len(self.queries) > 1 else vt.new_empty(0)
+            self.engine = CountingEngine(
+                self.rest,
+                faces,
+                edges,
+                vt,
+                ee,
+                [q.rows * min(q.capacity, 16) for q in self.queries],
+                directed=True,
+            )
 
     def detect(self, x: wp.array, radius: float, exclusion: float) -> None:
-        """Run on the Warp stream that SolverNeDO makes current for torch and Triton."""
+        """Consume each flat candidate list before its shared scratch is reused."""
         positions = wp.to_torch(x)
         self.triangle_min_dist.fill_(radius)
-        for query in self.queries:
-            n, k = query.n, query.width
-            self.extent.zero_()
-            self.histogram.zero_()
-            self.kernels.grid_centers_extent[query.grid](
-                positions, query.primitives, self.centers, self.extent, n, k, 256
-            )
-            self.kernels.grid_keys_histogram[query.grid](
-                *query.center_axes,
-                self.extent,
-                self.keys,
-                self.ranks,
-                self.histogram,
-                self.cell,
-                radius,
-                n,
-                k == 2,
-                256,
-            )
-            wp.utils.array_scan(*self.scan_buffers, inclusive=False)
-            self.kernels.pack_primitives[query.grid](
+        engine = self.engine
+
+        def consume(index, meta):
+            query = self.queries[index]
+            query.counts.zero_()
+            query.nearest.fill_(radius)
+            self.kernels.query_contacts[(engine.blocks,)](
                 positions,
                 query.primitives,
-                self.keys,
-                self.ranks,
-                self.offsets,
-                self.order,
-                self.vertices,
-                self.coordinates,
-                n,
-                k,
-                256,
-            )
-            if query.undirected:
-                query.counts.zero_()
-                query.nearest.fill_(radius)
-            self.kernels.query_contacts[(query.rows,)](
-                positions,
-                self.order,
-                self.keys,
-                self.offsets,
-                self.vertices,
-                self.coordinates,
+                meta,
+                engine.cand_src,
+                engine.cand_dst,
+                engine.scalars[2 + index :],
                 query.filters,
                 query.filter_offsets,
                 query.pairs,
                 query.counts,
                 query.nearest,
-                self.cell,
                 radius,
                 self.epsilon,
                 self.world,
-                self.rest if exclusion > 0.0 else None,
+                self.rest if exclusion > 0 else None,
                 exclusion,
-                n,
+                query.rows,
+                query.n,
+                engine.cand_cap,
                 query.capacity,
-                64,
-                k == 3,
-                query.undirected,
-                num_warps=1,
+                index == 0,
+                128,
+                num_warps=4,
                 enable_fp_fusion=False,
             )
+
+        engine.run(positions, radius, consume)

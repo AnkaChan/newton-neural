@@ -187,19 +187,9 @@ class NeDONetwork(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """(direction [N, V] in (-1, 1), new log step scale [G, S]) from the node inputs and the old log scale."""
         hidden = self.trunk(features, source, target, inv_degree)
-        return self.heads(hidden, group, inv_group_size, log_scale)
-
-    def heads(
-        self, hidden: Tensor, group: Tensor, inv_group_size: Tensor, log_scale: Tensor, *, reduce_single: bool = False
-    ) -> tuple[Tensor, Tensor]:
-        """Compute the node directions and update the log step scale of each group."""
         direction = torch.tanh(self.direction_head(hidden).float())
-        if reduce_single and log_scale.shape[0] == 1:
-            # One object needs one reduction, with no atomics contending for the same row.
-            pooled = hidden.sum(dim=0, keepdim=True) * inv_group_size
-        else:
-            pooled = torch.zeros((log_scale.shape[0], hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
-            pooled = pooled.index_add_(0, group, hidden) * inv_group_size
+        pooled = torch.zeros((log_scale.shape[0], hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
+        pooled = pooled.index_add_(0, group, hidden) * inv_group_size
         controller = self.scale_head(pooled).float()
         if self.scale_response == "log_reciprocal":
             # The value of ``abs``, with the derivative of the positive branch at zero: ``abs`` has the derivative

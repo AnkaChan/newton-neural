@@ -132,13 +132,17 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self.compiled = solver.compiled
         dtype = AUTOCAST_DTYPES.get(self.precision)
         deployed = self.network if dtype is None else _with_linear_dtype(self.network, dtype)
-        self._fused_trunk = None
+        self._fused_network = None
         if backend != "torch":
             from .fused import prepare_fused  # noqa: PLC0415
 
-            self._fused_trunk = prepare_fused(deployed, self.graph, self.precision, backend)
-        fused = self._fused_trunk is not None
-        self.inference_backend = "fused" if fused else "torch"
+            self._fused_network = prepare_fused(deployed, self.graph, self.precision, backend)
+        self._checked = False
+        if self._fused_network is not None:
+            self.inference_backend = "fused"
+            self._deployed_call = self._fused_network
+            return
+        self.inference_backend = "torch"
         device_type = device.type
 
         def forward(
@@ -151,14 +155,11 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             log_scale: Tensor,
         ) -> tuple[Tensor, Tensor]:
             with torch.autocast(device_type, dtype=dtype, enabled=dtype is not None):
-                if fused:
-                    return deployed.heads(features, group, inv_group_size, log_scale, reduce_single=True)
                 return deployed(features, source, target, inv_degree, group, inv_group_size, log_scale)
 
         if self.compiled:
             forward = torch.compile(with_own_code(forward), fullgraph=True, dynamic=False)
         self._deployed_call = forward
-        self._checked = False
 
     def _network(self, features: Tensor) -> wp.array2d[float]:
         """Run the deployed network on the node inputs ``features``. Return a Warp view of its direction [N, V]
@@ -173,13 +174,14 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             graph.inv_group_size,
             self.log_scale,
         )
-        if features.device.type != "cuda":
+        if self._fused_network is not None:
+            # The Triton kernels select product precision independently of Torch.
+            outputs = self._deployed_call(features, self.log_scale)
+        elif features.device.type != "cuda":
             outputs = self._deployed_call(*inputs)
         else:
             with SWITCH_LOCK, Float32Products(tensor_float=self.precision is not Precision.FP32):
-                # Keep the original features for the first-step IEEE reference check.
-                call_inputs = inputs if self._fused_trunk is None else (self._fused_trunk(features), *inputs[1:])
-                outputs = self._deployed_call(*call_inputs)
+                outputs = self._deployed_call(*inputs)
         if not self._checked:
             self._check(inputs, outputs)
             self._checked = True
