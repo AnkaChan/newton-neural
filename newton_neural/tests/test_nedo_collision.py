@@ -225,6 +225,46 @@ def test_exclusions(test: TestNeDOCollision, device: torch.device, detector: str
     _check_rows(test, solver.trimesh_collision_info, (vt, ee), radius)
 
 
+def test_self_contact_defaults(test: TestNeDOCollision, device: torch.device) -> None:
+    """Check the default force and detection ranges, including the solver-owned pipeline."""
+    model = layered_cloth_model(device, 0.003, cells=2)
+    model.gravity.zero_()
+    upper = model.particle_count // 2
+    for pipeline in (None, newton.CollisionPipeline(model)):
+        solver = SolverNeDO(model, iterations=1, particle_enable_self_contact=True, collision_pipeline=pipeline)
+        test.assertEqual(solver.particle_self_contact_margin, 0.002)
+        test.assertEqual(solver.particle_self_contact_gap, 0.003)
+        test.assertEqual(solver._self_contact_query_radius, 0.005)
+        if pipeline is not None:
+            test.assertEqual(pipeline.soft_self_contact_margin, 0.002)
+            test.assertEqual(pipeline.soft_self_contact_gap, 0.003)
+        positions = model.particle_q.numpy().copy()
+        for height in (0.001, 0.003, 0.006):
+            with test.subTest(height=height, pipeline=pipeline is not None):
+                positions[upper:, 2] = 0.5 + height
+                state = model.state()
+                state.particle_q.assign(positions)
+                solver.step(state, model.state(), model.control(), None, 1.0 / 300.0)
+                info = solver.trimesh_collision_info
+                for counts in (info.vertex_colliding_triangles_count, info.edge_colliding_edges_count):
+                    test.assertEqual(bool(counts.numpy().any()), height < 0.005)
+                normal = solver.particle_forces.numpy()[upper:, 2]
+                if height < 0.002:
+                    test.assertGreater(normal.sum(), 0.1)
+                else:
+                    np.testing.assert_allclose(normal, 0.0, atol=1e-6)
+
+    for options, margin, gap in (
+        ({"particle_self_contact_margin": 0.004}, 0.004, 0.003),
+        ({"particle_self_contact_gap": 0.0}, 0.002, 0.0),
+        ({"particle_self_contact_margin": None, "particle_self_contact_gap": None}, 0.002, 0.003),
+    ):
+        solver = SolverNeDO(model, particle_enable_self_contact=True, **options)
+        test.assertEqual(solver.particle_self_contact_margin, margin)
+        test.assertEqual(solver.particle_self_contact_gap, gap)
+        test.assertEqual(solver._self_contact_query_radius, margin + gap)
+
+
 def test_detector_selection(test: TestNeDOCollision, device: torch.device) -> None:
     """Default CUDA queries use the grid. A missing Triton warns at construction and still steps."""
     model = layered_cloth_model(device, 0.003)
@@ -389,6 +429,7 @@ def test_incremental_dat(test: TestNeDOCollision, device: torch.device) -> None:
 
 add_function_test(TestNeDOCollision, "test_incremental_dat", test_incremental_dat)
 add_function_test(TestNeDOCollision, "test_counting_overflow", test_counting_overflow, devices=get_cuda_test_devices())
+add_function_test(TestNeDOCollision, "test_self_contact_defaults", test_self_contact_defaults)
 add_function_test(TestNeDOCollision, "test_detector_selection", test_detector_selection)
 add_function_test(TestNeDOCollision, "test_grid_worlds", test_grid_worlds, devices=get_cuda_test_devices())
 add_function_test(TestNeDOCollision, "test_grid_replay_rows", test_grid_replay_rows, devices=get_cuda_test_devices())

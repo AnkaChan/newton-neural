@@ -40,6 +40,9 @@ INITIALIZATION = ("inertia-adaptive", "inertia-full", "inertia-velocity-only")
 CONTACT_PENALTY = {"cubic": K.CONTACT_PENALTY_CUBIC, "quadratic": K.CONTACT_PENALTY_QUADRATIC}
 """Values of ``contact_penalty`` with the constant that the kernels take."""
 
+_SELF_CONTACT_MARGIN = 0.002
+_SELF_CONTACT_GAP = 0.003
+
 BODY_ADAPTIVE_SCALE_START = 1.0
 """Adaptive scale of a body that has no last step: the full gravity, as in the training of NeDO rigid."""
 
@@ -61,7 +64,6 @@ class SolverNeDO(SolverVBD):
     No multipliers enter the learned update.
 
     An explicit ``iterations=0`` skips the optimizers and leaves output particle positions untouched.
-    An omitted ``particle_self_contact_gap`` is zero. The self-contact margin sets the interaction distance.
 
     For :attr:`newton.JointType.DISTANCE`, NeDO applies ``rigid_joint_linear_ke`` and ``rigid_joint_linear_kd``
     to the anchor distance outside the joint limits. Each iteration projects supported mimic joints after
@@ -82,6 +84,10 @@ class SolverNeDO(SolverVBD):
             NeDO rigid trained with.
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the fully local
             G12 weights of the package.
+        particle_enable_self_contact: Enable particle self-contact. Defaults to ``False``.
+        particle_self_contact_margin: Interaction distance in meters. Defaults to 0.002 (2 mm).
+        particle_self_contact_gap: Extra distance in meters for detection only. Defaults to 0.003 (3 mm),
+            giving a 5 mm query radius with the default margin. Pass 0.0 to detect only within the margin.
         particle_self_contact_detector: With self-contact enabled, ``"auto"`` uses the Triton hash grid
             for CUDA triangle meshes and Newton's BVH otherwise. Choose ``"bvh"`` to force the BVH or
             ``"hash_grid"`` to require a CUDA triangle mesh. If Triton is missing, both grid paths warn
@@ -121,8 +127,8 @@ class SolverNeDO(SolverVBD):
         particle_optimizer: NeuralDynamicsOptimizer | None = None,
         particle_enable_self_contact: bool = False,
         particle_self_contact_detector: str = "auto",
-        particle_self_contact_margin: float | None = None,
-        particle_self_contact_gap: float | None = None,
+        particle_self_contact_margin: float | None = _SELF_CONTACT_MARGIN,
+        particle_self_contact_gap: float | None = _SELF_CONTACT_GAP,
         particle_vertex_contact_buffer_size: int = 32,
         particle_edge_contact_buffer_size: int = 64,
         particle_edge_parallel_epsilon: float = 1.0e-5,
@@ -174,6 +180,12 @@ class SolverNeDO(SolverVBD):
         if self.precision is Precision.TF32 and not model.device.is_cuda:
             self.precision = Precision.FP32  # TF32 is CUDA-only
 
+        # Always pass both distances. Newton 1.8 treats a margin alone as a legacy query radius.
+        if particle_self_contact_margin is None:
+            particle_self_contact_margin = _SELF_CONTACT_MARGIN
+        if particle_self_contact_gap is None:
+            particle_self_contact_gap = _SELF_CONTACT_GAP
+
         with warnings.catch_warnings():
             # Select the VBD penalty branch where it exists. Newer VBD supplies geometry and
             # predictors while NeDO evaluates the same fixed penalties without ALM state.
@@ -188,7 +200,7 @@ class SolverNeDO(SolverVBD):
                 integrate_with_external_rigid_solver=integrate_with_external_rigid_solver,
                 particle_enable_self_contact=particle_enable_self_contact,
                 particle_self_contact_margin=particle_self_contact_margin,
-                particle_self_contact_gap=0.0 if particle_self_contact_gap is None else particle_self_contact_gap,
+                particle_self_contact_gap=particle_self_contact_gap,
                 particle_vertex_contact_buffer_size=particle_vertex_contact_buffer_size,
                 particle_edge_contact_buffer_size=particle_edge_contact_buffer_size,
                 particle_edge_parallel_epsilon=particle_edge_parallel_epsilon,

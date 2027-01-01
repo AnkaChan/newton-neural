@@ -62,8 +62,6 @@ class Example(ExampleNeDO):
                 "inference_backend": args.inference_backend,
                 "particle_enable_self_contact": True,
                 "particle_self_contact_detector": args.self_contact_detector,
-                "particle_self_contact_margin": 0.005,
-                "particle_self_contact_gap": 0.005,
             },
             pipeline_options={"soft_contact_gap": 0.01},
         )

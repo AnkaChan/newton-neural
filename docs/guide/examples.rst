@@ -161,12 +161,14 @@ Without Triton, the default runs the networks in FP32 without CUDA compilation.
        model,
        particle_enable_self_contact=True,
        particle_self_contact_detector="auto",
-       particle_self_contact_margin=0.005,
-       particle_self_contact_gap=0.005,
    )
 
-Both detectors find vertex-triangle and edge-edge pairs within the margin plus the gap. Only the margin
-sets the force range. The selection applies to self-contact inside ``solver.step`` with or without a
+By default, ``SolverNeDO`` applies self-contact forces within 2 mm and detects vertex-triangle
+and edge-edge candidates within 5 mm. Both detectors use the sum of ``particle_self_contact_margin``
+(0.002 m) and ``particle_self_contact_gap`` (0.003 m). The gap extends detection only. You can set
+either distance independently. Use a gap of 0.0 to disable the extra detection distance.
+
+The selection applies to self-contact inside ``solver.step`` with or without a
 solver-owned collision pipeline. Rigid contacts, body-particle contacts and direct calls to the Newton
 pipeline keep their usual detectors.
 
