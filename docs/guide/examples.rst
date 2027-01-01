@@ -116,7 +116,7 @@ group features in the graph kernel. A separate kernel predicts one step scale pe
 Both paths use the same weights. Rigid inference is unchanged. Warm up one step before
 recording a full ``solver.step`` with ``wp.ScopedCapture``. One replay advances one time step.
 
-To run G11, pass the packaged optimizer explicitly. Existing calls keep the
+To run G12, pass the packaged optimizer explicitly. Existing calls keep the
 ``grad_h3_logmag`` weights. Both optimizers support the same inference switch.
 
 .. code-block:: python
@@ -125,18 +125,17 @@ To run G11, pass the packaged optimizer explicitly. Existing calls keep the
 
    solver = SolverNeDO(
        model,
-       particle_optimizer=NeDODeformable.g11(),
+       particle_optimizer=NeDODeformable.g12(),
        particle_enable_self_contact=True,
        inference_backend="auto",
    )
 
-G11 uses the weights from ``deformable_v3_h3_g11_1m`` at step 1,000,000.
+G12 uses the weights from ``deformable_v2_h3_g12_1m`` at step 1,000,000.
 It normalizes gradients over each vertex and its free neighbors. Its 23 inputs include
 three history entries, the log of the gradient denominator and the previous log step scale.
-It encodes sender features and a global message for each object. Both output heads run
-per vertex. The direction uses radial inverse hyperbolic sine and the scale head predicts
-the absolute log step size in meters. To pool the global message across a world, use
-``NeDODeformable.g11(scale_by="world")``. The step sizes still apply per vertex.
+Both heads use only local messages. A vertex receives encoded features from its closed
+one-ring. G12 applies radial inverse hyperbolic sine to the direction and predicts an
+absolute log step size in meters per vertex. It does not pool over an object or world.
 
 Particle self-contact in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

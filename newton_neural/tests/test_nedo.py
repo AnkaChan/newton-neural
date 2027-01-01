@@ -239,7 +239,7 @@ class TestSolverNeDO(unittest.TestCase):
 def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.device) -> None:
     """The checkpoints of the package load into their classes, with the networks of the trainings."""
     for name, digest in (
-        ("nedo_deformable_g11.pt", "763a869e6675d1727e64bfae534f05f6857d30d84e253b0d8b83fe867d9d986f"),
+        ("nedo_deformable_g12.pt", "c7e90bca9149afd608c5d61ef925029d6d8a5d18977505fdde06a76fd0321d72"),
         ("nedo_rigid.pt", "766e5fa603aeee1694c1cf5689e5b7ebd49c48bbf8ee415dde078e636710e53d"),
         ("nedo_deformable.pt", "996f533c008d34505de1a81e0e2b02581ab55c5fdf078156def78f7103ef2e2d"),
     ):
@@ -2130,14 +2130,14 @@ def test_contact_laws(test: TestSolverNeDO, device: torch.device) -> None:
 
 
 @torch.inference_mode()
-def test_g11_parity(test: TestNeDONetwork, device: torch.device) -> None:
-    """Compare four G11 iterations to the v3 training network with the same force and history at each call."""
-    recorded = torch.load(REFERENCE / "nedo_g11_parity.pt", weights_only=True, map_location=device)
+def test_g12_parity(test: TestNeDONetwork, device: torch.device) -> None:
+    """Compare four G12 iterations to the v2 training network with the same force and history at each call."""
+    recorded = torch.load(REFERENCE / "nedo_g12_parity.pt", weights_only=True, map_location=device)
     model = layered_cloth_model(device, 0.02, cells=4)
-    optimizer = NeDODeformable.g11()
+    optimizer = NeDODeformable.g12()
     solver = SolverNeDO(model, particle_optimizer=optimizer, iterations=1, precision="fp32", compile=False)
     solver.step(model.state(), model.state(), model.control(), None, 1.0 / 300.0)
-    test.assertEqual(optimizer.metadata["source"], "deformable_v3_h3_g11_1m")
+    test.assertEqual(optimizer.metadata["source"], "deformable_v2_h3_g12_1m")
     test.assertEqual(optimizer.metadata["training_step"], 1_000_000)
     test.assertEqual(optimizer.log_scale.shape, (model.particle_count, 1))
     with solver._work.scope():
@@ -2150,10 +2150,10 @@ def test_g11_parity(test: TestNeDONetwork, device: torch.device) -> None:
             optimizer.commit(sample["proposal"])
 
 
-def test_g11_capture(test: TestSolverNeDO, device: torch.device) -> None:
-    """Check G11 with distinct object messages, per-vertex scales, three history entries and a masked reset."""
+def test_g12_capture(test: TestSolverNeDO, device: torch.device) -> None:
+    """Check G12 with local messages, per-vertex scales, three history entries and a masked reset."""
     model = layered_cloth_model(device, 0.006, copies=2)
-    optimizer = NeDODeformable.g11()
+    optimizer = NeDODeformable.g12()
     solver = SolverNeDO(
         model,
         iterations=3,
@@ -2178,13 +2178,20 @@ def test_g11_capture(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertEqual(g.group_count, 2)
     with solver._work.scope():
         features = optimizer._features.clone()
-        features[g.group == 1, :3] += 0.2
+        # A perturbation to one encoded input may reach only its closed one-ring in one graph block.
+        reference = tuple(value.clone() for value in optimizer._fused_network(features, optimizer.log_scale))
+        vertex = model.particle_count - 1
+        features[vertex, :3] += 0.2
         expected = optimizer.network(
             features, g.source, g.target, g.inv_degree, g.group, g.inv_group_size, optimizer.log_scale
         )
         actual = optimizer._fused_network(features, optimizer.log_scale)
-        for result, reference in zip(actual, expected, strict=True):
-            torch.testing.assert_close(result, reference, rtol=0.02, atol=0.015)
+        distant = torch.ones(model.particle_count, device=device, dtype=torch.bool)
+        distant[g.target[g.source == vertex]] = False
+        for result, eager, previous in zip(actual, expected, reference, strict=True):
+            torch.testing.assert_close(result, eager, rtol=0.02, atol=0.015)
+            torch.testing.assert_close(result[distant], previous[distant], rtol=0, atol=0)
+            test.assertFalse(torch.equal(result[vertex], previous[vertex]))
         saved = optimizer.log_scale.clone()
         optimizer.reset(wp.array([True, False, False], dtype=wp.bool, device=model.device))
         mask = optimizer.node_world == 0
@@ -2348,7 +2355,7 @@ for _name, _function in (
 for _name, _function in (
     ("test_rigid_network_parity", test_rigid_network_parity),
     ("test_rigid_history_transport_parity", test_rigid_history_transport_parity),
-    ("test_g11_parity", test_g11_parity),
+    ("test_g12_parity", test_g12_parity),
     ("test_deformable_network_parity", test_deformable_network_parity),
     ("test_history_store", test_history_store),
     ("test_applied_direction", test_applied_direction),
@@ -2453,7 +2460,7 @@ add_function_test(TestSolverNeDO, "test_grid_capture", test_grid_capture, device
 add_function_test(
     TestSolverNeDO, "test_fused_gradient_statistics", test_fused_gradient_statistics, devices=get_cuda_test_devices()
 )
-add_function_test(TestSolverNeDO, "test_g11_capture", test_g11_capture, devices=get_cuda_test_devices())
+add_function_test(TestSolverNeDO, "test_g12_capture", test_g12_capture, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_deformable_backends", test_deformable_backends, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(

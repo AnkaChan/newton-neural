@@ -7,8 +7,8 @@
 Adapted from zhojyu/nedo nn/fused.py at b857e45. Preserve Newton's FP32
 residual stream, layer norms and neighbor reductions. Only linear layers
 use the selected product precision. The original weights pool in the graph kernel
-and predict one step scale per group. G11 pools the encoded global message before
-the graph update and fuses both per-vertex heads into the update kernel.
+and predict one step scale per group. G12 uses only local messages and fuses
+both per-vertex heads into the update kernel.
 The regular Torch path remains the reference.
 """
 
@@ -51,7 +51,7 @@ def _dot(a, b, acc=None):
 
 @_jit
 def _linear_tile(xa, xb, W_TILE, B, n0, N: tl.constexpr, TENSOR_CORES: tl.constexpr = False):
-    # G11 tolerates TF32 on its wide projections. Keep the first input, neighbor
+    # G12 tolerates TF32 on its wide projections. Keep the first input, neighbor
     # projection and final three-channel readout on the sensitive path.
     if TENSOR_CORES:
         acc = tl.dot(xa, _tile(W_TILE, 0, 64, N))
@@ -105,24 +105,6 @@ def _activate(a, b):
 
 
 @_jit
-def _pool(a, b, GROUP, POOL, rows, ca, cb, keep, N, SINGLE: tl.constexpr):
-    # Both networks pool over the entire group, including pinned nodes.
-    # Reduce tiles first to avoid one atomic per channel per node on a large cloth.
-    if SINGLE:
-        tl.atomic_add(POOL + ca, tl.sum(tl.where(keep, a, 0.0), 0), sem="relaxed")
-        tl.atomic_add(POOL + cb, tl.sum(tl.where(keep, b, 0.0), 0), sem="relaxed")
-    else:
-        groups = tl.load(GROUP + rows, rows < N, 0)
-        first = tl.min(tl.where(rows < N, groups, 2147483647), 0)
-        if first == tl.max(groups, 0):
-            tl.atomic_add(POOL + first * 96 + ca, tl.sum(tl.where(keep, a, 0.0), 0), sem="relaxed")
-            tl.atomic_add(POOL + first * 96 + cb, tl.sum(tl.where(keep, b, 0.0), 0), sem="relaxed")
-        else:
-            tl.atomic_add(POOL + groups[:, None] * 96 + ca[None, :], a, keep, sem="relaxed")
-            tl.atomic_add(POOL + groups[:, None] * 96 + cb[None, :], b, keep, sem="relaxed")
-
-
-@_jit
 def _group_sums(H, ORDER, START, POOL):
     # Reduce in a fixed order. With multiple objects, tiles can straddle object
     # boundaries. Unordered sums can round across an FP16 step-control threshold.
@@ -140,18 +122,6 @@ def _group_sums(H, ORDER, START, POOL):
 
 
 @_jit
-def _global_message(POOL, INV_SIZE, W, B, MESSAGE):
-    group = tl.program_id(0)
-    col = tl.arange(0, 128)
-    mask = col < 96
-    mean = tl.load(POOL + group * 96 + col, mask, 0.0) * tl.load(INV_SIZE + group)
-    weights = tl.load(W + col[:, None] * 96 + col[None, :], mask[:, None] & mask[None, :], 0.0)
-    x = mean.to(W.dtype.element_ty).to(tl.float32)
-    y = tl.sum(x[None, :] * weights.to(tl.float32), 1) + tl.load(B + col, mask, 0.0)
-    tl.store(MESSAGE + group * 96 + col, y.to(W.dtype.element_ty), mask)
-
-
-@_jit
 def _encode(
     X,
     W1,
@@ -164,16 +134,9 @@ def _encode(
     SB1,
     S2,
     SB2,
-    G1,
-    GB1,
-    G2,
-    GB2,
-    GROUP,
-    POOL,
     H,
     V,
     N,
-    SINGLE: tl.constexpr,
     CHANNELS: tl.constexpr,
     BM: tl.constexpr,
 ):
@@ -192,10 +155,6 @@ def _encode(
     tl.store(H + rows[:, None] * 96 + ca[None, :], a, keep)
     tl.store(H + rows[:, None] * 96 + cb[None, :], b, keep)
     if S1 is not None:
-        ga, gb = _linear(a, b, G1, GB1, True)
-        ga, gb = _activate(ga, gb)
-        ga, gb = _linear(ga, gb, G2, GB2, True)
-        _pool(ga.to(tl.float32), gb.to(tl.float32), GROUP, POOL, rows, ca, cb, keep, N, SINGLE)
         a, b = _linear(a, b, S1, SB1, True)
         a, b = _activate(a, b)
         a, b = _linear(a, b, S2, SB2, True)
@@ -230,8 +189,6 @@ def _update(
     SP,
     SBIAS,
     NEW_SCALE,
-    MESSAGE,
-    GROUP,
     POOL,
     OUT,
     N,
@@ -256,35 +213,32 @@ def _update(
     ra, rb = _linear((ma * inverse).to(W3.dtype.element_ty), (mb * inverse).to(W3.dtype.element_ty), P, BP)
     ra = ra.to(tl.float32) + tl.load(H + rows[:, None] * 96 + ca[None, :], keep, 0)
     rb = rb.to(tl.float32) + tl.load(H + rows[:, None] * 96 + cb[None, :], keep, 0)
-    if MESSAGE is not None:
-        groups = tl.load(GROUP + rows, rows < N, 0)
-        ra += tl.load(MESSAGE + groups[:, None] * 96 + ca[None, :], keep, 0)
-        rb += tl.load(MESSAGE + groups[:, None] * 96 + cb[None, :], keep, 0)
     xa, xb = _affine_norm(ra, rb, G2, B2)
     xa, xb = xa.to(W3.dtype.element_ty), xb.to(W3.dtype.element_ty)
     ha = tl.full((BM, 64), 0.0, tl.float32)
     hb = tl.full((BM, 32), 0.0, tl.float32)
     for chunk in range(6):
-        t = _linear_tile(xa, xb, W3 + chunk * 6144, B3, chunk * 64, 64, MESSAGE is not None)
+        t = _linear_tile(xa, xb, W3 + chunk * 6144, B3, chunk * 64, 64, SW is not None)
         t = _gelu(t.to(W3.dtype.element_ty).to(tl.float32)).to(W3.dtype.element_ty)
         ha = tl.dot(t, _tile(W4 + chunk * 4096, 0, 64, 64), ha)
         hb = tl.dot(t, _tile(W4 + 24576 + chunk * 2048, 0, 64, 32), hb)
     ra += (ha + tl.load(B4 + ca)[None, :]).to(W3.dtype.element_ty)
     rb += (hb + tl.load(B4 + cb)[None, :]).to(W3.dtype.element_ty)
     a, b = _affine_norm(ra, rb, GO, BO)
-    if MESSAGE is None:
+    if SW is None:
         if SINGLE:
-            _pool(a, b, GROUP, POOL, rows, ca, cb, keep, N, SINGLE)
+            tl.atomic_add(POOL + ca, tl.sum(tl.where(keep, a, 0.0), 0), sem="relaxed")
+            tl.atomic_add(POOL + cb, tl.sum(tl.where(keep, b, 0.0), 0), sem="relaxed")
         else:
             # The encoder residual is consumed only by this row. Reuse its buffer.
             tl.store(H + rows[:, None] * 96 + ca[None, :], a, keep)
             tl.store(H + rows[:, None] * 96 + cb[None, :], b, keep)
 
-    # G11's per-node head, without materializing another N x 96 activation.
-    da, db = _linear(a.to(DW.dtype.element_ty), b.to(DW.dtype.element_ty), DW, DB, MESSAGE is not None)
+    # G12's per-node head, without materializing another N x 96 activation.
+    da, db = _linear(a.to(DW.dtype.element_ty), b.to(DW.dtype.element_ty), DW, DB, SW is not None)
     da, db = _activate(da, db)
     # Match the FP16 accumulation of the narrow three-output Torch projection.
-    if da.dtype == tl.float16 and MESSAGE is None:
+    if da.dtype == tl.float16 and SW is None:
         direction = tl.dot(da, _tile(DP, 0, 64, 16), out_dtype=tl.float16)
         direction = tl.dot(db, _tile(DP, 64, 32, 16), direction, out_dtype=tl.float16)
         direction += tl.load(DBIAS + tl.arange(0, 16))[None, :].to(tl.float16)
@@ -292,7 +246,7 @@ def _update(
         direction = _linear_tile(da, db, DP, DBIAS, 0, 16).to(DW.dtype.element_ty)
     cols = tl.arange(0, 16)
     raw = direction.to(tl.float32)
-    if MESSAGE is not None:
+    if SW is not None:
         sa, sb = _linear(a.to(SW.dtype.element_ty), b.to(SW.dtype.element_ty), SW, SB, True)
         sa, sb = _activate(sa, sb)
         scale = _linear_tile(sa, sb, SP, SBIAS, 0, 16).to(SW.dtype.element_ty)
@@ -306,7 +260,7 @@ def _update(
 
 @_jit
 def _scale(POOL, INV_SIZE, W, B, PROJ, BIAS, LOG_SCALE, NEW_SCALE):
-    # Deployed weights predict one log step per object/world. Unlike G11's
+    # Deployed weights predict one log step per object/world. Unlike G12's
     # per-vertex scale, this head consumes the pooled signal, not a node row.
     group = tl.program_id(0)
     col = tl.arange(0, 128)
@@ -369,7 +323,7 @@ def _combine_tiles(PARTS, PEAK, SQUARES, COUNT, FIRST, BLOCK: tl.constexpr):
 def _pack(linear, rows=96):
     # The kernels consume consecutive output tiles of 64, then 32 for a 96-wide layer.
     # Pad the encoder input to one 32-channel tile only when packing its weights.
-    # G11 appends three zero position channels to every sender. Omit their weights.
+    # G12 appends three zero position channels to every sender. Omit their weights.
     w = linear.weight.detach().T[:rows]
     if len(w) < rows:
         w = torch.nn.functional.pad(w, (0, 0, 0, rows - len(w)))
@@ -421,13 +375,11 @@ class FusedBlock:
 
         self.hidden = torch.empty((n, 96), device=rows.device, dtype=torch.float32)
         self.values = torch.empty_like(self.hidden)
-        self.group = graph.group.int()
-        self.pool = self.hidden.new_empty((graph.group_count, 96))
+        self.pool = None if network.per_vertex else self.hidden.new_empty((graph.group_count, 96))
         self.output = self.hidden.new_empty((n, 3))
         self.new_scale = self.hidden.new_empty((n if network.per_vertex else graph.group_count, 1))
         self.update += _pack_head(network.direction_head)
         scale = network.scale_head
-        self.message = None
         self.group_order = self.group_start = self.tile_groups = self.tile_start = None
         tiles = self.max_tiles = triton.cdiv(n, 256)
         if not network.per_vertex and graph.group_count > 1:
@@ -441,14 +393,11 @@ class FusedBlock:
             tiles = len(self.tile_groups)
             self.max_tiles = int(counts.max())
         if network.per_vertex:
-            sender, encoder = network.position_encoder, network.global_encoder
-            self.encoder += _pack(sender[0]) + _pack(sender[2]) + _pack(encoder[0]) + _pack(encoder[2])
-            self.message = torch.empty_like(self.pool)
-            projection = network.global_projection
-            self.projection = [graph.inv_group_size, projection.weight.detach(), projection.bias.detach().float()]
+            sender = network.position_encoder
+            self.encoder += _pack(sender[0]) + _pack(sender[2])
             self.update += _pack_head(scale)
         else:
-            self.encoder += [None] * 8
+            self.encoder += [None] * 4
             self.update += [None] * 4
             self.scale = [
                 graph.inv_group_size,
@@ -480,36 +429,29 @@ class FusedBlock:
 
     def __call__(self, features, log_scale):
         n = len(features)
-        if self.group_order is None:
+        if self.pool is not None and self.group_order is None:
             self.pool.zero_()
         _encode[(triton.cdiv(n, self.encoder_block),)](
             features,
             *self.encoder,
-            self.group,
-            self.pool,
             self.hidden,
             self.values,
             n,
-            len(self.pool) == 1,
             features.shape[1],
             self.encoder_block,
             num_warps=4,
             num_stages=self.stages,
         )
         blocks = triton.cdiv(n, self.block)
-        if self.message is not None:
-            _global_message[(len(self.pool),)](self.pool, *self.projection, self.message, num_warps=4)
         _update[(blocks,)](
             self.hidden,
             self.values,
             *self.update,
             self.new_scale,
-            self.message,
-            self.group,
             self.pool,
             self.output,
             n,
-            len(self.pool) == 1,
+            self.pool is not None and len(self.pool) == 1,
             blocks * self.block,
             self.block,
             num_warps=self.warps,
@@ -517,7 +459,7 @@ class FusedBlock:
         )
         if self.group_order is not None:
             _group_sums[(len(self.pool), 6)](self.hidden, self.group_order, self.group_start, self.pool, num_warps=4)
-        if self.message is None:
+        if self.pool is not None:
             _scale[(len(self.pool),)](self.pool, *self.scale, log_scale, self.new_scale, num_warps=4)
         return self.output, self.new_scale
 

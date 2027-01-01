@@ -242,7 +242,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             self.last_update = torch.zeros(node_count, vector, dtype=torch.float32, device=device)
             # start log step scale of each group [G, S]: the history takes it at the start and at every reset
             start = torch.tensor(self.network.initial_log_scale, dtype=torch.float32, device=device)
-            # G11 pools messages per object but stores a separate step scale and history flag per vertex.
+            # G12 stores a separate step scale and history flag per vertex.
             scale_count = node_count if self.network.per_vertex else self.graph.group_count
             self.initial_log_scale = start.expand(scale_count, -1).clone()
             self.log_scale = self.initial_log_scale.clone()

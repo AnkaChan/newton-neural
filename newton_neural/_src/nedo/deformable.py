@@ -7,7 +7,7 @@ One node per particle, one edge per mesh edge. The inputs of a particle are the 
 update) pairs of the last ``history_window`` iterations, each a 3-vector in the particle's local frame. A network
 with one more input also reads the size of the gradient: the base-10 logarithm of the gradient RMS of the particle's
 normalisation group. The frame is the particle's rest frame carried by the best rotation of its rest 1-ring onto the
-current one. It is fitted again at every iteration. G11 uses the RMS of each closed one-ring, adds
+current one. It is fitted again at every iteration. G12 uses the RMS of each closed one-ring, adds
 the previous log scale as input and predicts a separate step size per vertex.
 """
 
@@ -123,7 +123,7 @@ class NeDODeformable(LearnedOptimizer):
         scale_by: The particles that share one gradient RMS and one step scale. ``"object"``: the particles of one
             deformable object of Newton, which is one cloth or one volume as one ``add_cloth_*`` or ``add_soft_*``
             call adds it. An object can have several unconnected parts. ``"world"`` groups all particles of a world.
-            G11 uses this grouping for the global message only.
+            G12 computes all scales locally and ignores this grouping.
         history_at_step_start: History policy at the first iteration. Defaults to ``"carry"`` regardless of
             checkpoint metadata. Pass the policy used in training, for example ``"keep_scale"``, explicitly.
     """
@@ -133,14 +133,13 @@ class NeDODeformable(LearnedOptimizer):
     packaged_checkpoint = "nedo_deformable.pt"
 
     @classmethod
-    def g11(cls, *, scale_by: str | None = None, history_at_step_start: str | None = None) -> NeDODeformable:
-        """Load the packaged G11 weights with one-ring RMS and one absolute step size per particle.
+    def g12(cls, *, history_at_step_start: str | None = None) -> NeDODeformable:
+        """Load the packaged G12 weights with one-ring RMS and one absolute step size per particle.
 
-        ``scale_by`` selects the groups for the global message. The history policy defaults to ``"carry"``.
+        Both heads use local messages only. The history policy defaults to ``"carry"``.
         """
         return cls(
-            checkpoint=WEIGHTS / "nedo_deformable_g11.pt",
-            scale_by=scale_by,
+            checkpoint=WEIGHTS / "nedo_deformable_g12.pt",
             history_at_step_start=history_at_step_start,
         )
 
@@ -152,7 +151,7 @@ class NeDODeformable(LearnedOptimizer):
         size = vector_inputs(window)
         if settings["scale_response"] == "absolute":
             if window != 3 or settings["input_size"] != 23:
-                raise ValueError("G11 requires history_window=3 and input_size=23")
+                raise ValueError("G12 requires history_window=3 and input_size=23")
             return
         if settings["input_size"] not in (size, size + 1):
             raise ValueError(

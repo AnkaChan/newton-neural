@@ -333,7 +333,7 @@ def particle_ring_gradient(forces: wp.array[wp.vec3], free: wp.array[wp.bool], g
 def ring_denominator(
     i: int, gradient: wp.array2d[float], source: wp.array[int], row_ptr: wp.array[int], free: wp.array[wp.bool]
 ):
-    # Closed one-ring of free XYZ coordinates. Scale before squaring and apply the G11 soft floor.
+    # Closed one-ring of free XYZ coordinates. Scale before squaring and apply the G12 soft floor.
     peak = float(0.001)
     count = int(0)
     for k in range(row_ptr[i], row_ptr[i + 1]):
@@ -371,7 +371,7 @@ def evaluate_particle_features(
     """Node inputs of NeDO deformable. The vectors are in the local frame of the particle: the gradient, then the
     (gradient, update) pairs of the last ``history_window`` iterations, newest first. A gradient is over the
     gradient RMS of the group, an update over the step scale of the group. A network with one more input also
-    reads the base-10 logarithm of the gradient RMS. G11 uses the one-ring denominator and appends the previous
+    reads the base-10 logarithm of the gradient RMS. G12 uses the one-ring denominator and appends the previous
     log step scale without clipping."""
     p = wp.tid()
     g = group[p]
