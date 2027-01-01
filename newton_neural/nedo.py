@@ -13,6 +13,10 @@ Rigid contacts and joints use the fixed penalty law from Newton 1.8 on both Newt
 The VBD hard-row and compliant ALM settings do not change this law. NeDO projects mimic joints
 after each update. Sliding friction includes the relative surface velocity from the contact record.
 
+Enable ``rigid_rigid_enable_dat`` for rigid pairs or ``rigid_soft_enable_dat`` for body-particle contact.
+Both use Divide-and-Truncate (DAT) and require a solver-owned collision pipeline. Both default to false.
+The optimizers record the motion that remains after truncation.
+
 Derive from ``NeuralDynamicsOptimizer`` to supply your own optimizer. Its callbacks receive ``NeDOStateData``.
 
 ``NeDORigidMaximal`` is experimental. Its behavior and performance may change.

@@ -711,11 +711,19 @@ class _FixedUpdate(NeuralDynamicsOptimizer):
         self.starts.append((data.body_q, data.particle_q))
 
     def iterate(self, data: NeDOStateData, clear_history: bool) -> torch.Tensor:
-        self.proposals.append((clear_history, data.body_q.clone(), data.particle_q.clone()))
+        self.proposals.append(
+            (clear_history, data.body_q.clone(), None if data.particle_q is None else data.particle_q.clone())
+        )
         return self.update
 
     def commit(self, applied: torch.Tensor) -> None:
-        self.commits.append((applied.clone(), self.data.body_q.clone(), self.data.particle_q.clone()))
+        self.commits.append(
+            (
+                applied.clone(),
+                self.data.body_q.clone(),
+                None if self.data.particle_q is None else self.data.particle_q.clone(),
+            )
+        )
 
 
 def _inertia_torque(rotation: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -909,6 +917,173 @@ def test_example_frame(test: TestSolverNeDO, device: torch.device) -> None:
         test.assertAlmostEqual(scene.sim_time, frame * FRAME_DT)
         test.assertLess(scene.state_0.body_q.numpy()[0, 2], height)
     test.assertEqual(scene.graph is not None, model.device.is_cuda)
+
+
+def _dat_model(device: torch.device, *, particle=False, gap=0.2, margin=0.005):
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(margin=margin, gap=gap)
+    for x in (-0.12, 0.12):
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 1.0), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+    if particle:
+        builder.add_ground_plane(cfg=cfg)
+        builder.add_particle(pos=wp.vec3(2.0, 0.0, 0.05), vel=wp.vec3(0.0), mass=1.0, radius=0.0)
+    builder.color()
+    return builder.finalize(device=str(device))
+
+
+def test_rigid_dat_switches(test: TestSolverNeDO, device: torch.device) -> None:
+    """Two spheres cross each other while a distant particle crosses the floor. Check both commits."""
+    model = _dat_model(device, particle=True)
+    for rr, rs in ((False, False), (True, False), (False, True), (True, True)):
+        with test.subTest(rigid_rigid=rr, rigid_soft=rs):
+            update = torch.zeros((2, 6), device=device)
+            update[:, 0] = torch.tensor([0.04, -0.04], device=device)
+            body = _FixedUpdate(update)
+            particle = _FixedUpdate(torch.tensor([[0.0, 0.0, -0.08]], device=device))
+            solver = SolverNeDO(
+                model,
+                iterations=1,
+                rigid_optimizer=body,
+                particle_optimizer=particle,
+                rigid_rigid_enable_dat=rr,
+                rigid_soft_enable_dat=rs,
+                collision_pipeline=newton.CollisionPipeline(model, soft_contact_gap=0.5),
+            )
+            state = _run(solver, model, 1, 0.01)
+            x = state.body_q.numpy()[:, 0]
+            z = float(state.particle_q.numpy()[0, 2])
+            if rr:
+                test.assertGreater(x[1] - x[0], 0.2)
+                test.assertLess(x[1] - x[0], 0.21)
+                test.assertAlmostEqual(x[0], -x[1], places=6)
+            else:
+                np.testing.assert_allclose(x, [-0.08, 0.08], atol=1e-6)
+            if rs:
+                test.assertTrue(0.0 < z < 0.05)
+            else:
+                test.assertAlmostEqual(z, -0.03, places=6)
+            np.testing.assert_allclose(body.commits[0][0][:, 0].cpu(), x - np.array([-0.12, 0.12]), atol=1e-6)
+            test.assertAlmostEqual(float(particle.commits[0][0][0, 2]), z - 0.05, places=6)
+
+
+def test_rigid_dat_initialization(test: TestSolverNeDO, device: torch.device) -> None:
+    """Incoming velocity alone would carry the two spheres through each other before the first iteration."""
+    model = _dat_model(device)
+    for initialization in ("inertia-full", "inertia-adaptive", "inertia-velocity-only"):
+        solver = SolverNeDO(
+            model,
+            iterations=0,
+            initialization=initialization,
+            rigid_rigid_enable_dat=True,
+            collision_pipeline=newton.CollisionPipeline(model),
+        )
+        s0, s1 = model.state(), model.state()
+        wp.to_torch(s0.body_qd)[:, 0] = torch.tensor([4.0, -4.0], device=device)
+        with patch.object(solver, "_run_rigid_collision", wraps=solver._run_rigid_collision) as detect:
+            solver.step(s0, s1, None, None, 0.01)
+            test.assertEqual(detect.call_count, 2)
+        x = s1.body_q.numpy()[:, 0]
+        test.assertTrue(0.2 < x[1] - x[0] < 0.21)
+
+
+def test_rigid_dat_schedule(test: TestSolverNeDO, device: torch.device) -> None:
+    """Without a detected pair the motion budget still accumulates until the next detection."""
+    model = _dat_model(device, gap=0.005, margin=0.0)
+    slot, freq = SolverNeDO.CollisionSlot.RIGID, SolverNeDO.CollisionFrequencyType
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+    with test.assertRaisesRegex(ValueError, "solver-owned"):
+        SolverNeDO(model, rigid_rigid_enable_dat=True)
+    with test.assertRaisesRegex(ValueError, "external rigid solver"):
+        SolverNeDO(
+            model, rigid_rigid_enable_dat=True, collision_pipeline=pipeline, integrate_with_external_rigid_solver=True
+        )
+    with test.assertRaisesRegex(ValueError, "active rigid"):
+        solver = SolverNeDO(
+            model, rigid_rigid_enable_dat=True, collision_pipeline=pipeline, collision_frequency_type={slot: freq.NONE}
+        )
+        _run(solver, model, 1, 0.01)
+    no_reach = _dat_model(device, gap=0.0, margin=0.0)
+    with test.assertRaisesRegex(ValueError, "positive minimum pair"):
+        SolverNeDO(no_reach, rigid_rigid_enable_dat=True, collision_pipeline=newton.CollisionPipeline(no_reach))
+    for mode, expected in ((freq.PRE_INIT, 1), (freq.ITERATIONS, 2)):
+        update = torch.zeros((2, 6), device=device)
+        update[:, 1] = 0.1
+        solver = SolverNeDO(
+            model,
+            iterations=2,
+            rigid_optimizer=_FixedUpdate(update),
+            rigid_rigid_enable_dat=True,
+            collision_pipeline=pipeline,
+            collision_frequency_type={slot: mode},
+            collision_frequency={slot: 1},
+        )
+        state = _run(solver, model, 1, 0.01)
+        np.testing.assert_allclose(state.body_q.numpy()[:, 1], expected * 0.005 * 0.85, atol=1e-6)
+
+
+def test_rigid_dat_ground(test: TestSolverNeDO, device: torch.device) -> None:
+    """A rotating box can hit the ground without moving its center. A separating box must recover."""
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.1)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.03), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.02, hz=0.01, cfg=cfg)
+    builder.add_ground_plane(cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=str(device))
+    update = torch.zeros((1, 6), device=device)
+    update[0, 4] = 0.4
+    optimizer = _FixedUpdate(update)
+    solver = SolverNeDO(
+        model,
+        iterations=1,
+        rigid_optimizer=optimizer,
+        rigid_rigid_enable_dat=True,
+        collision_pipeline=newton.CollisionPipeline(model),
+    )
+    pose = _run(solver, model, 1, 0.01).body_q.numpy()[0]
+    angle = 2.0 * math.atan2(pose[4], pose[6])
+    test.assertGreater(angle, 0.1)
+    test.assertGreater(pose[2] - 0.1 * math.sin(angle) - 0.01 * math.cos(angle), 0.0)
+    test.assertAlmostEqual(float(optimizer.commits[0][0][0, 4]), angle, places=5)
+    for dz, expected in ((-0.004, 0.009), (0.011, 0.020)):
+        s0, s1 = model.state(), model.state()
+        wp.to_torch(s0.body_q)[0, 2] = 0.009
+        update.zero_()
+        update[0, 2] = dz
+        solver.step(s0, s1, None, None, 0.01)
+        test.assertAlmostEqual(float(s1.body_q.numpy()[0, 2]), expected, places=6)
+
+
+def test_rigid_dat_graph(test: TestSolverNeDO, device: torch.device) -> None:
+    """Replay one step with both DAT families and fresh input poses, using the shipped optimizers."""
+    model = _box_model(device, cloth=True)
+    solver = SolverNeDO(
+        model,
+        iterations=2,
+        rigid_rigid_enable_dat=True,
+        rigid_soft_enable_dat=True,
+        collision_pipeline=newton.CollisionPipeline(model, soft_contact_gap=0.01),
+        compile=False,
+    )
+    s0, s1, control = model.state(), model.state(), model.control()
+    dt = 1.0 / 240.0
+    solver.step(s0, s1, control, None, dt)
+    with wp.ScopedCapture(device=model.device) as capture:
+        solver.step(s0, s1, control, None, dt)
+    for height in (0.052, 0.25):
+        start = model.state()
+        wp.to_torch(start.body_q)[0, 2] = height
+        wp.to_torch(start.body_qd)[0, 2] = -4.0
+        solver.reset(s0)
+        s0.assign(start)
+        wp.capture_launch(capture.graph)
+        replay = s1.body_q.numpy().copy()
+        solver.reset(s0)
+        s0.assign(start)
+        solver.step(s0, s1, control, None, dt)
+        np.testing.assert_allclose(replay, s1.body_q.numpy(), atol=2.0e-5)
+        test.assertGreater(replay[0, 2], 0.05)
 
 
 def test_shared_iteration(test: TestSolverNeDO, device: torch.device) -> None:
@@ -2096,6 +2271,10 @@ for _name, _function in (
     ("test_mimic_truncation", test_mimic_truncation),
     ("test_mimic_sliders", test_mimic_sliders),
     ("test_nonfinite_deployment", test_nonfinite_deployment),
+    ("test_rigid_dat_switches", test_rigid_dat_switches),
+    ("test_rigid_dat_initialization", test_rigid_dat_initialization),
+    ("test_rigid_dat_schedule", test_rigid_dat_schedule),
+    ("test_rigid_dat_ground", test_rigid_dat_ground),
     ("test_shared_iteration", test_shared_iteration),
     ("test_example_frame", test_example_frame),
     ("test_update_shapes", test_update_shapes),
@@ -2159,6 +2338,7 @@ add_function_test(
 add_function_test(
     TestSolverNeDO, "test_eager_without_triton", test_eager_without_triton, devices=get_cuda_test_devices()
 )
+add_function_test(TestSolverNeDO, "test_rigid_dat_graph", test_rigid_dat_graph, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(
     TestSolverNeDO,

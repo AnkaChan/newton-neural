@@ -11,6 +11,7 @@ Success criteria:
 
 Runs:
 - `python -m newton_neural.examples nedo_box_stack`
+- `python -m newton_neural.examples nedo_box_stack --rigid-dat`
 - `python -m newton_neural.examples nedo_box_stack --viewer null --num-frames 180 --test`
 """
 
@@ -42,6 +43,7 @@ class Example(ExampleNeDO):
             viewer,
             args,
             build_model(),
+            solver_options={"rigid_rigid_enable_dat": getattr(args, "rigid_dat", False)},
             sim_dt=1.0 / 240.0,
             camera=look_at((1.05, -1.05, 0.7), (0.0, 0.0, 0.3)),
         )
@@ -57,5 +59,7 @@ class Example(ExampleNeDO):
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init(newton.examples.create_parser())
+    parser = newton.examples.create_parser()
+    parser.add_argument("--rigid-dat", action="store_true", help="Limit body motion with rigid-rigid DAT.")
+    viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)
