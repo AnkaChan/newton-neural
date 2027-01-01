@@ -281,7 +281,6 @@ def test_packaged_checkpoints_load(test: TestNeDOCheckpoints, device: torch.devi
     )
     test.assertEqual((rigid.scale_by, rigid.history_at_step_start), ("body", "carry"))
     test.assertEqual(deformable.checkpoint.name, "nedo_deformable_g12.pt")
-    test.assertEqual(deformable.checkpoint, NeDODeformable.g12().checkpoint)
     test.assertEqual(deformable.metadata["source"], "deformable_v2_h3_g12_1m")
     test.assertIs(NeuralDynamicsOptimizer.registered("NeDORigidMaximal"), NeDORigidMaximal)
     test.assertIs(NeuralDynamicsOptimizer.registered("NeDODeformable"), NeDODeformable)
@@ -300,11 +299,11 @@ def test_optimizer_options(test: TestNeDOCheckpoints, device: torch.device) -> N
     with test.assertRaisesRegex(ValueError, "scale_by"):
         NeDORigidMaximal(checkpoint=rigid.checkpoint, scale_by="body")
     deformable = NeDODeformable()
-    test.assertEqual((deformable.scale_by, deformable.history_at_step_start), ("vertex", "carry"))
+    test.assertEqual(deformable.history_at_step_start, "carry")
     with test.assertRaisesRegex(ValueError, "scale_by"):
         NeDORigidMaximal(scale_by="planet")
-    with test.assertRaisesRegex(ValueError, "scale_by"):
-        NeDODeformable(scale_by="articulation")
+    with test.assertRaisesRegex(TypeError, "scale_by"):
+        NeDODeformable(scale_by="vertex")
     with test.assertRaisesRegex(ValueError, "history_at_step_start"):
         NeDODeformable(history_at_step_start="sometimes")
     with test.assertRaisesRegex(ValueError, "holds the weights of NeDODeformable"):
@@ -1183,29 +1182,29 @@ def test_independent_precisions(test: TestSolverNeDO, device: torch.device) -> N
     model = _box_model(device, height=0.3, cloth=True)
     default = SolverNeDO(model, compile=False)
     for options, particle, rigid in (
-        ({"rigid_precision": "fp32"}, default.deformable_precision, Precision.FP32),
-        ({"deformable_precision": "fp32"}, Precision.FP32, default.rigid_precision),
+        ({"rigid_precision": "fp32"}, default.particle_precision, Precision.FP32),
+        ({"particle_precision": "fp32"}, Precision.FP32, default.rigid_precision),
         ({"precision": "fp16", "rigid_precision": Precision.FP32}, Precision.FP16, Precision.FP32),
-        ({"precision": "fp32", "deformable_precision": "fp16"}, Precision.FP16, Precision.FP32),
-        ({"rigid_precision": "fp16", "deformable_precision": "fp32"}, Precision.FP32, Precision.FP16),
+        ({"precision": "fp32", "particle_precision": "fp16"}, Precision.FP16, Precision.FP32),
+        ({"rigid_precision": "fp16", "particle_precision": "fp32"}, Precision.FP32, Precision.FP16),
     ):
         with test.subTest(options=options):
             solver = SolverNeDO(model, compile=False, **options)
             test.assertEqual(solver.precision, particle)
-            test.assertEqual(solver.deformable_precision, particle)
+            test.assertEqual(solver.particle_precision, particle)
             test.assertEqual(solver.particle_optimizer.precision, particle)
             test.assertEqual(solver.rigid_precision, rigid)
             test.assertEqual(solver.rigid_optimizer.precision, rigid)
             if particle is Precision.FP32:
-                test.assertEqual(solver.inference_backend, "torch")
+                test.assertEqual(solver.particle_inference_backend, "torch")
             else:
-                test.assertEqual(solver.inference_backend, default.inference_backend)
+                test.assertEqual(solver.particle_inference_backend, default.particle_inference_backend)
 
     tf32 = Precision.TF32 if device.type == "cuda" else Precision.FP32
-    rigid_only = SolverNeDO(_box_model(device), rigid_precision="tf32", deformable_precision="fp16")
+    rigid_only = SolverNeDO(_box_model(device), rigid_precision="tf32", particle_precision="fp16")
     test.assertEqual(rigid_only.precision, tf32)
     test.assertEqual(rigid_only.rigid_optimizer.precision, tf32)
-    for key in ("deformable_precision", "rigid_precision"):
+    for key in ("particle_precision", "rigid_precision"):
         with test.assertRaisesRegex(ValueError, "precision|Precision"):
             SolverNeDO(model, **{key: "fp8"})
 
@@ -1253,8 +1252,8 @@ def test_constructor_checks(test: TestSolverNeDO, device: torch.device) -> None:
         SolverNeDO(model, rigid_optimizer="nedo_rigid")
     with test.assertRaisesRegex(ValueError, "precision|Precision"):
         SolverNeDO(model, precision="fp8")
-    with test.assertRaisesRegex(ValueError, "inference_backend"):
-        SolverNeDO(model, inference_backend="unknown")
+    with test.assertRaisesRegex(ValueError, "particle_inference_backend"):
+        SolverNeDO(model, particle_inference_backend="unknown")
     optimizer = NeDORigidMaximal()
     owner = SolverNeDO(model, rigid_optimizer=optimizer)
     with test.assertRaisesRegex(ValueError, "already bound"):
@@ -1625,9 +1624,6 @@ def test_particle_scales_are_per_vertex(test: TestSolverNeDO, device: torch.devi
     test.assertEqual(optimizer.graph.group_count, model.particle_count)
     test.assertEqual(optimizer.log_scale.shape, (model.particle_count, 1))
     torch.testing.assert_close(optimizer.graph.group, torch.arange(model.particle_count, device=device))
-    for grouping in ("object", "world"):
-        with test.assertRaisesRegex(ValueError, "vertex"):
-            NeDODeformable(scale_by=grouping)
 
 
 def test_history_option(test: TestSolverNeDO, device: torch.device) -> None:
@@ -2209,7 +2205,7 @@ def test_g12_capture(test: TestSolverNeDO, device: torch.device) -> None:
         particle_self_contact_margin=0.005,
         particle_self_contact_gap=0.005,
     )
-    if solver.inference_backend != "fused":
+    if solver.particle_inference_backend != "fused":
         test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
     x, y, control = model.state(), model.state(), model.control()
     solver.step(x, y, control, None, 1.0 / 300.0)
@@ -2276,7 +2272,7 @@ def test_g12_torch_precisions(test: TestSolverNeDO, device: torch.device) -> Non
     """Check the non-fused path against the solver's FP32 reference for each reduced precision."""
     model = layered_cloth_model(device, 0.02, copies=2)
     for precision in ("tf32", "fp16", "bf16"):
-        solver = SolverNeDO(model, precision=precision, inference_backend="torch", iterations=3, compile=False)
+        solver = SolverNeDO(model, precision=precision, particle_inference_backend="torch", iterations=3, compile=False)
         solver.step(model.state(), model.state(), model.control(), None, 1.0 / 300.0)
         test.assertTrue(solver.particle_optimizer._checked)
         test.assertTrue(bool(solver.particle_optimizer.log_scale.isfinite().all()))
@@ -2295,9 +2291,11 @@ def test_rigid_backend_options(test: TestSolverNeDO, device: torch.device) -> No
     legacy = NeDORigidMaximal(scale_by="world")
     solver = SolverNeDO(model, rigid_optimizer=legacy)
     test.assertEqual(solver.rigid_inference_backend, "torch")
-    test.assertEqual(solver.inference_backend, SolverNeDO(model, rigid_inference_backend="torch").inference_backend)
-    solver = SolverNeDO(model, inference_backend="torch")
-    test.assertEqual(solver.inference_backend, "torch")
+    test.assertEqual(
+        solver.particle_inference_backend, SolverNeDO(model, rigid_inference_backend="torch").particle_inference_backend
+    )
+    solver = SolverNeDO(model, particle_inference_backend="torch")
+    test.assertEqual(solver.particle_inference_backend, "torch")
     supported = (
         device.type == "cuda"
         and importlib.util.find_spec("triton")
@@ -2347,21 +2345,21 @@ def test_rigid_backends(test: TestSolverNeDO, device: torch.device) -> None:
 def test_deformable_backends(test: TestSolverNeDO, device: torch.device) -> None:
     """Compare two worlds and a partial final tile, with changing inputs through the same graph."""
     model = layered_cloth_model(device, 0.02, copies=2)
-    test.assertEqual(SolverNeDO(model, precision="fp32").inference_backend, "torch")
+    test.assertEqual(SolverNeDO(model, precision="fp32").particle_inference_backend, "torch")
     with test.assertRaisesRegex(ValueError, "Fused NeDO"):
-        SolverNeDO(model, precision="fp32", inference_backend="fused")
+        SolverNeDO(model, precision="fp32", particle_inference_backend="fused")
     if importlib.util.find_spec("triton") is None or torch.cuda.get_device_capability(device)[0] < 8:
         test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
     default = SolverNeDO(model)
-    test.assertEqual(default.inference_backend, "fused")
+    test.assertEqual(default.particle_inference_backend, "fused")
     test.assertEqual(default.particle_optimizer.precision, Precision.FP16)
     trajectories = []
     scales = []
     inputs = []
     for backend in ("torch", "fused"):
-        solver = SolverNeDO(model, compile=False, iterations=3, inference_backend=backend)
+        solver = SolverNeDO(model, compile=False, iterations=3, particle_inference_backend=backend)
         test.assertEqual(solver.particle_optimizer.precision, Precision.FP16)
-        test.assertEqual(solver.inference_backend, backend)
+        test.assertEqual(solver.particle_inference_backend, backend)
         optimizer = solver.particle_optimizer
         test.assertGreater(optimizer.network.history_window, 1)
         test.assertEqual(optimizer.graph.group_count, model.particle_count)

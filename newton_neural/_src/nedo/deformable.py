@@ -86,19 +86,12 @@ class NeDODeformable(LearnedOptimizer):
 
     Args:
         checkpoint: A G12 checkpoint in newton-neural format. Defaults to the packaged G12 v2 weights.
-        scale_by: Only ``"vertex"`` is supported. Each particle has its own step scale.
         history_at_step_start: History policy at the first iteration. Defaults to ``"carry"`` regardless of
             checkpoint metadata. Pass the policy used in training, for example ``"keep_scale"``, explicitly.
     """
 
-    scale_by_values = ("vertex",)
     history_at_step_start_default = "carry"
     packaged_checkpoint = "nedo_deformable_g12.pt"
-
-    @classmethod
-    def g12(cls, *, history_at_step_start: str | None = None) -> NeDODeformable:
-        """Explicit alias for the default G12 optimizer."""
-        return cls(history_at_step_start=history_at_step_start)
 
     def _check_settings(self, settings: dict[str, Any]) -> None:
         _check_closed_settings(self.checkpoint, settings, _SETTINGS)
@@ -119,7 +112,7 @@ class NeDODeformable(LearnedOptimizer):
         )
         group = torch.arange(count, device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), count, group, free, world)
-        self._deploy(solver, precision=solver.deformable_precision, backend=solver._inference_backend)
+        self._deploy(solver, precision=solver.particle_precision, backend=solver._particle_inference_backend)
         graph = self.graph
         with torch.inference_mode(False):
             rest = wp.to_torch(model.particle_q).clone()

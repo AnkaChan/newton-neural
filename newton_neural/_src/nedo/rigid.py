@@ -104,11 +104,12 @@ class NeDORigidMaximal(LearnedOptimizer):
         scale_by: str | None = None,
         history_at_step_start: str | None = None,
     ) -> None:
+        if scale_by is not None and scale_by not in self.scale_by_values:
+            raise ValueError(f"scale_by must be one of {self.scale_by_values}, got {scale_by!r}")
         if checkpoint is None and scale_by in ("world", "articulation"):
             checkpoint = WEIGHTS / "nedo_rigid_world.pt"
-        super().__init__(checkpoint=checkpoint, scale_by=scale_by, history_at_step_start=history_at_step_start)
-        if scale_by is None:
-            self.scale_by = "body" if self.network.fully_local else "world"
+        super().__init__(checkpoint=checkpoint, history_at_step_start=history_at_step_start)
+        self.scale_by = scale_by or ("body" if self.network.fully_local else "world")
         if (self.scale_by == "body") != self.network.fully_local:
             raise ValueError(f"{self.checkpoint} is incompatible with scale_by={self.scale_by!r}")
 

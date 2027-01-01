@@ -49,17 +49,12 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the file of the package.
-        scale_by: G12 uses one scale per vertex. The local rigid network uses one group per body.
-            Its gradient RMS uses the dynamic bodies in the closed one-ring of the joint graph.
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
             step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
             of the last step, and the step scale starts at its initial value. ``None`` uses the subclass default.
             Checkpoint metadata does not override it. Pass the training value explicitly for custom checkpoints.
     """
-
-    scale_by_values: ClassVar[tuple[str, ...]] = ()
-    """The normalisation groups of the subclass; the first is its default."""
 
     history_at_step_start_default: ClassVar[str] = "clear"
     """Default history policy for this optimizer, independent of the checkpoint."""
@@ -71,20 +66,15 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self,
         *,
         checkpoint: str | os.PathLike[str] | None = None,
-        scale_by: str | None = None,
         history_at_step_start: str | None = None,
     ) -> None:
         super().__init__()
-        scale_by = self.scale_by_values[0] if scale_by is None else scale_by
         if history_at_step_start is None:
             history_at_step_start = self.history_at_step_start_default
-        if scale_by not in self.scale_by_values:
-            raise ValueError(f"scale_by must be one of {self.scale_by_values}, got {scale_by!r}")
         if history_at_step_start not in HISTORY_AT_STEP_START:
             raise ValueError(
                 f"history_at_step_start must be one of {HISTORY_AT_STEP_START}, got {history_at_step_start!r}"
             )
-        self.scale_by = scale_by
         self.history_at_step_start = history_at_step_start
         self.checkpoint = Path(WEIGHTS / self.packaged_checkpoint if checkpoint is None else checkpoint)
         manifest, state = checkpoint_file.read(self.checkpoint)
@@ -110,9 +100,10 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self._checked = False
 
     def __repr__(self) -> str:
+        grouping = f"scale_by={self.scale_by!r}, " if hasattr(self, "scale_by") else ""
         return (
             f"{type(self).__name__}(checkpoint={self.checkpoint.name!r}, "
-            f"training_step={self.metadata.get('training_step')}, scale_by={self.scale_by!r}, "
+            f"training_step={self.metadata.get('training_step')}, {grouping}"
             f"history_at_step_start={self.history_at_step_start!r})"
         )
 
