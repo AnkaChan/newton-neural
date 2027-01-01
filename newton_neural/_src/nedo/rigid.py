@@ -92,12 +92,6 @@ class NeDORigid(LearnedOptimizer):
                 f"{self.checkpoint}: input_size = {settings['input_size']!r}; a rigid network with a history "
                 f"window of {window} has {6 + 12 * window} inputs"
             )
-        scale = settings["initial_rotational_scale"]
-        if not (isinstance(scale, float) and math.isfinite(scale) and scale > 0.0):
-            raise ValueError(f"{self.checkpoint}: initial_rotational_scale = {scale!r}; it must be a positive number")
-        ratio = settings["scale_carry_ratio"]
-        if not (isinstance(ratio, float) and math.isfinite(ratio) and ratio >= 1.0):
-            raise ValueError(f"{self.checkpoint}: scale_carry_ratio = {ratio!r}; it must be a number of at least 1")
 
     def bind(self, solver: SolverNeDO) -> None:
         """Attach to ``solver``: the joint graph, the object and the normalisation group of each body, and a fresh
@@ -249,5 +243,17 @@ def _check_closed_settings(path: Any, settings: dict[str, Any], supported: dict[
         value = settings[key]
         if not any(type(value) is type(option) and value == option for option in values):
             raise ValueError(f"{path}: network setting {key} = {value!r}; this optimizer supports {values}")
-    if not (isinstance(settings["initial_scale"], float) and settings["initial_scale"] > 0.0):
-        raise ValueError(f"{path}: initial_scale = {settings['initial_scale']!r}; it must be a positive number")
+    _check_scales(path, settings)
+
+
+def _check_scales(path: Any, settings: dict[str, Any]) -> None:
+    """Check the same step scales when converting a training file and loading its checkpoint."""
+    keys = ("initial_scale", "initial_rotational_scale") if settings["scale_size"] == 2 else ("initial_scale",)
+    for key in keys:
+        scale = settings[key]
+        if not (isinstance(scale, float) and math.isfinite(scale) and scale > 0.0):
+            raise ValueError(f"{path}: {key} = {scale!r} must be finite and positive")
+    if settings["scale_size"] == 2:
+        ratio = settings["scale_carry_ratio"]
+        if not (isinstance(ratio, float) and math.isfinite(ratio) and ratio >= 1.0):
+            raise ValueError(f"{path}: scale_carry_ratio = {ratio!r} must be finite and at least 1")

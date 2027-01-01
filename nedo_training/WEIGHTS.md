@@ -72,3 +72,30 @@ The final checkpoint is `runs/train/grad_h3_logmag/weights_1000000.pt`.
 - The rigid weight `nedo_rigid.pt` comes from a different study (source
   `a7-uniform-dt`, step 1,000,025, a larger network with a rotational step
   scale). Its setup is not in this directory.
+
+## Export weights for SolverNeDO
+
+Run the exporter from the repository root in the newton-neural environment.
+It reads the training step from the file. Supply `--training-step` for older
+files that omit it. Use a new output path to keep the training file intact.
+
+```bash
+uv run -m nedo_training.tools.convert_checkpoint deformable \
+  nedo_training/runs/train/grad_h3_logmag/weights_1000000.pt nedo_deformable.pt --name grad_h3_logmag
+uv run -m nedo_training.tools.convert_checkpoint rigid-maximal \
+  path/to/weights_1000025.pt nedo_rigid.pt --name a7-uniform-dt
+```
+
+Choose the target that matches the inference class.
+
+| Target | Inference class | Hidden width |
+| --- | --- | --- |
+| `deformable` | `NeDODeformable` | 96 |
+| `rigid-maximal` | `NeDORigidMaximal` | 192 or 256 |
+| `rigid` | Legacy `NeDORigid` on this training branch | 192 |
+
+Pass the exported file as the optimizer's `checkpoint` argument. For a custom
+rigid model, pass the training values of `history_at_step_start` and `scale_by`
+explicitly. The loader does not apply these metadata fields automatically.
+
+Run `uv run -m unittest nedo_training.tests.test_convert_checkpoint` to check the exporter.
