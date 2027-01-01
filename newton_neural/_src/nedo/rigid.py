@@ -6,14 +6,16 @@
 One node per body, one edge per body-body joint. The inputs of a body are the current gradient and the (gradient,
 direction) pairs of the last ``history_window`` iterations, each a 6-vector (translation, rotation) in the body
 frame. The translation part of a gradient is a force [N], the rotation part a torque [N m]; each part is divided by
-its own RMS over the free bodies of the object. The network gives one direction per body and two step scales per
-normalisation group, a length [m] and an angle [rad]. ``iterate`` returns the step in the world frame, and the
-solver applies it.
+its own softened RMS over the dynamic bodies in the closed one-ring of the joint graph. The packaged network
+also reads the two log magnitudes and previous log scales. It predicts one direction and two absolute scales
+per body, a length [m] and an angle [rad]. The older shared-scale network uses RMS over the articulation.
+``iterate`` returns the step in the world frame.
 """
 
 from __future__ import annotations
 
 import math
+import os
 from typing import TYPE_CHECKING, Any
 
 import newton
@@ -24,8 +26,8 @@ from newton import JointType
 from torch import Tensor
 
 from . import optimizer_kernels as OK
-from .learned import LearnedOptimizer
-from .network import RIGID_WIDTHS, group_sum
+from .learned import WEIGHTS, LearnedOptimizer
+from .network import RIGID_WIDTHS, Graph, group_sum
 from .optimizer import NeDOStateData
 
 if TYPE_CHECKING:
@@ -36,7 +38,7 @@ _SETTINGS = {
     "vector_size": (6,),
     "scale_size": (2,),
     "depth": (1,),
-    "scale_response": ("original", "log_reciprocal"),
+    "scale_response": ("original", "log_reciprocal", "absolute"),
 }
 """Network settings of a rigid checkpoint with the values this optimizer supports. ``input_size``,
 ``history_window``, the two start scales and the carry ratio are checked on their own."""
@@ -61,6 +63,19 @@ def body_objects(model: newton.Model) -> np.ndarray:
     return compact.reshape(-1).astype(np.int64)
 
 
+def dynamic_ring(graph: Graph, device: wp.Device) -> tuple[wp.array, wp.array]:
+    """CSR for RMS. Parallel joints send separate messages but each dynamic neighbour counts once."""
+    count = graph.node_count
+    keys = (graph.target * count + graph.source)[graph.free[graph.source]]
+    keys = torch.unique(keys, sorted=True)
+    sizes = torch.bincount(keys // count, minlength=count)
+    offsets = torch.cat((sizes.new_zeros(1), sizes.cumsum(0)))
+    return (
+        wp.array(offsets.cpu().numpy(), dtype=wp.int32, device=device),
+        wp.array((keys % count).cpu().numpy(), dtype=wp.int32, device=device),
+    )
+
+
 class NeDORigidMaximal(LearnedOptimizer):
     """NeDO rigid: the optimizer of the bodies.
 
@@ -70,26 +85,43 @@ class NeDORigidMaximal(LearnedOptimizer):
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the rigid file of the package.
-        scale_by: The bodies that share one pair of step scales. ``"world"``: all bodies of one world, the group
-            that the network of the package trained with. ``"articulation"``: the bodies of one articulation; a
-            body in no articulation is its own group. The gradient RMS is per articulation in both.
+        scale_by: The default local network uses ``"body"``. Each body reads its own raw log scales from
+            the previous iteration and predicts new ones without pooling. With no checkpoint, ``"world"`` or
+            ``"articulation"`` selects the earlier shared-scale weights trained with world pooling. With a custom
+            checkpoint the default follows its architecture. Shared-scale weights take RMS per articulation.
         history_at_step_start: History policy at the first iteration. Defaults to ``"carry"`` regardless of
             checkpoint metadata. Pass the policy used in training, for example ``"keep_scale"``, explicitly.
     """
 
-    scale_by_values = ("world", "articulation")
+    scale_by_values = ("body", "world", "articulation")
     history_at_step_start_default = "carry"
     packaged_checkpoint = "nedo_rigid.pt"
+
+    def __init__(
+        self,
+        *,
+        checkpoint: str | os.PathLike[str] | None = None,
+        scale_by: str | None = None,
+        history_at_step_start: str | None = None,
+    ) -> None:
+        if checkpoint is None and scale_by in ("world", "articulation"):
+            checkpoint = WEIGHTS / "nedo_rigid_world.pt"
+        super().__init__(checkpoint=checkpoint, scale_by=scale_by, history_at_step_start=history_at_step_start)
+        if scale_by is None:
+            self.scale_by = "body" if self.network.fully_local else "world"
+        if (self.scale_by == "body") != self.network.fully_local:
+            raise ValueError(f"{self.checkpoint} is incompatible with scale_by={self.scale_by!r}")
 
     def _check_settings(self, settings: dict[str, Any]) -> None:
         _check_closed_settings(self.checkpoint, settings, _SETTINGS)
         window = settings["history_window"]
         if type(window) is not int or window < 1:
             raise ValueError(f"{self.checkpoint}: history_window = {window!r}; it must be a positive integer")
-        if settings["input_size"] != 6 + 12 * window:
+        expected = 6 + 12 * window + (4 if settings["scale_response"] == "absolute" else 0)
+        if settings["input_size"] != expected:
             raise ValueError(
                 f"{self.checkpoint}: input_size = {settings['input_size']!r}; a rigid network with a history "
-                f"window of {window} has {6 + 12 * window} inputs"
+                f"window of {window} has {expected} inputs"
             )
 
     def bind(self, solver: SolverNeDO) -> None:
@@ -111,29 +143,34 @@ class NeDORigidMaximal(LearnedOptimizer):
         world = (
             wp.to_torch(model.body_world) if model.body_world is not None else torch.zeros(body_count, device=device)
         )
-        body_object = torch.as_tensor(body_objects(model), device=device)
-        if self.scale_by == "world":
-            _, compact = np.unique(world.cpu().numpy(), return_inverse=True)
-            group = torch.as_tensor(compact.astype(np.int64), device=device)
+        if self.network.fully_local:
+            group = torch.arange(body_count, device=device)
         else:
+            body_object = torch.as_tensor(body_objects(model), device=device)
             group = body_object
+            if self.scale_by == "world":
+                _, compact = np.unique(world.cpu().numpy(), return_inverse=True)
+                group = torch.as_tensor(compact.astype(np.int64), device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), body_count, group, free, world)
-        with torch.inference_mode(False):
-            self.body_object = body_object.clone()
-            object_count = int(body_object.max()) + 1 if body_count else 0
-            self.object_free_count = group_sum(free.to(torch.float32), body_object, object_count)
-            # bounds of the step scale that a step takes from the last step, [G, 2]
-            radius = math.log(self.network.scale_carry_ratio)
-            self.min_carry_log_scale = self.initial_log_scale - radius
-            self.max_carry_log_scale = self.initial_log_scale + radius
-        self._wp_min_carry_log_scale = wp.from_torch(self.min_carry_log_scale, requires_grad=False)
-        self._wp_max_carry_log_scale = wp.from_torch(self.max_carry_log_scale, requires_grad=False)
-        # arrays that only the kernels use
-        self._body_object = wp.array(body_object.cpu().numpy(), dtype=wp.int32, device=self._device)
-        self._object_free_count = wp.array(self.object_free_count.cpu().numpy(), dtype=float, device=self._device)
-        # largest magnitude and sum of the scaled squares of the force and of the torque per object, [O, 2]
-        self._peak = wp.zeros((object_count, 2), dtype=float, device=self._device)
-        self._scaled_squares = wp.zeros((object_count, 2), dtype=float, device=self._device)
+        if self.network.fully_local:
+            self._ring_offsets, self._ring_sources = dynamic_ring(self.graph, self._device)
+        else:
+            with torch.inference_mode(False):
+                self.body_object = body_object.clone()
+                object_count = int(body_object.max()) + 1 if body_count else 0
+                self.object_free_count = group_sum(free.to(torch.float32), body_object, object_count)
+                # bounds of the step scale that a step takes from the last step, [G, 2]
+                radius = math.log(self.network.scale_carry_ratio)
+                self.min_carry_log_scale = self.initial_log_scale - radius
+                self.max_carry_log_scale = self.initial_log_scale + radius
+            self._wp_min_carry_log_scale = wp.from_torch(self.min_carry_log_scale, requires_grad=False)
+            self._wp_max_carry_log_scale = wp.from_torch(self.max_carry_log_scale, requires_grad=False)
+            # arrays that only the kernels use
+            self._body_object = wp.array(body_object.cpu().numpy(), dtype=wp.int32, device=self._device)
+            self._object_free_count = wp.array(self.object_free_count.cpu().numpy(), dtype=float, device=self._device)
+            # largest magnitude and sum of the scaled squares of the force and of the torque per object, [O, 2]
+            self._peak = wp.zeros((object_count, 2), dtype=float, device=self._device)
+            self._scaled_squares = wp.zeros((object_count, 2), dtype=float, device=self._device)
         # body rotation in whose frame the history vectors are; any value serves an empty history
         identity = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (body_count, 1))
         self._rotation = wp.array(identity, dtype=wp.quat, device=self._device)
@@ -142,8 +179,10 @@ class NeDORigidMaximal(LearnedOptimizer):
         self._direction = wp.zeros((body_count, 6), dtype=float, device=self._device)
 
     def _start_step(self) -> None:
-        """Apply ``history_at_step_start``, then bring a carried step scale back into its bounds."""
+        """Apply the history policy. Only relative scales use carry bounds."""
         self._apply_history_option()
+        if self.network.fully_local:
+            return
         self._launch(
             OK.clamp_log_scale,
             self.graph.group_count,
@@ -165,34 +204,48 @@ class NeDORigidMaximal(LearnedOptimizer):
         body_count = self.graph.node_count
         history = [self._wp_last_gradient, self._wp_last_update, self._wp_older]
         self._launch(OK.transport_rigid_history, body_count, [self._body_q], [self._rotation, *history])
-        self._peak.zero_()
-        self._scaled_squares.zero_()
-        self._launch(
-            OK.evaluate_rigid_gradient,
-            body_count,
-            [self._rotation, self._body_forces, self._body_torques, self._free, self._body_object],
-            [self._gradient, self._peak],
-        )
-        self._launch(
-            OK.accumulate_scaled_squares,
-            body_count,
-            [self._gradient, self._body_object, self._peak],
-            [self._scaled_squares],
-        )
-        self._launch(
-            OK.evaluate_rigid_features,
-            body_count,
-            [
-                self._gradient,
-                *history,
-                self._free,
-                self._body_object,
-                self._peak,
-                self._scaled_squares,
-                self._object_free_count,
-            ],
-            [self._wp_features],
-        )
+        if self.network.fully_local:
+            self._launch(
+                OK.evaluate_rigid_gradient,
+                body_count,
+                [self._rotation, self._body_forces, self._body_torques, self._free, None],
+                [self._gradient, None],
+            )
+            self._launch(
+                OK.evaluate_local_rigid_features,
+                body_count,
+                [self._gradient, *history, self._free, self._ring_offsets, self._ring_sources, self._wp_log_scale],
+                [self._wp_features],
+            )
+        else:
+            self._peak.zero_()
+            self._scaled_squares.zero_()
+            self._launch(
+                OK.evaluate_rigid_gradient,
+                body_count,
+                [self._rotation, self._body_forces, self._body_torques, self._free, self._body_object],
+                [self._gradient, self._peak],
+            )
+            self._launch(
+                OK.accumulate_scaled_squares,
+                body_count,
+                [self._gradient, self._body_object, self._peak],
+                [self._scaled_squares],
+            )
+            self._launch(
+                OK.evaluate_rigid_features,
+                body_count,
+                [
+                    self._gradient,
+                    *history,
+                    self._free,
+                    self._body_object,
+                    self._peak,
+                    self._scaled_squares,
+                    self._object_free_count,
+                ],
+                [self._wp_features],
+            )
         network_direction = self._network(self._features)
         self._launch(
             OK.evaluate_rigid_update,
@@ -252,7 +305,10 @@ def _check_scales(path: Any, settings: dict[str, Any]) -> None:
         scale = settings[key]
         if not (isinstance(scale, float) and math.isfinite(scale) and scale > 0.0):
             raise ValueError(f"{path}: {key} = {scale!r} must be finite and positive")
-    if settings["scale_size"] == 2:
+    if settings["scale_response"] == "absolute":
+        if settings["scale_carry_ratio"] is not None:
+            raise ValueError(f"{path}: absolute scales require scale_carry_ratio = None")
+    elif settings["scale_size"] == 2:
         ratio = settings["scale_carry_ratio"]
         if not (isinstance(ratio, float) and math.isfinite(ratio) and ratio >= 1.0):
             raise ValueError(f"{path}: scale_carry_ratio = {ratio!r} must be finite and at least 1")

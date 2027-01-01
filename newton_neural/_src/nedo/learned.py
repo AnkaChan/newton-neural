@@ -49,8 +49,8 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the file of the package.
-        scale_by: Nodes that share one step scale. G12 uses one scale per vertex. Rigid pools
-            the scale head per world or articulation and normalizes gradients per object.
+        scale_by: G12 uses one scale per vertex. The local rigid network uses one group per body.
+            Its gradient RMS uses the dynamic bodies in the closed one-ring of the joint graph.
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
             step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
@@ -201,9 +201,9 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         ieee = Float32Products(tensor_float=False) if device_type == "cuda" else nullcontext()
         with SWITCH_LOCK, ieee, torch.autocast(device_type, enabled=False):
             direction, log_scale = self.network(*inputs)
-        old_log_scale = inputs[-1]
+        # Check the learned log scale for absolute heads and the increment for relative heads.
+        old_log_scale = 0.0 if self.network.fully_local else inputs[-1]
         error = 0.0
-        # Compare both the direction and the change in log scale to the FP32 reference.
         for value, expected in ((outputs[0], direction), (outputs[1] - old_log_scale, log_scale - old_log_scale)):
             if value.numel():
                 current = ((value - expected).abs().max() / expected.abs().max().clamp_min(1.0)).item()
