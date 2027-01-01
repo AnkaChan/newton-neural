@@ -128,7 +128,6 @@ class NeDORigidMaximal(LearnedOptimizer):
         """Attach to ``solver``: the joint graph, the object and the normalisation group of each body, and a fresh
         history."""
         super().bind(solver)
-        self._deploy(solver)
         model = solver.model
         device = torch.device(wp.device_to_torch(model.device))
         body_count = int(model.body_count)
@@ -152,6 +151,7 @@ class NeDORigidMaximal(LearnedOptimizer):
                 _, compact = np.unique(world.cpu().numpy(), return_inverse=True)
                 group = torch.as_tensor(compact.astype(np.int64), device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), body_count, group, free, world)
+        self._deploy(solver, precision=solver.rigid_precision, backend=solver._rigid_inference_backend)
         if self.network.fully_local:
             self._ring_offsets, self._ring_sources = dynamic_ring(self.graph, self._device)
         else:

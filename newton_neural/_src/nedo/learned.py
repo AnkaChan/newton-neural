@@ -122,20 +122,29 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         raise NotImplementedError
 
     # --------------------------------------------------------------------------------------------- deployment
-    def _deploy(self, solver: SolverNeDO, *, backend: str = "torch") -> None:
+    def _deploy(self, solver: SolverNeDO, *, precision: Precision, backend: str = "torch") -> None:
         """Move the network to the device of ``solver`` and build its call under the precision and the compile
         option of the solver. The first call after this is checked against eager IEEE float32."""
         device = torch.device(wp.device_to_torch(solver.model.device))
         self.network.to(device)
-        self.precision = solver.precision
+        self.precision = precision
         self.compiled = solver.compiled
         dtype = AUTOCAST_DTYPES.get(self.precision)
         deployed = self.network if dtype is None else _with_linear_dtype(self.network, dtype)
         self._fused_trunk = None
+        self._fused_network = None
+        self._checked = False
         if backend != "torch":
             from .fused import prepare_fused  # noqa: PLC0415
 
-            self._fused_trunk = prepare_fused(deployed, self.graph, self.precision, backend)
+            fused_call = prepare_fused(deployed, self.graph, self.precision, backend)
+            if fused_call is not None and deployed.fully_local:
+                # The local rigid kernel includes both heads. Particle heads still run in PyTorch.
+                self.inference_backend = "fused"
+                self._fused_network = fused_call
+                self._deployed_call = fused_call
+                return
+            self._fused_trunk = fused_call
         fused = self._fused_trunk is not None
         self.inference_backend = "fused" if fused else "torch"
         device_type = device.type
@@ -157,7 +166,6 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         if self.compiled:
             forward = torch.compile(with_own_code(forward), fullgraph=True, dynamic=False)
         self._deployed_call = forward
-        self._checked = False
 
     def _network(self, features: Tensor) -> wp.array2d[float]:
         """Run the deployed network on the node inputs ``features``. Return a Warp view of its direction [N, V]
@@ -172,7 +180,9 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             graph.inv_group_size,
             self.log_scale,
         )
-        if features.device.type != "cuda":
+        if self._fused_network is not None:
+            outputs = self._deployed_call(features)
+        elif features.device.type != "cuda":
             outputs = self._deployed_call(*inputs)
         else:
             with SWITCH_LOCK, Float32Products(tensor_float=self.precision is not Precision.FP32):

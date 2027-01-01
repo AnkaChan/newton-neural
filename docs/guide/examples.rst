@@ -93,6 +93,27 @@ The NeDO examples take Newton's standard example flags. They have no ``--train-s
 ``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``
 and ``--inference-backend``.
 
+Rigid inference in SolverNeDO
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The default ``rigid_inference_backend="auto"`` uses fused inference for the fully local
+rigid checkpoint with 46 inputs and width 256 on CUDA devices with compute capability
+8.0 or later and Triton installed. It supports TF32 and FP16. Other configurations
+use PyTorch, including the shared-scale checkpoints. Read ``solver.rigid_inference_backend``
+to check the selected backend. Use ``"torch"`` to disable fusion or ``"fused"`` to require it.
+
+Use ``rigid_precision`` and ``deformable_precision`` to override ``precision`` independently.
+Both networks default to TF32 on CUDA with Triton and FP32 otherwise. The solver keeps
+the history, residuals, neighbor reductions and physical state in FP32.
+After a warm-up step the caller can capture one full time step in a CUDA graph.
+
+.. code-block:: python
+
+   from newton_neural.nedo import SolverNeDO
+
+   solver = SolverNeDO(model, rigid_precision="fp16", deformable_precision="tf32")
+   reference = SolverNeDO(model, rigid_precision="fp32", rigid_inference_backend="torch", compile=False)
+
 Deformable inference in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -111,8 +132,8 @@ To compare both paths with the same collision detector, run the cloth on boxes e
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend torch --viewer null --num-frames 180 --test
 
 The ``precision`` option still selects the product precision. The ``compile`` option controls
-``torch.compile`` for the PyTorch portion of the network. The fused path keeps the direction
-and step scale heads in PyTorch. It leaves the rigid optimizer unchanged. Warm up one step
+``torch.compile`` for the PyTorch portion of the network. The fused particle path keeps the direction
+and step scale heads in PyTorch. Its backend selection is independent of rigid inference. Warm up one step
 before recording a full ``solver.step`` with ``wp.ScopedCapture``.
 
 Particle self-contact in SolverNeDO

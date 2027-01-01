@@ -1208,6 +1208,38 @@ def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> Non
             test.assertLess(float(s0.particle_q.numpy()[:, 2].max()), model.particle_q.numpy()[:, 2].max())
 
 
+def test_independent_precisions(test: TestSolverNeDO, device: torch.device) -> None:
+    """A network override takes precedence over the shared setting and leaves the other side alone."""
+    model = _box_model(device, height=0.3, cloth=True)
+    default = SolverNeDO(model, compile=False)
+    for options, particle, rigid in (
+        ({"rigid_precision": "fp32"}, default.deformable_precision, Precision.FP32),
+        ({"deformable_precision": "fp32"}, Precision.FP32, default.rigid_precision),
+        ({"precision": "fp16", "rigid_precision": Precision.FP32}, Precision.FP16, Precision.FP32),
+        ({"precision": "fp32", "deformable_precision": "fp16"}, Precision.FP16, Precision.FP32),
+        ({"rigid_precision": "fp16", "deformable_precision": "fp32"}, Precision.FP32, Precision.FP16),
+    ):
+        with test.subTest(options=options):
+            solver = SolverNeDO(model, compile=False, **options)
+            test.assertEqual(solver.precision, particle)
+            test.assertEqual(solver.deformable_precision, particle)
+            test.assertEqual(solver.particle_optimizer.precision, particle)
+            test.assertEqual(solver.rigid_precision, rigid)
+            test.assertEqual(solver.rigid_optimizer.precision, rigid)
+            if particle is Precision.FP32:
+                test.assertEqual(solver.inference_backend, "torch")
+            else:
+                test.assertEqual(solver.inference_backend, default.inference_backend)
+
+    tf32 = Precision.TF32 if device.type == "cuda" else Precision.FP32
+    rigid_only = SolverNeDO(_box_model(device), rigid_precision="tf32", deformable_precision="fp16")
+    test.assertEqual(rigid_only.precision, tf32)
+    test.assertEqual(rigid_only.rigid_optimizer.precision, tf32)
+    for key in ("deformable_precision", "rigid_precision"):
+        with test.assertRaisesRegex(ValueError, "precision|Precision"):
+            SolverNeDO(model, **{key: "fp8"})
+
+
 def test_eager_without_triton(test: TestSolverNeDO, device: torch.device) -> None:
     """The default CUDA solver can step without Inductor's Triton backend."""
     model = _cloth_model(device, 3)
@@ -2179,6 +2211,68 @@ def test_contact_laws(test: TestSolverNeDO, device: torch.device) -> None:
     test.assertGreater(force["quadratic"], 1.2 * force["cubic"])
 
 
+def test_rigid_backend_options(test: TestSolverNeDO, device: torch.device) -> None:
+    """Rigid fallback and strict selection are independent of particle inference."""
+    model = _box_model(device, cloth=True)
+    with test.assertRaisesRegex(ValueError, "rigid_inference_backend"):
+        SolverNeDO(model, rigid_inference_backend="unknown")
+    with test.assertRaisesRegex(ValueError, "Fused NeDO rigid"):
+        SolverNeDO(model, rigid_precision="fp32", rigid_inference_backend="fused")
+    for mode in ("fp32", "bf16"):
+        solver = SolverNeDO(model, rigid_precision=mode)
+        test.assertEqual(solver.rigid_inference_backend, "torch")
+    legacy = NeDORigidMaximal(scale_by="world")
+    solver = SolverNeDO(model, rigid_optimizer=legacy)
+    test.assertEqual(solver.rigid_inference_backend, "torch")
+    test.assertEqual(solver.inference_backend, SolverNeDO(model, rigid_inference_backend="torch").inference_backend)
+    solver = SolverNeDO(model, inference_backend="torch")
+    test.assertEqual(solver.inference_backend, "torch")
+    supported = (
+        device.type == "cuda"
+        and importlib.util.find_spec("triton")
+        and torch.cuda.get_device_capability(device)[0] >= 8
+    )
+    test.assertEqual(solver.rigid_inference_backend, "fused" if supported else "torch")
+
+
+def test_rigid_backends(test: TestSolverNeDO, device: torch.device) -> None:
+    """Compare local directions, both scales and a captured trajectory on an incomplete tile."""
+    if importlib.util.find_spec("triton") is None or torch.cuda.get_device_capability(device)[0] < 8:
+        test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
+    model = _chain_model(device, 7, free_boxes=2)
+    for precision, backend in (("fp32", "torch"), ("tf32", "fused"), ("fp16", "fused")):
+        solver = SolverNeDO(
+            model, rigid_precision=precision, rigid_inference_backend=backend, iterations=4, compile=False
+        )
+        test.assertEqual(solver.rigid_inference_backend, backend)
+        opt = solver.rigid_optimizer
+        src, dst, control = model.state(), model.state(), model.control()
+        dt = 1.0 / 300.0
+        solver.step(src, dst, control, None, dt)
+        test.assertTrue(opt._checked)
+        if backend == "fused":
+            with solver._work.scope():
+                # Exercise a nonzero history and distinct inputs to the two triplets.
+                f = torch.linspace(-1.0, 1.0, opt._features.numel(), device=device).view_as(opt._features)
+                g = opt.graph
+                args = (f, g.source, g.target, g.inv_degree, g.group, g.inv_group_size, opt.log_scale)
+                opt._check(args, opt._fused_network(f))
+        with wp.ScopedCapture(device=model.device) as capture:
+            solver.step(src, dst, control, None, dt)
+            src.assign(dst)
+        solver.reset(src)
+        src.assign(model.state())
+        for _ in range(10):
+            wp.capture_launch(capture.graph)
+        q = dst.body_q.numpy().copy()
+        if backend == "torch":
+            reference = q
+        else:
+            np.testing.assert_allclose(q, reference, rtol=0, atol=1e-3)
+            test.assertTrue(torch.isfinite(opt.older).all().item())
+            test.assertTrue(torch.isfinite(opt.log_scale).all().item())
+
+
 def test_deformable_backends(test: TestSolverNeDO, device: torch.device) -> None:
     """Compare two groups and a partial final tile, with changing inputs through the same graph."""
     model = layered_cloth_model(device, 0.02, copies=2)
@@ -2365,6 +2459,8 @@ for _name, _function in (
     ("test_step_contacts", test_step_contacts),
     ("test_world_and_solver_isolation", test_world_and_solver_isolation),
     ("test_default_solver_steps", test_default_solver_steps),
+    ("test_rigid_backend_options", test_rigid_backend_options),
+    ("test_independent_precisions", test_independent_precisions),
     ("test_constructor_checks", test_constructor_checks),
     ("test_fixed_joint_penalty", test_fixed_joint_penalty),
     ("test_rigid_chain_follows_the_vbd_reference", test_rigid_chain_follows_the_vbd_reference),
@@ -2442,6 +2538,7 @@ add_function_test(
 )
 add_function_test(TestSolverNeDO, "test_grid_capture", test_grid_capture, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_deformable_backends", test_deformable_backends, devices=get_cuda_test_devices())
+add_function_test(TestSolverNeDO, "test_rigid_backends", test_rigid_backends, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_local_rigid_graph", test_local_rigid_graph, devices=get_cuda_test_devices())
 add_function_test(TestSolverNeDO, "test_precisions", test_precisions, devices=get_cuda_test_devices())
 add_function_test(
