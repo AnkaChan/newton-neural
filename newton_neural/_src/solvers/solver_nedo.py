@@ -3,7 +3,8 @@
 
 """``SolverNeDO``: the Newton solver of the Neural Dynamics Optimizer.
 
-The solver uses the collision schedules, predictors, truncation and velocity updates of ``SolverVBD``.
+The solver uses the collision schedules, predictors and velocity updates of ``SolverVBD``.
+Particle self-contact refreshes the truncation planes at each iterate unless rigid-soft DAT is active.
 Each iteration evaluates forces on one configuration. Both optimizers propose changes before either
 side moves. Both commit the changes that remain after truncation.
 
@@ -39,6 +40,9 @@ INITIALIZATION = ("inertia-adaptive", "inertia-full", "inertia-velocity-only")
 CONTACT_PENALTY = {"cubic": K.CONTACT_PENALTY_CUBIC, "quadratic": K.CONTACT_PENALTY_QUADRATIC}
 """Values of ``contact_penalty`` with the constant that the kernels take."""
 
+_SELF_CONTACT_MARGIN = 0.002
+_SELF_CONTACT_GAP = 0.003
+
 BODY_ADAPTIVE_SCALE_START = 1.0
 """Adaptive scale of a body that has no last step: the full gravity, as in the training of NeDO rigid."""
 
@@ -60,7 +64,6 @@ class SolverNeDO(SolverVBD):
     No multipliers enter the learned update.
 
     An explicit ``iterations=0`` skips the optimizers and leaves output particle positions untouched.
-    An omitted ``particle_self_contact_gap`` is zero. The self-contact margin sets the interaction distance.
 
     For :attr:`newton.JointType.DISTANCE`, NeDO applies ``rigid_joint_linear_ke`` and ``rigid_joint_linear_kd``
     to the anchor distance outside the joint limits. Each iteration projects supported mimic joints after
@@ -79,8 +82,12 @@ class SolverNeDO(SolverVBD):
             NeDO deformable trained with. ``"quadratic"``: ``N = k p``, the penalty of Newton's solvers.
             Body-body contact always has Newton's quadratic penalty at the margins of the scene, the law that
             NeDO rigid trained with.
-        particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
-            of the package.
+        particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the fully local
+            G12 weights of the package.
+        particle_enable_self_contact: Enable particle self-contact. Defaults to ``False``.
+        particle_self_contact_margin: Interaction distance in meters. Defaults to 0.002 (2 mm).
+        particle_self_contact_gap: Extra distance in meters for detection only. Defaults to 0.003 (3 mm),
+            giving a 5 mm query radius with the default margin. Pass 0.0 to detect only within the margin.
         particle_self_contact_detector: With self-contact enabled, ``"auto"`` uses the Triton hash grid
             for CUDA triangle meshes and Newton's BVH otherwise. Choose ``"bvh"`` to force the BVH or
             ``"hash_grid"`` to require a CUDA triangle mesh. If Triton is missing, both grid paths warn
@@ -88,19 +95,28 @@ class SolverNeDO(SolverVBD):
         rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigidMaximal` with the weights of the
             package. NeDO rigid is an experiment: it may change drastically at any time, and its performance is
             not guaranteed.
-        precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
-            ``None`` uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
-        inference_backend: Deformable inference. ``"auto"`` uses the fused Triton trunk for supported
+        precision: Shared network product precision, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
+            The per-network options take precedence. On CPU, ``"tf32"`` resolves to ``"fp32"``.
+        particle_precision: Override ``precision`` for the particle network only. With neither option set,
+            G12 uses ``"fp16"`` on CUDA with Triton and ``"fp32"`` otherwise.
+        rigid_precision: Override ``precision`` for the rigid network only. With neither option set,
+            the rigid network uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
+        particle_inference_backend: Particle inference. ``"auto"`` uses fused Triton inference for supported
             CUDA models and falls back to ``"torch"``. ``"fused"`` requires a supported model and device.
+        rigid_inference_backend: Rigid inference. Use ``"auto"`` for fusion when supported, ``"torch"``
+            for PyTorch or ``"fused"`` to require fusion.
         compile: Use ``torch.compile`` for the PyTorch parts of each network. The default enables it
             on CUDA when Triton is installed.
 
     Attributes:
         rigid_optimizer: The optimizer of the bodies, or ``None`` when the solver moves no body.
         particle_optimizer: The optimizer of the particles, or ``None`` when the model has no particle.
-        precision: Resolved :class:`~newton_neural.models.Precision`.
-        inference_backend: Resolved deformable backend, or ``None`` for a custom or absent particle optimizer.
-        compiled: Whether the networks run through ``torch.compile``.
+        precision: Resolved particle network precision, or rigid precision for a rigid-only model.
+        particle_precision: Resolved precision for the particle network.
+        rigid_precision: Resolved precision for the rigid network.
+        particle_inference_backend: Resolved particle backend, or ``None`` for a custom or absent particle optimizer.
+        rigid_inference_backend: Resolved rigid backend, or ``None`` for a custom or absent rigid optimizer.
+        compiled: Whether to use ``torch.compile`` for PyTorch inference.
     """
 
     # Newton 1.9 opts solvers into reduced contacts by default. NeDO has been
@@ -120,8 +136,8 @@ class SolverNeDO(SolverVBD):
         particle_optimizer: NeuralDynamicsOptimizer | None = None,
         particle_enable_self_contact: bool = False,
         particle_self_contact_detector: str = "auto",
-        particle_self_contact_margin: float | None = None,
-        particle_self_contact_gap: float | None = None,
+        particle_self_contact_margin: float | None = _SELF_CONTACT_MARGIN,
+        particle_self_contact_gap: float | None = _SELF_CONTACT_GAP,
         particle_vertex_contact_buffer_size: int = 32,
         particle_edge_contact_buffer_size: int = 64,
         particle_edge_parallel_epsilon: float = 1.0e-5,
@@ -139,21 +155,27 @@ class SolverNeDO(SolverVBD):
         collision_frequency: Mapping[SolverBase.CollisionSlot, int] | None = None,
         collision_frequency_type: Mapping[SolverBase.CollisionSlot, SolverBase.CollisionFrequencyType] | None = None,
         precision: Precision | str | None = None,
+        particle_precision: Precision | str | None = None,
+        rigid_precision: Precision | str | None = None,
         compile: bool | None = None,
-        inference_backend: str = "auto",
+        particle_inference_backend: str = "auto",
+        rigid_inference_backend: str = "auto",
     ) -> None:
         if initialization not in INITIALIZATION:
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
         if contact_penalty not in CONTACT_PENALTY:
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
-        if inference_backend not in ("auto", "torch", "fused"):
-            raise ValueError("inference_backend must be one of 'auto', 'torch', 'fused'")
-        if inference_backend == "fused" and (
-            not model.particle_count
-            or (particle_optimizer is not None and not isinstance(particle_optimizer, NeDODeformable))
-        ):
-            raise ValueError("inference_backend='fused' requires a NeDODeformable particle optimizer")
-        self._inference_backend = inference_backend
+        if particle_inference_backend not in ("auto", "torch", "fused"):
+            raise ValueError("particle_inference_backend must be one of 'auto', 'torch', 'fused'")
+        if rigid_inference_backend not in ("auto", "torch", "fused"):
+            raise ValueError("rigid_inference_backend must be one of 'auto', 'torch', 'fused'")
+        self._rigid_inference_backend = rigid_inference_backend
+        uses_g12 = model.particle_count > 0 and (
+            particle_optimizer is None or isinstance(particle_optimizer, NeDODeformable)
+        )
+        if particle_inference_backend == "fused" and not uses_g12:
+            raise ValueError("particle_inference_backend='fused' requires a NeDODeformable particle optimizer")
+        self._particle_inference_backend = particle_inference_backend
         detector = resolve_detector(model, particle_enable_self_contact, particle_self_contact_detector)
         if int(model.tendon_count) > 0:
             raise NotImplementedError(
@@ -168,10 +190,26 @@ class SolverNeDO(SolverVBD):
         # tolerance, so use the FP32 reference precision when Triton is unavailable.
         cuda_with_triton = model.device.is_cuda and importlib.util.find_spec("triton") is not None
         self.compiled = cuda_with_triton if compile is None else bool(compile)
-        default_precision = Precision.TF32 if cuda_with_triton else Precision.FP32
-        self.precision = default_precision if precision is None else Precision(precision)
-        if self.precision is Precision.TF32 and not model.device.is_cuda:
-            self.precision = Precision.FP32  # TF32 is CUDA-only
+        shared = Precision(precision) if precision is not None else None
+
+        def resolve_precision(override: Precision | str | None, default: Precision) -> Precision:
+            mode = Precision(override) if override is not None else shared or default
+            if mode is Precision.TF32 and not model.device.is_cuda:
+                return Precision.FP32
+            return mode
+
+        rigid_default = Precision.TF32 if cuda_with_triton else Precision.FP32
+        particle_default = Precision.FP16 if cuda_with_triton and uses_g12 else rigid_default
+        self.particle_precision = resolve_precision(particle_precision, particle_default)
+        self.rigid_precision = resolve_precision(rigid_precision, rigid_default)
+        # Preserve the single precision attribute for callers that inspect the active network.
+        self.precision = self.particle_precision if model.particle_count else self.rigid_precision
+
+        # Always pass both distances. Newton 1.8 treats a margin alone as a legacy query radius.
+        if particle_self_contact_margin is None:
+            particle_self_contact_margin = _SELF_CONTACT_MARGIN
+        if particle_self_contact_gap is None:
+            particle_self_contact_gap = _SELF_CONTACT_GAP
 
         with warnings.catch_warnings():
             # Select the VBD penalty branch where it exists. Newer VBD supplies geometry and
@@ -187,7 +225,7 @@ class SolverNeDO(SolverVBD):
                 integrate_with_external_rigid_solver=integrate_with_external_rigid_solver,
                 particle_enable_self_contact=particle_enable_self_contact,
                 particle_self_contact_margin=particle_self_contact_margin,
-                particle_self_contact_gap=0.0 if particle_self_contact_gap is None else particle_self_contact_gap,
+                particle_self_contact_gap=particle_self_contact_gap,
                 particle_vertex_contact_buffer_size=particle_vertex_contact_buffer_size,
                 particle_edge_contact_buffer_size=particle_edge_contact_buffer_size,
                 particle_edge_parallel_epsilon=particle_edge_parallel_epsilon,
@@ -229,8 +267,6 @@ class SolverNeDO(SolverVBD):
                 self.trimesh_collision_info,
                 vbd_access.self_contact_filters(self),
                 particle_edge_parallel_epsilon,
-                # External exclusion maps may remove only one direction of an edge pair.
-                directed_edges=bool(particle_external_edge_contact_filtering_map),
             )
 
         self._data = NeDOStateData()
@@ -273,9 +309,15 @@ class SolverNeDO(SolverVBD):
             self._unused_body_forces = wp.zeros(1, dtype=wp.vec3, device=device)
             self._no_body_q = wp.empty(0, dtype=wp.transform, device=device)
 
+        if rigid_inference_backend == "fused" and (
+            not self._integrate_bodies
+            or (rigid_optimizer is not None and not isinstance(rigid_optimizer, NeDORigidMaximal))
+        ):
+            raise ValueError("rigid_inference_backend='fused' requires a NeDORigidMaximal optimizer")
         self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeDORigidMaximal, self._integrate_bodies)
         self.particle_optimizer = self._bind_optimizer(particle_optimizer, NeDODeformable, has_particles)
-        self.inference_backend = getattr(self.particle_optimizer, "inference_backend", None)
+        self.rigid_inference_backend = getattr(self.rigid_optimizer, "inference_backend", None)
+        self.particle_inference_backend = getattr(self.particle_optimizer, "inference_backend", None)
         # Share the Warp stream and use a private Torch pool during caller capture.
         self._work = GraphedWork(None, device, use_cuda_graph=False)
 
@@ -298,8 +340,10 @@ class SolverNeDO(SolverVBD):
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
             f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
-            f"precision={self.precision.value!r}, compiled={self.compiled}, "
-            f"inference_backend={self.inference_backend!r})"
+            f"particle_precision={self.particle_precision.value!r}, "
+            f"rigid_precision={self.rigid_precision.value!r}, "
+            f"rigid_inference_backend={self.rigid_inference_backend!r}, "
+            f"compiled={self.compiled}, particle_inference_backend={self.particle_inference_backend!r})"
         )
 
     def _bind_optimizer(
@@ -643,10 +687,45 @@ class SolverNeDO(SolverVBD):
                 device=self.device,
             )
 
+    def _apply_incremental_dat(self, state: newton.State) -> None:
+        """Rebuild separating planes at each accepted iterate, keeping the candidate set fixed."""
+        self.truncation_ts.fill_(1.0)
+        model = self.model
+        gamma = self.dat_conservative_bound_relaxation
+        wp.launch(
+            vbd_access.apply_planar_truncation_parallel_by_collision,
+            dim=self.particle_self_contact_evaluation_kernel_launch_size,
+            inputs=[
+                state.particle_q,
+                self._particle_update,
+                model.tri_indices,
+                model.edge_indices,
+                self.trimesh_collision_info,
+                gamma,
+            ],
+            outputs=[self.truncation_ts],
+            device=self.device,
+        )
+        wp.launch(
+            K.apply_incremental_dat,
+            dim=model.particle_count,
+            inputs=[
+                self.pos_prev_collision_detection,
+                state.particle_q,
+                self._particle_update,
+                self.truncation_ts,
+                self._self_contact_query_radius * gamma * 0.5,
+            ],
+            outputs=[self.particle_displacements, state.particle_q, self._particle_applied],
+            device=self.device,
+        )
+
     def _apply_updates(self, state_in: newton.State, contacts: newton.Contacts | None, dt: float) -> None:
         """Measure the changes across the whole iteration. Either DAT pass can move both sides."""
         model = self.model
-        if self.particle_optimizer is not None:
+        # Joint rigid-soft DAT must keep both sides on VBD's shared trajectory.
+        incremental = self.particle_enable_self_contact and not self.rigid_soft_enable_dat
+        if self.particle_optimizer is not None and not incremental:
             wp.copy(self._particle_q_before, state_in.particle_q)
         if self.rigid_optimizer is not None:
             if self._measure_body_change:
@@ -672,7 +751,9 @@ class SolverNeDO(SolverVBD):
                     self._projection_deltas,
                     dt,
                 )
-        if self.particle_optimizer is not None:
+        if self.particle_optimizer is not None and incremental:
+            self._apply_incremental_dat(state_in)
+        elif self.particle_optimizer is not None:
             wp.launch(
                 K.add_particle_update,
                 dim=model.particle_count,

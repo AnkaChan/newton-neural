@@ -104,11 +104,12 @@ class NeDORigidMaximal(LearnedOptimizer):
         scale_by: str | None = None,
         history_at_step_start: str | None = None,
     ) -> None:
+        if scale_by is not None and scale_by not in self.scale_by_values:
+            raise ValueError(f"scale_by must be one of {self.scale_by_values}, got {scale_by!r}")
         if checkpoint is None and scale_by in ("world", "articulation"):
             checkpoint = WEIGHTS / "nedo_rigid_world.pt"
-        super().__init__(checkpoint=checkpoint, scale_by=scale_by, history_at_step_start=history_at_step_start)
-        if scale_by is None:
-            self.scale_by = "body" if self.network.fully_local else "world"
+        super().__init__(checkpoint=checkpoint, history_at_step_start=history_at_step_start)
+        self.scale_by = scale_by or ("body" if self.network.fully_local else "world")
         if (self.scale_by == "body") != self.network.fully_local:
             raise ValueError(f"{self.checkpoint} is incompatible with scale_by={self.scale_by!r}")
 
@@ -128,7 +129,6 @@ class NeDORigidMaximal(LearnedOptimizer):
         """Attach to ``solver``: the joint graph, the object and the normalisation group of each body, and a fresh
         history."""
         super().bind(solver)
-        self._deploy(solver)
         model = solver.model
         device = torch.device(wp.device_to_torch(model.device))
         body_count = int(model.body_count)
@@ -152,6 +152,7 @@ class NeDORigidMaximal(LearnedOptimizer):
                 _, compact = np.unique(world.cpu().numpy(), return_inverse=True)
                 group = torch.as_tensor(compact.astype(np.int64), device=device)
         self._set_graph(torch.as_tensor(pairs, device=device), body_count, group, free, world)
+        self._deploy(solver, precision=solver.rigid_precision, backend=solver._rigid_inference_backend)
         if self.network.fully_local:
             self._ring_offsets, self._ring_sources = dynamic_ring(self.graph, self._device)
         else:

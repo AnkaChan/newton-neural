@@ -5,8 +5,9 @@
 
 Use ``SolverNeDO`` to step rigid bodies, cloth and soft bodies. It supports the step interface and a subset
 of the options of ``newton.solvers.SolverVBD``. Each iteration evaluates forces once. ``NeDORigidMaximal`` updates
-bodies and ``NeDODeformable`` updates particles. Both optimizers use ``NeDONetwork`` and load the packaged weights
-unless you pass a checkpoint. For a custom checkpoint, pass ``history_at_step_start`` explicitly to match training.
+bodies and ``NeDODeformable`` updates particles with the fully local G12 network. Both optimizers load
+the packaged weights by default. A custom particle checkpoint must use the G12 architecture.
+For a custom checkpoint, pass ``history_at_step_start`` explicitly to match training.
 Both optimizers default to ``"carry"`` even if the checkpoint metadata specifies ``"keep_scale"``.
 
 The default rigid checkpoint uses a local network of width 256 trained for 1,000,000 updates. Each body

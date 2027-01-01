@@ -61,11 +61,7 @@ class Example(ExampleNeDO):
             build_model(),
             sim_dt=1.0 / 300.0,
             camera=look_at((0.66, -0.66, 0.52), (0.0, 0.0, 0.17)),
-            solver_options={
-                "particle_enable_self_contact": True,
-                "particle_self_contact_margin": 0.005,
-                "particle_self_contact_gap": 0.005,
-            },
+            solver_options={"particle_enable_self_contact": True},
             pipeline_options={"soft_contact_gap": 0.01},
         )
 

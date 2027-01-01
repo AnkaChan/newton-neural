@@ -3,8 +3,8 @@
 
 """Warp kernels of the two learned optimizers: everything of an iteration but the network.
 
-The network runs in PyTorch. Its inputs, the step from its outputs and the history are per-node arithmetic and
-reductions per group; these kernels compute them on the arrays that the network reads and writes, with no copy.
+The kernels prepare the inputs, apply the step and store the history directly in the arrays that the network
+uses. G12 normalizes gradients over a closed one-ring. Rigid bodies use reductions per object.
 
 A vector of a node (a gradient, an update) is a row of a 2D float array: 3 values for a particle, 6 values for a
 body (translation, then rotation). A reduction per group is an atomic operation of one thread per node, so the
@@ -105,14 +105,6 @@ def object_rms(peak: float, scaled_squares: float, free_count: float) -> float:
     return at_least(peak * wp.sqrt(scaled_squares / (3.0 * wp.max(free_count, 1.0))), _TINY)
 
 
-@wp.func
-def group_rms(peak: float, scaled_squares: float, free_count: float) -> float:
-    """RMS of the gradient over the free coordinates of a group of particles; see :func:`object_rms`."""
-    mean_square = scaled_squares / wp.max(3.0 * free_count, 1.0)
-    return at_least(peak * wp.sqrt(at_least(mean_square, _TINY)), _TINY)
-
-
-# ---------------------------------------------------------------------------------------------- gradient RMS
 @wp.kernel
 def accumulate_scaled_squares(
     gradient: wp.array2d[float],  # [N, 3 parts]
@@ -357,24 +349,6 @@ def evaluate_applied_direction(
 
 
 # ------------------------------------------------------------------------------------------- NeDO deformable
-@wp.kernel
-def evaluate_particle_gradient(
-    particle_forces: wp.array[wp.vec3],
-    free: wp.array[wp.bool],
-    group: wp.array[int],
-    # outputs
-    gradient: wp.array2d[float],  # [P, 3]: zero on a kinematic particle
-    peak: wp.array2d[float],  # [G, 1], zero on entry
-):
-    """The gradient of each particle in the world frame, and its largest magnitude per group."""
-    p = wp.tid()
-    value = wp.vec3(0.0)
-    if free[p]:
-        value = -particle_forces[p]
-    write3(gradient, p, 0, value)
-    wp.atomic_max(peak, group[p], 0, largest_magnitude(value))
-
-
 @wp.func
 def to_local(frame: wp.mat33, v: wp.vec3) -> wp.vec3:
     """``F^T v``: a world vector in the local frame ``F`` (columns: two tangents, normal)."""
@@ -386,28 +360,53 @@ def to_local(frame: wp.mat33, v: wp.vec3) -> wp.vec3:
 
 
 @wp.kernel
+def particle_ring_gradient(forces: wp.array[wp.vec3], free: wp.array[wp.bool], gradient: wp.array2d[float]):
+    i = wp.tid()
+    value = wp.vec3(0.0)
+    if free[i]:
+        value = -forces[i]
+    write3(gradient, i, 0, value)
+
+
+@wp.func
+def ring_denominator(
+    i: int, gradient: wp.array2d[float], source: wp.array[int], row_ptr: wp.array[int], free: wp.array[wp.bool]
+):
+    # Closed one-ring of free XYZ coordinates. Scale before squaring and apply the G12 soft floor.
+    peak = float(0.001)
+    count = int(0)
+    for k in range(row_ptr[i], row_ptr[i + 1]):
+        j = source[k]
+        if free[j]:
+            peak = wp.max(peak, largest_magnitude(read3(gradient, j, 0)))
+            count += 1
+    total = float(0.0)
+    for k in range(row_ptr[i], row_ptr[i + 1]):
+        v = read3(gradient, source[k], 0) / peak
+        total += wp.dot(v, v)
+    floor = 0.001 / peak
+    return peak * wp.sqrt(total / float(3 * wp.max(1, count)) + floor * floor)
+
+
+@wp.kernel
 def evaluate_particle_features(
     gradient: wp.array2d[float],
     last_gradient: wp.array2d[float],
     last_update: wp.array2d[float],
     older: wp.array2d[float],  # [P, 6 (history_window - 1)]: the pairs before the last pair, newest first
     frames: wp.array[wp.mat33],
-    group: wp.array[int],
-    peak: wp.array2d[float],
-    scaled_squares: wp.array2d[float],
-    free_count: wp.array[float],
-    log_scale: wp.array2d[float],  # [G, 1]
+    log_scale: wp.array2d[float],  # [P, 1]
+    source: wp.array[int],
+    row_ptr: wp.array[int],
+    free: wp.array[wp.bool],
     # output
-    features: wp.array2d[float],  # [P, 3 + 6 history_window], or one more for the gradient size
+    features: wp.array2d[float],  # [P, 23]
 ):
-    """Node inputs of NeDO deformable. The vectors are in the local frame of the particle: the gradient, then the
-    (gradient, update) pairs of the last ``history_window`` iterations, newest first. A gradient is over the
-    gradient RMS of the group, an update over the step scale of the group. A network with one more input also
-    reads the base-10 logarithm of the gradient RMS of the group. Every value is soft-clipped."""
+    """Normalize gradients over the closed one-ring and updates by the vertex's previous step scale.
+    Append the clipped log magnitude and the unmodified previous log step scale."""
     p = wp.tid()
-    g = group[p]
-    rms = group_rms(peak[g, 0], scaled_squares[g, 0], free_count[g])
-    scale = wp.exp(log_scale[g, 0])
+    rms = ring_denominator(p, gradient, source, row_ptr, free)
+    scale = wp.max(wp.exp(log_scale[p, 0]), 1.17549435e-38)
     frame = frames[p]
     current = read3(gradient, p, 0)
     last = read3(last_gradient, p, 0)
@@ -426,26 +425,25 @@ def evaluate_particle_features(
         for c in range(3):
             features[p, 9 + start + c] = soft_clip(old_gradient[c])
             features[p, 12 + start + c] = soft_clip(old_update[c] / scale)
-    if features.shape[1] > 9 + width:
-        features[p, 9 + width] = soft_clip(wp.log10(rms))
+    features[p, 9 + width] = soft_clip(wp.log10(rms))
+    features[p, 10 + width] = log_scale[p, 0]
 
 
 @wp.kernel
 def evaluate_particle_update(
     network_direction: wp.array2d[float],  # [P, 3]
-    new_log_scale: wp.array2d[float],  # [G, 1]
+    new_log_scale: wp.array2d[float],  # [P, 1]
     frames: wp.array[wp.mat33],
     free: wp.array[wp.bool],
-    group: wp.array[int],
     # output
     proposed: wp.array2d[float],  # [P, 3]: the step in the world frame, zero on a kinematic particle
 ):
-    """The step of each particle: its direction times the step scale of its group, turned into the world frame."""
+    """The step of each particle: its direction times its own step scale, turned into the world frame."""
     p = wp.tid()
     if not free[p]:
         write3(proposed, p, 0, wp.vec3(0.0))
         return
-    scale = wp.exp(new_log_scale[group[p], 0])
+    scale = wp.exp(new_log_scale[p, 0])
     step = wp.vec3(scale * network_direction[p, 0], scale * network_direction[p, 1], scale * network_direction[p, 2])
     frame = frames[p]
     write3(

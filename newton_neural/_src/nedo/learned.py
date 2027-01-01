@@ -49,17 +49,12 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the file of the package.
-        scale_by: Nodes that share step scales. The local rigid network uses one group per body.
-            Its gradient RMS uses the dynamic bodies in the closed one-ring of the joint graph.
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
             step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
             of the last step, and the step scale starts at its initial value. ``None`` uses the subclass default.
             Checkpoint metadata does not override it. Pass the training value explicitly for custom checkpoints.
     """
-
-    scale_by_values: ClassVar[tuple[str, ...]] = ()
-    """The normalisation groups of the subclass; the first is its default."""
 
     history_at_step_start_default: ClassVar[str] = "clear"
     """Default history policy for this optimizer, independent of the checkpoint."""
@@ -71,20 +66,15 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self,
         *,
         checkpoint: str | os.PathLike[str] | None = None,
-        scale_by: str | None = None,
         history_at_step_start: str | None = None,
     ) -> None:
         super().__init__()
-        scale_by = self.scale_by_values[0] if scale_by is None else scale_by
         if history_at_step_start is None:
             history_at_step_start = self.history_at_step_start_default
-        if scale_by not in self.scale_by_values:
-            raise ValueError(f"scale_by must be one of {self.scale_by_values}, got {scale_by!r}")
         if history_at_step_start not in HISTORY_AT_STEP_START:
             raise ValueError(
                 f"history_at_step_start must be one of {HISTORY_AT_STEP_START}, got {history_at_step_start!r}"
             )
-        self.scale_by = scale_by
         self.history_at_step_start = history_at_step_start
         self.checkpoint = Path(WEIGHTS / self.packaged_checkpoint if checkpoint is None else checkpoint)
         manifest, state = checkpoint_file.read(self.checkpoint)
@@ -110,9 +100,10 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         self._checked = False
 
     def __repr__(self) -> str:
+        grouping = f"scale_by={self.scale_by!r}, " if hasattr(self, "scale_by") else ""
         return (
             f"{type(self).__name__}(checkpoint={self.checkpoint.name!r}, "
-            f"training_step={self.metadata.get('training_step')}, scale_by={self.scale_by!r}, "
+            f"training_step={self.metadata.get('training_step')}, {grouping}"
             f"history_at_step_start={self.history_at_step_start!r})"
         )
 
@@ -122,22 +113,32 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         raise NotImplementedError
 
     # --------------------------------------------------------------------------------------------- deployment
-    def _deploy(self, solver: SolverNeDO, *, backend: str = "torch") -> None:
+    def _deploy(self, solver: SolverNeDO, *, precision: Precision, backend: str = "torch") -> None:
         """Move the network to the device of ``solver`` and build its call under the precision and the compile
         option of the solver. The first call after this is checked against eager IEEE float32."""
         device = torch.device(wp.device_to_torch(solver.model.device))
         self.network.to(device)
-        self.precision = solver.precision
+        self.precision = precision
         self.compiled = solver.compiled
         dtype = AUTOCAST_DTYPES.get(self.precision)
         deployed = self.network if dtype is None else _with_linear_dtype(self.network, dtype)
-        self._fused_trunk = None
+        self._fused_network = None
         if backend != "torch":
             from .fused import prepare_fused  # noqa: PLC0415
 
-            self._fused_trunk = prepare_fused(deployed, self.graph, self.precision, backend)
-        fused = self._fused_trunk is not None
-        self.inference_backend = "fused" if fused else "torch"
+            self._fused_network = prepare_fused(deployed, self.graph, self.precision, backend)
+        self._checked = False
+        if self._fused_network is not None:
+            self.inference_backend = "fused"
+            self._deployed_call = self._fused_network
+            return
+        if deployed.per_vertex and dtype == torch.float16:
+            _align_particle_encoders(deployed)
+        elif deployed.per_vertex and dtype == torch.bfloat16:
+            # BF16 rounding in the encoders can amplify direction errors in the graph block.
+            deployed.input_encoder = _FloatEncoder(*self.network.input_encoder)
+            deployed.position_encoder = _FloatEncoder(*self.network.position_encoder)
+        self.inference_backend = "torch"
         device_type = device.type
 
         def forward(
@@ -150,14 +151,11 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             log_scale: Tensor,
         ) -> tuple[Tensor, Tensor]:
             with torch.autocast(device_type, dtype=dtype, enabled=dtype is not None):
-                if fused:
-                    return deployed.heads(features, group, inv_group_size, log_scale, reduce_single=True)
                 return deployed(features, source, target, inv_degree, group, inv_group_size, log_scale)
 
         if self.compiled:
             forward = torch.compile(with_own_code(forward), fullgraph=True, dynamic=False)
         self._deployed_call = forward
-        self._checked = False
 
     def _network(self, features: Tensor) -> wp.array2d[float]:
         """Run the deployed network on the node inputs ``features``. Return a Warp view of its direction [N, V]
@@ -172,13 +170,14 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             graph.inv_group_size,
             self.log_scale,
         )
-        if features.device.type != "cuda":
+        if self._fused_network is not None:
+            # The Triton kernels select product precision independently of Torch.
+            outputs = self._deployed_call(features)
+        elif features.device.type != "cuda":
             outputs = self._deployed_call(*inputs)
         else:
             with SWITCH_LOCK, Float32Products(tensor_float=self.precision is not Precision.FP32):
-                # Keep the original features for the first-step IEEE reference check.
-                call_inputs = inputs if self._fused_trunk is None else (self._fused_trunk(features), *inputs[1:])
-                outputs = self._deployed_call(*call_inputs)
+                outputs = self._deployed_call(*inputs)
         if not self._checked:
             self._check(inputs, outputs)
             self._checked = True
@@ -239,7 +238,9 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             self.last_update = torch.zeros(node_count, vector, dtype=torch.float32, device=device)
             # start log step scale of each group [G, S]: the history takes it at the start and at every reset
             start = torch.tensor(self.network.initial_log_scale, dtype=torch.float32, device=device)
-            self.initial_log_scale = start.expand(self.graph.group_count, -1).clone()
+            # G12 stores a separate step scale and history flag per vertex.
+            scale_count = self.graph.group_count
+            self.initial_log_scale = start.expand(scale_count, -1).clone()
             self.log_scale = self.initial_log_scale.clone()
             # the (gradient, update) pairs before the last pair, newest first; only a network with a window > 1
             window = self.network.history_window
@@ -268,10 +269,10 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         # arrays that only the kernels use
         graph = self.graph
         self._gradient = wp.zeros((node_count, vector), dtype=float, device=self._device)
-        self._group = wp.array(graph.group.cpu().numpy(), dtype=wp.int32, device=self._device)
+        self._group = wp.from_torch(graph.group.to(torch.int32), dtype=wp.int32)
         self._free = wp.array(graph.free.cpu().numpy(), dtype=wp.bool, device=self._device)
         self._node_world = wp.array(self.node_world.cpu().numpy(), dtype=wp.int32, device=self._device)
-        self._group_flag = wp.zeros(graph.group_count, dtype=wp.int32, device=self._device)
+        self._group_flag = wp.zeros(scale_count, dtype=wp.int32, device=self._device)
 
     def _launch(self, kernel: wp.Kernel, dim: int, inputs: list[Any], outputs: list[Any]) -> None:
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self._device)
@@ -294,7 +295,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         not finite gets the start history. No host read."""
         graph = self.graph
         flag = self._group_flag
-        self._launch(OK.start_history_check, graph.group_count, [self._wp_new_log_scale], [flag])
+        self._launch(OK.start_history_check, flag.shape[0], [self._wp_new_log_scale], [flag])
         self._launch(
             OK.flag_history_not_finite,
             graph.node_count,
@@ -309,7 +310,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         )
         self._launch(
             OK.store_log_scale,
-            graph.group_count,
+            flag.shape[0],
             [self._wp_new_log_scale, self._wp_initial_log_scale, flag],
             [self._wp_log_scale],
         )
@@ -332,7 +333,24 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             [self._group, flag],
             [self._wp_last_gradient, self._wp_last_update, self._wp_older],
         )
-        self._launch(OK.reset_log_scale, graph.group_count, [self._wp_initial_log_scale, flag], [self._wp_log_scale])
+        self._launch(OK.reset_log_scale, flag.shape[0], [self._wp_initial_log_scale, flag], [self._wp_log_scale])
+
+
+class _FloatEncoder(nn.Sequential):
+    """Keep the original encoder weights and activations in FP32 under BF16 autocast."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        with torch.autocast(x.device.type, enabled=False):
+            return super().forward(x.float())
+
+
+def _align_particle_encoders(network: NeDONetwork) -> None:
+    """Match the fused layout on the FP16 deployment copy to avoid unaligned cuBLAS products."""
+    # Pad the 23 input features to 32. The last three sender inputs are always zero.
+    for layer, columns in ((network.input_encoder[0], 32), (network.position_encoder[0], 96)):
+        weight = nn.functional.pad(layer.weight, (0, columns - layer.in_features))
+        layer.weight = nn.Parameter(weight.contiguous(), requires_grad=False)
+        layer.in_features = columns
 
 
 def _with_linear_dtype(network: NeDONetwork, dtype: torch.dtype) -> NeDONetwork:
