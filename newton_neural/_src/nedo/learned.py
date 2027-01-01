@@ -122,12 +122,12 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         raise NotImplementedError
 
     # --------------------------------------------------------------------------------------------- deployment
-    def _deploy(self, solver: SolverNeDO, *, backend: str = "torch") -> None:
+    def _deploy(self, solver: SolverNeDO, *, precision: Precision, backend: str = "torch") -> None:
         """Move the network to the device of ``solver`` and build its call under the precision and the compile
         option of the solver. The first call after this is checked against eager IEEE float32."""
         device = torch.device(wp.device_to_torch(solver.model.device))
         self.network.to(device)
-        self.precision = solver.precision
+        self.precision = precision
         self.compiled = solver.compiled
         dtype = AUTOCAST_DTYPES.get(self.precision)
         deployed = self.network if dtype is None else _with_linear_dtype(self.network, dtype)

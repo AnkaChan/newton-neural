@@ -1,0 +1,1 @@
+Default to FP16 for G12 and TF32 for rigid inference on CUDA with Triton. Both networks default to FP32 elsewhere. `SolverNeDO` selects fused G12 inference when supported. Set `inference_backend="torch"` to keep the same precision on PyTorch. An explicit `precision` still applies to both networks.

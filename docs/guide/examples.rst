@@ -96,13 +96,28 @@ and ``--inference-backend``.
 Deformable inference in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Select the deformable network implementation with ``inference_backend``. The default ``"auto"``
-fuses the encoder, graph block and output heads on CUDA devices with compute capability 8.0 or later
-when Triton is installed. It supports the packaged 96-wide, one-block network, with
-three history entries, 23 input channels and up to 64 neighbors per node including
-the node itself. It supports ``"tf32"``, ``"fp16"`` and ``"bf16"``. Other configurations use PyTorch.
-Select ``"torch"`` for PyTorch or ``"fused"`` to require fusion.
-Read ``solver.inference_backend`` to see which implementation the solver selected.
+On CUDA with Triton, ``SolverNeDO(model)`` selects FP16 products for the G12 particle network
+and TF32 products for the rigid network. On CPU or without Triton, both default to FP32.
+The G12 residual stream, layer normalization, neighbor sums, history and physical state stay in FP32.
+A value passed to ``precision`` applies to both networks. Read ``solver.precision`` for the
+particle precision (or the rigid precision in a rigid-only model) and ``solver.rigid_precision``
+for the rigid precision.
+
+The default ``inference_backend="auto"`` fuses the G12 encoders, graph block and output heads
+when Triton is installed on CUDA devices with compute capability 8.0 or later. Fusion supports
+``"fp16"``, ``"bf16"`` and ``"tf32"`` and up to 64 neighbors per node including the node itself.
+Other configurations use PyTorch. Read ``solver.inference_backend`` to see which backend ran.
+Use ``inference_backend="torch"`` to disable fusion without changing precision, or ``"fused"``
+to require fusion.
+
+.. code-block:: python
+
+   from newton_neural.nedo import SolverNeDO
+
+   solver = SolverNeDO(model)
+   unfused = SolverNeDO(model, inference_backend="torch")
+   reference = SolverNeDO(model, precision="fp32", inference_backend="torch", compile=False)
+
 To compare both paths with the same collision detector, run the cloth on boxes example twice.
 
 .. code-block:: console
@@ -110,7 +125,7 @@ To compare both paths with the same collision detector, run the cloth on boxes e
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend fused --viewer null --num-frames 180 --test
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend torch --viewer null --num-frames 180 --test
 
-The ``precision`` option selects the product precision. In fused TF32 inference, both encoders,
+In fused TF32 inference, both encoders,
 the neighbor projection and the narrow output projections use IEEE FP32 products. In PyTorch
 BF16 inference, the two encoders retain FP32 weights and activations. In FP16, both backends
 pad the 23 input channels to 32 and omit the three constant zero channels of the sender.
@@ -191,8 +206,8 @@ because they compute distances differently. Row order can vary between runs. If 
 the solver can keep different pairs.
 Increase ``particle_vertex_contact_buffer_size`` or ``particle_edge_contact_buffer_size`` for dense contact.
 
-If the solver rejects the first network output at the default TF32 precision, try ``precision="fp32"``
-with either detector. This changes the network products. Both detectors read single-precision
+If the solver rejects the first network output, try ``precision="fp32"`` with ``inference_backend="auto"``
+for either detector. Both detectors read single-precision
 particle positions.
 
 Run the same scene with each detector using the following commands.

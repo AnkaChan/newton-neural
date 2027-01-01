@@ -96,7 +96,7 @@ class NeDORigidMaximal(LearnedOptimizer):
         """Attach to ``solver``: the joint graph, the object and the normalisation group of each body, and a fresh
         history."""
         super().bind(solver)
-        self._deploy(solver)
+        self._deploy(solver, precision=solver.rigid_precision)
         model = solver.model
         device = torch.device(wp.device_to_torch(model.device))
         body_count = int(model.body_count)

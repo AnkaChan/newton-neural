@@ -1098,7 +1098,19 @@ def test_default_solver_steps(test: TestSolverNeDO, device: torch.device) -> Non
             (solver.iterations, solver.initialization, solver.contact_penalty), (10, "inertia-adaptive", "cubic")
         )
         cuda_with_triton = device.type == "cuda" and importlib.util.find_spec("triton") is not None
-        test.assertEqual(solver.precision, Precision.TF32 if cuda_with_triton else Precision.FP32)
+        rigid_precision = Precision.TF32 if cuda_with_triton else Precision.FP32
+        particle_precision = Precision.FP16 if cuda_with_triton else Precision.FP32
+        test.assertEqual(solver.precision, particle_precision if particles else rigid_precision)
+        if particles:
+            test.assertEqual(solver.particle_optimizer.precision, particle_precision)
+        if bodies:
+            test.assertEqual(solver.rigid_optimizer.precision, rigid_precision)
+            test.assertEqual(solver.rigid_precision, rigid_precision)
+        if particles and bodies:
+            for precision in (Precision.FP16, Precision.FP32):
+                explicit = SolverNeDO(model, precision=precision, compile=False)
+                test.assertEqual(explicit.particle_optimizer.precision, precision)
+                test.assertEqual(explicit.rigid_optimizer.precision, precision)
         test.assertEqual(solver.compiled, cuda_with_triton)
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
@@ -2106,7 +2118,6 @@ def test_g12_capture(test: TestSolverNeDO, device: torch.device) -> None:
         model,
         iterations=3,
         compile=False,
-        precision="fp16",
         particle_enable_self_contact=True,
         particle_self_contact_margin=0.005,
         particle_self_contact_gap=0.005,
@@ -2192,12 +2203,15 @@ def test_deformable_backends(test: TestSolverNeDO, device: torch.device) -> None
         SolverNeDO(model, precision="fp32", inference_backend="fused")
     if importlib.util.find_spec("triton") is None or torch.cuda.get_device_capability(device)[0] < 8:
         test.skipTest("Fused NeDO needs Triton on CUDA SM80+")
-    test.assertEqual(SolverNeDO(model).inference_backend, "fused")
+    default = SolverNeDO(model)
+    test.assertEqual(default.inference_backend, "fused")
+    test.assertEqual(default.particle_optimizer.precision, Precision.FP16)
     trajectories = []
     scales = []
     inputs = []
     for backend in ("torch", "fused"):
-        solver = SolverNeDO(model, precision="fp16", compile=False, iterations=3, inference_backend=backend)
+        solver = SolverNeDO(model, compile=False, iterations=3, inference_backend=backend)
+        test.assertEqual(solver.particle_optimizer.precision, Precision.FP16)
         test.assertEqual(solver.inference_backend, backend)
         optimizer = solver.particle_optimizer
         test.assertGreater(optimizer.network.history_window, 1)

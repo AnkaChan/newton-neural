@@ -96,7 +96,8 @@ class SolverNeDO(SolverVBD):
             package. NeDO rigid is an experiment: it may change drastically at any time, and its performance is
             not guaranteed.
         precision: Number format of the network products, ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
-            ``None`` uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
+            On CUDA with Triton, ``None`` selects ``"fp16"`` for G12 and ``"tf32"`` for rigid inference.
+            Otherwise both default to ``"fp32"``. An explicit precision applies to both networks.
         inference_backend: Deformable inference. ``"auto"`` uses fused Triton inference for supported
             CUDA models and falls back to ``"torch"``. ``"fused"`` requires a supported model and device.
         compile: Use ``torch.compile`` for the PyTorch parts of each network. The default enables it
@@ -105,7 +106,8 @@ class SolverNeDO(SolverVBD):
     Attributes:
         rigid_optimizer: The optimizer of the bodies, or ``None`` when the solver moves no body.
         particle_optimizer: The optimizer of the particles, or ``None`` when the model has no particle.
-        precision: Resolved :class:`~newton_neural.models.Precision`.
+        precision: Resolved particle network precision, or rigid precision for a rigid-only model.
+        rigid_precision: Resolved precision for the rigid network.
         inference_backend: Resolved deformable backend, or ``None`` for a custom or absent particle optimizer.
         compiled: Whether the networks run through ``torch.compile``.
     """
@@ -155,10 +157,10 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
         if inference_backend not in ("auto", "torch", "fused"):
             raise ValueError("inference_backend must be one of 'auto', 'torch', 'fused'")
-        if inference_backend == "fused" and (
-            not model.particle_count
-            or (particle_optimizer is not None and not isinstance(particle_optimizer, NeDODeformable))
-        ):
+        uses_g12 = model.particle_count > 0 and (
+            particle_optimizer is None or isinstance(particle_optimizer, NeDODeformable)
+        )
+        if inference_backend == "fused" and not uses_g12:
             raise ValueError("inference_backend='fused' requires a NeDODeformable particle optimizer")
         self._inference_backend = inference_backend
         detector = resolve_detector(model, particle_enable_self_contact, particle_self_contact_detector)
@@ -175,10 +177,14 @@ class SolverNeDO(SolverVBD):
         # tolerance, so use the FP32 reference precision when Triton is unavailable.
         cuda_with_triton = model.device.is_cuda and importlib.util.find_spec("triton") is not None
         self.compiled = cuda_with_triton if compile is None else bool(compile)
-        default_precision = Precision.TF32 if cuda_with_triton else Precision.FP32
-        self.precision = default_precision if precision is None else Precision(precision)
-        if self.precision is Precision.TF32 and not model.device.is_cuda:
-            self.precision = Precision.FP32  # TF32 is CUDA-only
+        if precision is None:
+            self.rigid_precision = Precision.TF32 if cuda_with_triton else Precision.FP32
+            self.precision = Precision.FP16 if cuda_with_triton and uses_g12 else self.rigid_precision
+        else:
+            self.precision = Precision(precision)
+            if self.precision is Precision.TF32 and not model.device.is_cuda:
+                self.precision = Precision.FP32  # TF32 is CUDA-only
+            self.rigid_precision = self.precision
 
         # Always pass both distances. Newton 1.8 treats a margin alone as a legacy query radius.
         if particle_self_contact_margin is None:
@@ -309,7 +315,8 @@ class SolverNeDO(SolverVBD):
             f"particle_optimizer={self.particle_optimizer!r}, iterations={self.iterations}, "
             f"initialization={self.initialization!r}, contact_penalty={self.contact_penalty!r}, "
             f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
-            f"precision={self.precision.value!r}, compiled={self.compiled}, "
+            f"precision={self.precision.value!r}, rigid_precision={self.rigid_precision.value!r}, "
+            f"compiled={self.compiled}, "
             f"inference_backend={self.inference_backend!r})"
         )
 
