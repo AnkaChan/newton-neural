@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onyx · 刷毛与水流</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#e3eeec;background:#101b1c;font:15px/1.6 system-ui,sans-serif}
+main{width:min(1030px,94%);margin:24px auto 55px}
+header,nav,footer,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(21px,4vw,31px);letter-spacing:.02em;margin:0 0 15px}
+small,p,footer{color:#abc4bf} small{letter-spacing:.16em}
+a{color:#8fddc9;text-underline-offset:5px}
+video{width:100%;display:block;border-radius:12px;background:#1a2c2e;aspect-ratio:16/9}
+nav{margin:14px 0}
+button,select{cursor:pointer;color:inherit;background:#203536;border:1px solid #335351;border-radius:8px;font:inherit;padding:5px 12px}
+button:focus,button:hover{border-color:#b4ecda}
+b,output{font-variant-numeric:tabular-nums}
+section{padding:16px 21px;background:#182a2b;border-radius:13px}
+b{display:block;color:#ffcb6f;font-size:23px}
+.legend span{font-size:13px;color:#c5d5d4}
+svg{display:block;width:100%;height:88px;margin:17px 0 3px;cursor:crosshair;background:repeating-linear-gradient(90deg,#2c4243 0 1px,transparent 1px 12.5%)}
+footer{font-size:13px}
+@media(max-width:600px){footer{font-size:11px;gap:3px;flex-wrap:nowrap}nav>div{display:flex;flex-wrap:wrap;gap:5px}}
+summary{cursor:pointer;font-weight:600}
+details{margin:18px 0}
+p{margin:.5em 0}
+@media(max-width:600px){main{margin-top:12px}nav{gap:7px}b{font-size:17px}section{padding:12px}.legend{gap:8px}button,select{font-size:13px;padding:4px 7px}}
+.lab{display:grid;grid-template-columns: minmax(0,1.3fr) minmax(0,1fr);gap:22px;align-items:center;margin-top:18px}
+.lab svg{background:none;cursor:default;margin:0;height:158px}
+.lab h2{margin:0;font-size:18px}
+@media(max-width:600px){.lab{grid-template-columns:1fr;gap:4px}}
+#grip{margin-top:18px;scroll-margin-top:12px}
+#grip h2{margin:0;font-size:18px}
+#grip img{display:block;width:100%;height:auto;border-radius:8px;aspect-ratio:4/3}
+#grip>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+figure{margin:8px 0 0}
+figcaption{margin-top:4px;text-align:center;color:#abc4bf;font-size:14px}
+@media(max-width:600px){#grip>div{grid-template-columns:1fr}}
+</style>
+<main>
+<header><div><small>NeDO　 /　 MANIPULATION</small><h1>Onyx · 刷毛与水流</h1></div><a id="download" download="NeDO-Scrub-1080p60.mp4">下载 1080p60</a></header>
+<video playsinline controls muted preload="auto"></video>
+<nav><div><button data-frame="0">侧面伸手</button> <button id="toLift">掀盖</button> <button data-frame="180">取刷</button> <button data-frame="226">手套收拢</button> <button data-frame="377">提刷</button> <button data-frame="446">移入</button> <button data-frame="616">刷洗</button> <button data-frame="691">握柄特写</button></div>
+<div><button id="back" aria-label="上一帧">− 1 帧</button> <button id="next" aria-label="下一帧">+ 1 帧</button>
+<select aria-label="播放速度"><option value="1">原速</option><option value=".5">0.5×</option><option value=".25">0.25×</option></select></div></nav>
+<section>
+<div class="legend"><span>刷毛与内壁接触力之和<b></b></span><span>刷毛最大弓高<b></b></span><span>拇指法向力之和<b></b></span><span>握点偏移<b></b></span><span>视频时间<b></b></span><span>盖板角度<b></b></span><span>杯口支撑力<b></b></span></div>
+<svg viewBox="0 0 840 88" preserveAspectRatio="none" aria-label="接触力曲线，点击定位"><path fill="none" stroke="#e6b4fc" stroke-width="2"/><path fill="none" stroke="#93bfff" stroke-width="2"/><path fill="none" stroke="#90d5c9" stroke-width="2"/><line id="track" x1="0" x2="0" y1="0" y2="88" stroke="#ffcb6f" stroke-width="2"/></svg>
+<footer><span>0 s</span><span><span style="color:#e6b4fc">手指托盖</span>　<span style="color:#93bfff">杯口支撑</span>　<span style="color:#90d5c9">刷毛触壁</span>　·　点击曲线定位</span><span>16 s</span></footer>
+</section>
+<section class="lab" id="lift"><div><h2>左手怎样掀起座圈？</h2>
+<p>同一条手腕轨迹跑两次。青线显示正常接触时的开合角，灰虚线显示关闭左手套与座圈组件接触后的角度。两次都让整只手套自由变形。</p>
+<p id="liftResult"></p>
+<button id="liftPeak">查看受力峰值帧</button> <button id="liftReplay">回放掀盖</button>
+</div><div>
+<svg viewBox="0 0 360 146" aria-label="前四秒的座圈角度对照">
+<g fill="#acc5c1" font-size="12"><text x="0" y="23">90°</text><text x="6" y="122">0°</text><text x="34" y="141">0 s</text><text x="182" y="141">2 s</text><text x="330" y="141">4 s</text></g>
+<line x1="34" x2="346" y1="19" y2="19" stroke="#395050"/>
+<polyline id="seatOn" stroke="#84ded0" fill="none" stroke-width="2.5"/>
+<polyline id="seatOff" stroke="#acbcbf" stroke-dasharray="4 4" fill="none" stroke-width="2"/>
+<line id="liftCursor" y1="7" y2="122" stroke="#ffcb6f" stroke-width="2"/>
+</svg>
+<input type="range" min="0" max="240" id="liftFrame" aria-label="左手掀盖" style="width:100%;accent-color:#84ded0">
+<output id="liftReadout"></output></div></section>
+<section class="lab" id="wash"><div><h2>刷毛会带走多少水？</h2>
+<p id="liquid">两次仿真使用相同的手腕路径和握拳时序。固定侧视图直接投影全部粒子和刷束中心线。虚线比盆底高 125 毫米，约在原有水面上方 4 厘米。</p>
+<p id="count"></p>
+<button id="reviewWash">回看刷洗</button>　<a href="particles.mp4">打开对照视频</a></div>
+<video id="compare" aria-label="原版和调整后的水粒子运动对照" playsinline controls muted loop preload="metadata" src="particles.mp4"></video>
+</section>
+<section class="lab"><div><h2>沿刷柄看食指收拢</h2>
+<p>拖动滑块查看握刷过程。青色轮廓沿食指两侧的网格节点绘制。白圆是直径 24 mm 的刷柄。金点表示该处有法向接触力。</p>
+<label for="flex">第 <output id="fingerTime"></output> 秒　食指法向力 <output id="fingerForce"></output> N</label>
+<input id="flex" type="range" min="226" max="376" value="226" aria-label="握刷过程" style="width:100%;accent-color:#84ded0">
+<button id="grasp">回看手套收拢</button></div>
+<svg viewBox="-35 -44 142 94" aria-label="食指在刷柄横截面上的投影">
+<circle cx="0" cy="0" r="12" fill="#ecfffc"/>
+<polygon id="finger" fill="#84ded036" stroke="#84ded0" stroke-width="1.1" stroke-linejoin="round"/>
+<g id="pressure" fill="#ffbe56"></g>
+<line x1="62" y1="-26" x2="72" y2="-26" stroke="#abc4bf"/><text x="75" y="-24" font-size="5" fill="#abc4bf">10 mm</text>
+</svg></section>
+<section class="lab"><div><h2>转腕时的袖口</h2>
+<p>拖动滑块，跟踪右袖口从卷边到掌根的同一列节点。青线显示当前形状，虚线保留第 0 帧。灰色是前臂接触模型的轮廓。图中去除了前臂的整体运动，横向是轴向距离，纵向是椭圆半径。</p>
+<label>视频时间　<output id="cuffTime"></output> 秒
+<input id="cuffFrame" type="range" min="0" max="959" step="1" value="0" style="width:100%;accent-color:#84ded0"></label>
+<button id="cuffWatch">回看刷洗时的手腕</button></div>
+<svg viewBox="-160 -69 190 70" aria-label="右袖口在前臂坐标系中的形变">
+<polygon points="-160,0 -160,-46.33 -152.6,-45.14 -81.8,-36.06 -45.5,-32.23 -45.5,-31.4 0,-31.4 0,0" fill="#435859"/>
+<polyline id="cuffRest" fill="none" stroke="#ffc170" stroke-dasharray="2 2" stroke-width="1"/>
+<polyline id="cuffNow" fill="none" stroke="#84ded0" stroke-linejoin="round" stroke-width="1.25"/>
+<line x1="-142" y1="-12" x2="-122" y2="-12" stroke="#e3eeec" stroke-width="1"/><text x="-119" y="-10" font-size="6" fill="#e3eeec">20 mm</text>
+</svg></section>
+<section id="grip">
+<h2>右手套如何变形</h2>
+<p>空手套摊平后，掌心和手背靠近，拇指折向掌心。弹簧原长取自这张摊平的网格。仿真从手套已戴好的状态开始。后两张图取自同一次仿真，保持相同比例。</p>
+<div>
+<figure><img alt="摊平的右手套" width="720" height="540" src="data:image/jpeg;base64,/*Flat*/"><figcaption>空手套 · 静止形状</figcaption></figure>
+<figure><img alt="手指张开" width="720" height="540" src="data:image/jpeg;base64,/*Extended*/"><figcaption>张手 · 3.82 秒</figcaption></figure>
+<figure><img alt="手指收拢" width="720" height="540" src="data:image/jpeg;base64,/*Flexed*/"><figcaption>握紧 · 5.90 秒</figcaption></figure>
+</div>
+<p>两侧袖口各有 1,080 个弹性节点。前臂用渐细的椭圆截面近似。袖口接触前臂时会受到压力和摩擦力，边缘可以沿手臂滑动。每只手套的袖口、手掌和五指连成一张网格，共 3,417 个动态节点，静止形状为扁平的双层手套。</p>
+<p id="cuffFit"></p>
+<p>下方展示刷洗时的握姿。为了看清手套，上方对照图省略了刷柄。</p>
+<h2>同一握姿的三个角度</h2>
+<p>第 745 帧 · 12.42 秒　拇指从掌侧压住刷柄，四指从另一侧握紧。<button id="still">查看视频对应帧</button></p>
+<div>
+<figure><img alt="掌心侧的拇指与刷柄" width="720" height="540" src="data:image/jpeg;base64,/*Palm*/"><figcaption>掌心</figcaption></figure>
+<figure><img alt="沿刷柄观察虎口" width="720" height="540" src="data:image/jpeg;base64,/*Thumb*/"><figcaption>虎口</figcaption></figure>
+<figure><img alt="手背侧的四根手指" width="720" height="540" src="data:image/jpeg;base64,/*Back*/"><figcaption>手背</figcaption></figure>
+</div></section>
+<section class="lab"><div><h2>跟踪一束刷毛</h2>
+<p>实线连接同一束刷毛的 7 个仿真节点，虚线是静止形状。两条线按相同比例投影到随刷柄转动的平面上。读数取所有刷束在三维空间中的最大弓高。</p>
+<button id="peak">暂停在弯曲最大的一帧</button></div>
+<svg viewBox="-35 -68 110 124" aria-label="刷毛形状随时间变化"><line x1="0" x2="54" stroke="#f8c46a" stroke-dasharray="3 2" stroke-width="1.25"/><polyline id="bundle" stroke="#84ded0" stroke-width="2.1" stroke-linejoin="round" fill="none"/><g id="stations" fill="#ecfffc"></g><line x1="40" x2="50" y1="43" y2="43" stroke="#abc4bf"/><text x="54" y="45" font-size="7" fill="#abc4bf">10 mm</text></svg></section>
+<details open><summary>水和刷毛怎样相互作用？</summary>
+<p>主仿真里，刷柄用 NeDORigidMaximal，右手套、刷毛和水粒子用 NeDODeformable。每步共同迭代 36 次。水用自定义 Warp 核函数计算 SPH 密度和压力。水与刷毛之间的排斥和阻力双向作用。刷束的前两个节点通过弹簧连接刷头。每束模拟 7 个节点，渲染为 9 根细丝。</p>
+<p>新版去掉了水粒子间的额外吸引力，降低了速度阻尼、盆壁摩擦和刷束阻力。相邻刷毛节点间距约 9 毫米，对水的排斥半径从 6 毫米降到 3.4 毫米。参数未经实测标定，未建模毛细作用和润湿。</p>
+</details>
+<details open><summary>刷柄靠什么保持在手里？</summary>
+<p id="slip"></p>
+<p>右手套是一整张弹性网格，共 3,417 个节点。手腕按预设轨迹移动，手臂用逆运动学跟随。右手掌和手指用随握姿变化的局部接触面近似。合拢时这些面最多向内压 2.6 毫米。手套和刷柄之间计算法向接触和摩擦。拇指读数只统计拇指与刷柄之间各接触点的法向力大小。刷柄上的圆形防溅盖由干燥的陶瓷杯口支撑。</p>
+</details>
+<details open><summary>掀盖时，哪些动作由机器人预设？</summary>
+<p>左手腕沿预先规划的弧线抬起，手套内的机械手保持固定指姿。左手套的全部 3,417 个节点与座圈组件在另一组 NeDO 求解中共同推进 16 秒，每步迭代 36 次。座圈和盖板合成一个铰接刚体。每个手套节点都检测与座圈、脚垫及盖板的接触。自定义 Warp 核函数计算接触力，并在同一点把反向力和相应力矩传给刚体。左右手内部都用随手移动的局部接触面近似。膝盖和关节轴用固定的球体和胶囊体近似。两组求解之间不交换力。</p>
+<p>NeDO 每秒推进 600 步。刷柄是自由刚体，120 束刷毛与内壁和 4,864 个 SPH 水粒子相互作用。每秒采样 60 次。曲线显示各接触力大小之和。弓高取刷毛节点到根部与末端连线的最大垂距。机器人不会因接触力改变动作。未模拟全身动力学、手套自接触、刷束之间的接触或污渍去除。</p>
+</details></main>
+<script>
+const data=/*TRACE*/,audit=/*AUDIT*/;
+const $=q=>document.querySelector(q),v=$('video'),fields=document.querySelectorAll('b'),track=$('#track');
+const bytes=atob('/*VIDEO*/'),url=URL.createObjectURL(new Blob([Uint8Array.from(bytes,c=>c.charCodeAt(0))],{type:'video/mp4'}));
+v.src=url;$('#download').href=url;
+if($('#reviewWash')){
+ $('#reviewWash').onclick=()=>{ $('#compare').pause(); jump(616); v.scrollIntoView({block:'center'}); v.play() };
+ $('#compare').onplay=()=>v.pause();
+ v.onplay=()=>$('#compare').pause();
+}
+if($('#count'))$('#count').textContent='在 15.50 秒这一帧，虚线上方原有 /*BEFORE*/ 个水粒子，调整后有 '+audit.high_water_particles_15_5s+' 个水粒子。计数包含飞溅和留在刷束间的水。';
+$('#cuffFit').textContent='在前臂坐标系里，右袖口边缘到前臂的径向间隙中位数为 '+audit.right_cuff.median_radial_gap_mm.toFixed(1)+' mm。全片中，卷边沿前臂方向的平均活动范围为 '+audit.right_cuff.mean_axial_range_mm.toFixed(1)+' mm，掌根处为 '+audit.right_cuff.seam_axial_range_mm.toFixed(1)+' mm。每处取同一圈的 40 个节点，先算各自的活动范围，再取平均。';
+$('#slip').textContent='刷子在 '+audit.rack_release_s.toFixed(2)+' 秒离开杯口。第 '+audit.lift_test_time_s+' 秒，摩擦系数为 '+audit.grip_mu+' 的手套将刷子提起了 '+audit.brush_rise_mm.toFixed(1)+' mm。用相同手部轨迹重跑，关闭手套和刷柄之间的摩擦，刷子只上移了 '+audit.zero_mu_brush_rise_mm.toFixed(2)+' mm。';
+const projection=/*TUFT*/,profile=/*FINGER*/;
+const marks=Array.from({length:21},()=>{
+ const dot=document.createElementNS("http://www.w3.org/2000/svg","circle");
+ $('#pressure').append(dot);return dot;
+});
+function showFinger(i){
+ const [xy,load]=profile[i-226];
+ $('#finger').setAttribute('points',xy.map(([x,y])=>x+','+(-y)).join(' '));
+ marks.forEach((dot,j)=>{
+   const [x,y]=xy[41-j];
+   dot.setAttribute('cx',x);dot.setAttribute('cy',-y);
+   dot.setAttribute('r',load[j]>0?Math.min(3,1+Math.sqrt(load[j])):0);
+ });
+ $('#flex').value=i;
+ $('#fingerTime').textContent=(i/60).toFixed(2);
+ $('#fingerForce').textContent=load.reduce((a,b)=>a+b,0).toFixed(2);
+}
+$('#flex').oninput=e=>jump(+e.target.value);
+$('#still').onclick=()=>{jump(745);v.scrollIntoView({block:'center'})};
+$('#grasp').onclick=()=>{jump(226);v.scrollIntoView({block:'center'});v.play()};
+$('#peak').onclick=()=>jump(audit.frame_peak_bow);
+const dots=Array.from({length:7},()=>{
+ const dot=document.createElementNS("http://www.w3.org/2000/svg","circle");
+ dot.setAttribute('r',1.8);$('#stations').append(dot);return dot;
+});
+const cuffs=/*CUFF*/;
+const cuffLine=i=>cuffs[i].map(([x,y])=>-x+','+(-y)).join(' ');
+$('#cuffRest').setAttribute('points',cuffLine(0));
+$('#cuffFrame').oninput=e=>jump(+e.target.value);
+$('#cuffWatch').onclick=()=>{jump(691);v.scrollIntoView({block:'center'});v.play()};
+const lift=/*LIFT*/;
+for (const [selector,angle] of [['#seatOn',i=>data[i][9]],['#seatOff',i=>lift[i][0]]]){
+ $(selector).setAttribute('points',lift.map((_,i)=>(34+i*1.3)+','+(118-1.1*angle(i))).join(' '));
+}
+$('#liftResult').textContent='接触时座圈最终打开 '+audit.seat_angle_deg.toFixed(1)+'°。关闭接触后，最大偏角为 '+audit.no_hand_seat_max_deg.toFixed(2)+'°。按每秒 60 帧采样，在法向力之和最大的那一帧，'+audit.seat_peak_nodes+' 个受力节点与对照组同一时刻的对应节点相距平均 '+audit.seat_peak_mean_displacement_mm.toFixed(2)+' mm。';
+$('#liftFrame').oninput=e=>jump(+e.target.value);
+$('#toLift').onclick=()=>{jump(audit.lift_cut_frame);v.play()};
+$('#liftPeak').onclick=()=>jump(audit.seat_peak_frame);
+$('#liftReplay').onclick=()=>{jump(0);v.scrollIntoView({block:'center'});v.play()};
+const last=data.length-1,cols=[10,11,1],high=Math.max(...data.flatMap(r=>cols.map(j=>r[j])));
+document.querySelectorAll('path').forEach((path,k)=>path.setAttribute('d',data.map((r,i)=>(i?'L':'M')+840*i/last+' '+(85-r[cols[k]]*81/high)).join(' ')));
+let frame=0;
+function show(i){
+ frame=Math.min(last,Math.max(0,i));
+ $('#cuffNow').setAttribute('points',cuffLine(frame));
+ $('#cuffFrame').value=frame;
+ $('#cuffTime').textContent=(frame/60).toFixed(2);
+ showFinger(Math.min(376,Math.max(226,frame)));
+ const k=Math.min(frame,lift.length-1);
+ $('#liftFrame').value=k;
+ for(const x of ['x1','x2'])$('#liftCursor').setAttribute(x,34+k*1.3);
+ $('#liftReadout').textContent=(k/60).toFixed(2)+' s　'+data[k][9].toFixed(1)+'°　'+lift[k][1]+' 个节点　法向力之和 '+data[k][10].toFixed(2)+' N';
+ const row=data[frame],pts=projection[frame];
+ $('#bundle').setAttribute('points',pts.map(([x,y])=>x+','+(-y)).join(' '));
+ pts.forEach(([x,y],j)=>{dots[j].setAttribute('cx',x);dots[j].setAttribute('cy',-y)});
+ [row[1].toFixed(2)+' N',row[7].toFixed(1)+' mm',row[8].toFixed(2)+' N',row[12]<.999?'—':row[5].toFixed(2)+' mm',row[0].toFixed(3)+' s',row[9].toFixed(1)+'°',row[11].toFixed(2)+' N'].forEach((t,j)=>fields[j].textContent=t);
+ for(const x of ['x1','x2'])track.setAttribute(x,840*frame/last)
+}
+function jump(i){v.pause();show(i);v.currentTime=(frame+.05)/60}
+document.querySelectorAll('[data-frame]').forEach(b=>b.onclick=()=>{jump(+b.dataset.frame);v.play()});
+$('#back').onclick=()=>jump(frame-1);$('#next').onclick=()=>jump(frame+1);
+$('select').onchange=e=>v.playbackRate=+e.target.value;
+$('svg').onclick=e=>{const r=$('svg').getBoundingClientRect();jump(Math.round(last*(e.clientX-r.left)/r.width))};
+function tick(_,m){if(!v.paused)show(Math.round(m.mediaTime*60));v.requestVideoFrameCallback(tick)}
+if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(tick);
+else v.ontimeupdate=()=>show(Math.floor(v.currentTime*60+.001));
+v.onseeked=()=>show(Math.floor(v.currentTime*60+.001));v.onended=()=>show(last);show(0)
+function playSegment(){
+ const start={'#wrist':691,'#rinse':616}[location.hash];
+ if(start===undefined)return;
+ jump(start);
+ v.play().catch(()=>{});
+}
+if(v.readyState)playSegment();
+else v.addEventListener('loadedmetadata',playSegment,{once:true});
+window.addEventListener('hashchange',playSegment);
+</script>
+</html>

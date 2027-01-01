@@ -1,0 +1,4 @@
+scipy
+imageio-ffmpeg
+scikit-image
+pillow
