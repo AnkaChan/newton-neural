@@ -98,10 +98,10 @@ Deformable inference in SolverNeDO
 
 Select the deformable network implementation with ``inference_backend``. The default ``"auto"``
 fuses the encoder, graph block and output heads on CUDA devices with compute capability 8.0 or later
-when Triton is installed. It supports the packaged 96-wide, one-block network, including
-its three-step history, with up to 32 input channels and 64 neighbors per node including
+when Triton is installed. It supports the packaged 96-wide, one-block network, with
+three history entries, 23 input channels and up to 64 neighbors per node including
 the node itself. It supports ``"tf32"``, ``"fp16"`` and ``"bf16"``. Other configurations use PyTorch.
-Select ``"torch"`` for the original implementation or ``"fused"`` to require fusion.
+Select ``"torch"`` for PyTorch or ``"fused"`` to require fusion.
 Read ``solver.inference_backend`` to see which implementation the solver selected.
 To compare both paths with the same collision detector, run the cloth on boxes example twice.
 
@@ -110,25 +110,31 @@ To compare both paths with the same collision detector, run the cloth on boxes e
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend fused --viewer null --num-frames 180 --test
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend torch --viewer null --num-frames 180 --test
 
-The ``precision`` option selects the product precision. The ``compile`` option controls
-``torch.compile`` on the PyTorch path. With the default weights, the fused path computes the direction and accumulates
-group features in the graph kernel. A separate kernel predicts one step scale per group.
-Both paths use the same weights. Rigid inference is unchanged. Warm up one step before
-recording a full ``solver.step`` with ``wp.ScopedCapture``. One replay advances one time step.
+The ``precision`` option selects the product precision. In fused TF32 inference, both encoders,
+the neighbor projection and the narrow output projections use IEEE FP32 products. In PyTorch
+BF16 inference, the two encoders retain FP32 weights and activations. In FP16, both backends
+pad the 23 input channels to 32 and omit the three constant zero channels of the sender.
+The ``compile`` option controls
+``torch.compile`` on the PyTorch path. Both paths use the same G12 weights. The fused path
+combines the graph block and both per-vertex heads in one kernel. Rigid inference is unchanged.
+Warm up one step before recording a full ``solver.step`` with ``wp.ScopedCapture``.
+One replay advances one time step.
 
-To run G12, pass the packaged optimizer explicitly. Existing calls keep the
-``grad_h3_logmag`` weights. Both optimizers support the same inference switch.
+``SolverNeDO(model)`` selects G12 for particles. ``NeDODeformable()`` and ``NeDODeformable.g12()``
+load the same checkpoint. To supply other weights trained with the G12 architecture, use
 
 .. code-block:: python
 
    from newton_neural.nedo import NeDODeformable, SolverNeDO
 
-   solver = SolverNeDO(
-       model,
-       particle_optimizer=NeDODeformable.g12(),
-       particle_enable_self_contact=True,
-       inference_backend="auto",
-   )
+   optimizer = NeDODeformable(checkpoint="my_g12.pt")
+   solver = SolverNeDO(model, particle_optimizer=optimizer)
+
+The checkpoint manifest identifies the optimizer with ``model`` and provides the network constructor
+arguments in ``settings``. The optimizer validates these values before building ``NeDONetwork`` and
+loading the state dictionary strictly. The filename and training metadata do not select the architecture.
+Older particle checkpoints with a pooled scale head are incompatible. Remove any ``scale_by="object"``
+or ``scale_by="world"`` argument from ``NeDODeformable``. Each vertex now has its own scale.
 
 G12 uses the weights from ``deformable_v2_h3_g12_1m`` at step 1,000,000.
 It normalizes gradients over each vertex and its free neighbors. Its 23 inputs include

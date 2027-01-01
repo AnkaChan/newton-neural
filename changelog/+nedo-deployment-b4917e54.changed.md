@@ -1,1 +1,1 @@
-Use a two-level grid, fuse the deformable output heads and refresh particle self-contact planes between detections in `SolverNeDO`. Existing calls need no changes. Select `inference_backend="torch"` or `particle_self_contact_detector="bvh"` to use the reference implementations.
+Use a two-level grid, fuse the deformable output heads and refresh particle self-contact planes between detections in `SolverNeDO`. Select `inference_backend="torch"` or `particle_self_contact_detector="bvh"` to use the reference implementations.

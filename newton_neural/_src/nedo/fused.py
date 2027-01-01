@@ -6,8 +6,7 @@
 
 Adapted from zhojyu/nedo nn/fused.py at b857e45. Preserve Newton's FP32
 residual stream, layer norms and neighbor reductions. Only linear layers
-use the selected product precision. The original weights pool in the graph kernel
-and predict one step scale per group. G12 uses only local messages and fuses
+use the selected product precision. G12 uses only local messages and fuses
 both per-vertex heads into the update kernel.
 The regular Torch path remains the reference.
 """
@@ -40,9 +39,8 @@ def _tile(W, k0, K: tl.constexpr, N: tl.constexpr):
 
 @_jit
 def _dot(a, b, acc=None):
-    # The encoder, neighbor projection and GELU inputs are sensitive to cancellation
-    # in contact. Preserve IEEE inputs there. TF32 remains enabled for the
-    # output projection of the MLP.
+    # Small encoder errors can propagate through the entire one-ring. Keep IEEE
+    # products here and opt into TF32 explicitly for the wider projections.
     if a.dtype == tl.float32:
         return tl.dot(a, b, acc, input_precision="ieee")
     else:
@@ -51,7 +49,7 @@ def _dot(a, b, acc=None):
 
 @_jit
 def _linear_tile(xa, xb, W_TILE, B, n0, N: tl.constexpr, TENSOR_CORES: tl.constexpr = False):
-    # G12 tolerates TF32 on its wide projections. Keep the first input, neighbor
+    # Use TF32 for the MLP and wide head projections. Keep the encoders, neighbor
     # projection and final three-channel readout on the sensitive path.
     if TENSOR_CORES:
         acc = tl.dot(xa, _tile(W_TILE, 0, 64, N))
@@ -105,23 +103,6 @@ def _activate(a, b):
 
 
 @_jit
-def _group_sums(H, ORDER, START, POOL):
-    # Reduce in a fixed order. With multiple objects, tiles can straddle object
-    # boundaries. Unordered sums can round across an FP16 step-control threshold.
-    g = tl.program_id(0)
-    cols = tl.program_id(1) * 16 + tl.arange(0, 16)
-    begin = tl.load(START + g)
-    end = tl.load(START + g + 1)
-    result = tl.full((16,), 0.0, tl.float32)
-    for base in range(begin, end, 128):
-        indices = base + tl.arange(0, 128)
-        rows = tl.load(ORDER + indices, indices < end, 0)
-        values = tl.load(H + rows[:, None] * 96 + cols[None, :], (indices < end)[:, None], 0.0)
-        result += tl.sum(values, 0)
-    tl.store(POOL + g * 96 + cols, result)
-
-
-@_jit
 def _encode(
     X,
     W1,
@@ -151,13 +132,12 @@ def _encode(
     a = _dot(x, _tile(W1, 0, 32, 64)) + tl.load(B1 + ca)[None, :]
     b = _dot(x, _tile(W1 + 2048, 0, 32, 32)) + tl.load(B1 + cb)[None, :]
     a, b = _activate(a.to(W1.dtype.element_ty), b.to(W1.dtype.element_ty))
-    a, b = _linear(a, b, W2, B2, S1 is not None)
+    a, b = _linear(a, b, W2, B2)
     tl.store(H + rows[:, None] * 96 + ca[None, :], a, keep)
     tl.store(H + rows[:, None] * 96 + cb[None, :], b, keep)
-    if S1 is not None:
-        a, b = _linear(a, b, S1, SB1, True)
-        a, b = _activate(a, b)
-        a, b = _linear(a, b, S2, SB2, True)
+    a, b = _linear(a, b, S1, SB1)
+    a, b = _activate(a, b)
+    a, b = _linear(a, b, S2, SB2)
     a, b = _affine_norm(a, b, GAMMA, BETA)
     tl.store(V + rows[:, None] * 96 + ca[None, :], a, keep)
     tl.store(V + rows[:, None] * 96 + cb[None, :], b, keep)
@@ -189,10 +169,8 @@ def _update(
     SP,
     SBIAS,
     NEW_SCALE,
-    POOL,
     OUT,
     N,
-    SINGLE: tl.constexpr,
     PADDED: tl.constexpr,
     BM: tl.constexpr,
 ):
@@ -218,106 +196,26 @@ def _update(
     ha = tl.full((BM, 64), 0.0, tl.float32)
     hb = tl.full((BM, 32), 0.0, tl.float32)
     for chunk in range(6):
-        t = _linear_tile(xa, xb, W3 + chunk * 6144, B3, chunk * 64, 64, SW is not None)
+        t = _linear_tile(xa, xb, W3 + chunk * 6144, B3, chunk * 64, 64, True)
         t = _gelu(t.to(W3.dtype.element_ty).to(tl.float32)).to(W3.dtype.element_ty)
         ha = tl.dot(t, _tile(W4 + chunk * 4096, 0, 64, 64), ha)
         hb = tl.dot(t, _tile(W4 + 24576 + chunk * 2048, 0, 64, 32), hb)
     ra += (ha + tl.load(B4 + ca)[None, :]).to(W3.dtype.element_ty)
     rb += (hb + tl.load(B4 + cb)[None, :]).to(W3.dtype.element_ty)
     a, b = _affine_norm(ra, rb, GO, BO)
-    if SW is None:
-        if SINGLE:
-            tl.atomic_add(POOL + ca, tl.sum(tl.where(keep, a, 0.0), 0), sem="relaxed")
-            tl.atomic_add(POOL + cb, tl.sum(tl.where(keep, b, 0.0), 0), sem="relaxed")
-        else:
-            # The encoder residual is consumed only by this row. Reuse its buffer.
-            tl.store(H + rows[:, None] * 96 + ca[None, :], a, keep)
-            tl.store(H + rows[:, None] * 96 + cb[None, :], b, keep)
-
     # G12's per-node head, without materializing another N x 96 activation.
-    da, db = _linear(a.to(DW.dtype.element_ty), b.to(DW.dtype.element_ty), DW, DB, SW is not None)
+    da, db = _linear(a.to(DW.dtype.element_ty), b.to(DW.dtype.element_ty), DW, DB, True)
     da, db = _activate(da, db)
-    # Match the FP16 accumulation of the narrow three-output Torch projection.
-    if da.dtype == tl.float16 and SW is None:
-        direction = tl.dot(da, _tile(DP, 0, 64, 16), out_dtype=tl.float16)
-        direction = tl.dot(db, _tile(DP, 64, 32, 16), direction, out_dtype=tl.float16)
-        direction += tl.load(DBIAS + tl.arange(0, 16))[None, :].to(tl.float16)
-    else:
-        direction = _linear_tile(da, db, DP, DBIAS, 0, 16).to(DW.dtype.element_ty)
+    direction = _linear_tile(da, db, DP, DBIAS, 0, 16).to(DW.dtype.element_ty)
     cols = tl.arange(0, 16)
     raw = direction.to(tl.float32)
-    if SW is not None:
-        sa, sb = _linear(a.to(SW.dtype.element_ty), b.to(SW.dtype.element_ty), SW, SB, True)
-        sa, sb = _activate(sa, sb)
-        scale = _linear_tile(sa, sb, SP, SBIAS, 0, 16).to(SW.dtype.element_ty)
-        tl.store(NEW_SCALE + rows[:, None] + cols[None, :], scale, keep & (cols == 0)[None, :])
-        radius = tl.maximum(tl.sqrt(tl.sum(raw * raw, 1)), 1.0e-6)
-        result = raw * (libdevice.asinh(radius) / radius)[:, None]
-    else:
-        result = libdevice.tanh(raw)
+    sa, sb = _linear(a.to(SW.dtype.element_ty), b.to(SW.dtype.element_ty), SW, SB, True)
+    sa, sb = _activate(sa, sb)
+    scale = _linear_tile(sa, sb, SP, SBIAS, 0, 16).to(SW.dtype.element_ty)
+    tl.store(NEW_SCALE + rows[:, None] + cols[None, :], scale, keep & (cols == 0)[None, :])
+    radius = tl.maximum(tl.sqrt(tl.sum(raw * raw, 1)), 1.0e-6)
+    result = raw * (libdevice.asinh(radius) / radius)[:, None]
     tl.store(OUT + rows[:, None] * 3 + cols[None, :], result, keep & (cols < 3)[None, :])
-
-
-@_jit
-def _scale(POOL, INV_SIZE, W, B, PROJ, BIAS, LOG_SCALE, NEW_SCALE):
-    # Deployed weights predict one log step per object/world. Unlike G12's
-    # per-vertex scale, this head consumes the pooled signal, not a node row.
-    group = tl.program_id(0)
-    col = tl.arange(0, 128)
-    mask = col < 96
-    mean = tl.load(POOL + group * 96 + col, mask, 0.0) * tl.load(INV_SIZE + group)
-    weights = tl.load(W + col[:, None] * 96 + col[None, :], mask[:, None] & mask[None, :], 0.0)
-    x = mean.to(W.dtype.element_ty).to(tl.float32)
-    y = tl.sum(x[None, :] * weights.to(tl.float32), 1) + tl.load(B + col, mask, 0.0)
-    act = _silu(y.to(W.dtype.element_ty).to(tl.float32)).to(W.dtype.element_ty)
-    out = tl.sum(act.to(tl.float32) * tl.load(PROJ + col, mask, 0.0).to(tl.float32), 0) + tl.load(BIAS)
-    # Keep the FP32 dot accumulator through the controller. An extra half-precision
-    # rounding here feeds back through every subsequent history entry.
-    change = 2.0 * libdevice.tanh(out * 0.5) - 1.0
-    tl.store(NEW_SCALE + group, tl.load(LOG_SCALE + group) + change)
-
-
-@_jit
-def _gradient_tiles(FORCE, FREE, GRAD, PARTS, N, ORDER, START, GROUPS, FIRST, BLOCK: tl.constexpr):
-    # Keep tile boundaries relative to the group, independent of neighboring objects.
-    tile = tl.program_id(0)
-    if ORDER is None:
-        idx = tile * BLOCK + tl.arange(0, BLOCK)
-        valid = idx < N
-    else:
-        group = tl.load(GROUPS + tile)
-        local = tile - tl.load(FIRST + group)
-        positions = tl.load(START + group) + local * BLOCK + tl.arange(0, BLOCK)
-        valid = positions < tl.load(START + group + 1)
-        idx = tl.load(ORDER + positions, valid, 0)
-    free = tl.load(FREE + idx, valid, 0)
-    x = -tl.load(FORCE + idx * 3, free, 0.0)
-    y = -tl.load(FORCE + idx * 3 + 1, free, 0.0)
-    z = -tl.load(FORCE + idx * 3 + 2, free, 0.0)
-    tl.store(GRAD + idx * 3, x, valid)
-    tl.store(GRAD + idx * 3 + 1, y, valid)
-    tl.store(GRAD + idx * 3 + 2, z, valid)
-    peak = tl.max(tl.maximum(tl.abs(x), tl.maximum(tl.abs(y), tl.abs(z))), 0)
-    divisor = tl.where(peak > 0.0, peak, 1.0)
-    a, b, c = libdevice.div_rn(x, divisor), libdevice.div_rn(y, divisor), libdevice.div_rn(z, divisor)
-    tl.store(PARTS + tile * 2, peak)
-    tl.store(PARTS + tile * 2 + 1, tl.sum(a * a + b * b + c * c, 0))
-
-
-@_jit
-def _combine_tiles(PARTS, PEAK, SQUARES, COUNT, FIRST, BLOCK: tl.constexpr):
-    group = tl.program_id(0)
-    idx = tl.arange(0, BLOCK)
-    if FIRST is not None:
-        idx += tl.load(FIRST + group)
-        COUNT = tl.load(FIRST + group + 1)
-    peaks = tl.load(PARTS + idx * 2, idx < COUNT, 0.0)
-    sums = tl.load(PARTS + idx * 2 + 1, idx < COUNT, 0.0)
-    peak = tl.max(peaks, 0)
-    # Convert each partial sum to the same scale before combining. Never square raw forces.
-    ratio = libdevice.div_rn(peaks, tl.where(peak > 0.0, peak, 1.0))
-    tl.store(PEAK + group, peak)
-    tl.store(SQUARES + group, tl.sum(sums * ratio * ratio, 0))
 
 
 def _pack(linear, rows=96):
@@ -354,7 +252,7 @@ class FusedBlock:
         fp32_weights = network.input_encoder[0].weight.dtype == torch.float32
         self.block = 32 if fp32_weights or n < 12000 else 64
         self.warps = 4 if fp32_weights else self.block // 16
-        self.encoder_block = 32 if fp32_weights and network.per_vertex else 64
+        self.encoder_block = 32 if fp32_weights else 64
         self.stages = 1 if fp32_weights else 3
         padded = triton.cdiv(n, self.block) * self.block
         counts = graph.row_ptr.diff()
@@ -375,62 +273,16 @@ class FusedBlock:
 
         self.hidden = torch.empty((n, 96), device=rows.device, dtype=torch.float32)
         self.values = torch.empty_like(self.hidden)
-        self.pool = None if network.per_vertex else self.hidden.new_empty((graph.group_count, 96))
         self.output = self.hidden.new_empty((n, 3))
-        self.new_scale = self.hidden.new_empty((n if network.per_vertex else graph.group_count, 1))
+        self.new_scale = self.hidden.new_empty((n, 1))
         self.update += _pack_head(network.direction_head)
         scale = network.scale_head
-        self.group_order = self.group_start = self.tile_groups = self.tile_start = None
-        tiles = self.max_tiles = triton.cdiv(n, 256)
-        if not network.per_vertex and graph.group_count > 1:
-            self.group_order = graph.group.argsort(stable=True).int()
-            sizes = torch.bincount(graph.group, minlength=graph.group_count)
-            self.group_start = torch.cat((sizes.new_zeros(1), sizes.cumsum(0))).int()
-            counts = (sizes + 255) // 256
-            self.tile_start = torch.cat((counts.new_zeros(1), counts.cumsum(0))).int()
-            ids = torch.arange(graph.group_count, dtype=torch.int32, device=rows.device)
-            self.tile_groups = torch.repeat_interleave(ids, counts)
-            tiles = len(self.tile_groups)
-            self.max_tiles = int(counts.max())
-        if network.per_vertex:
-            sender = network.position_encoder
-            self.encoder += _pack(sender[0]) + _pack(sender[2])
-            self.update += _pack_head(scale)
-        else:
-            self.encoder += [None] * 4
-            self.update += [None] * 4
-            self.scale = [
-                graph.inv_group_size,
-                scale[0].weight.detach(),
-                scale[0].bias.detach().float(),
-                scale[2].weight.detach(),
-                scale[2].bias.detach().float(),
-            ]
-        self.free = graph.free
-        self.partials = None if network.per_vertex else self.hidden.new_empty((tiles, 2))
+        sender = network.position_encoder
+        self.encoder += _pack(sender[0]) + _pack(sender[2])
+        self.update += _pack_head(scale)
 
-    def gradient_statistics(self, forces, gradient, peak, squares):
-        count = len(self.partials)
-        _gradient_tiles[(count,)](
-            forces,
-            self.free,
-            gradient,
-            self.partials,
-            len(forces),
-            self.group_order,
-            self.group_start,
-            self.tile_groups,
-            self.tile_start,
-            256,
-        )
-        _combine_tiles[(len(peak),)](
-            self.partials, peak, squares, count, self.tile_start, triton.next_power_of_2(self.max_tiles)
-        )
-
-    def __call__(self, features, log_scale):
+    def __call__(self, features):
         n = len(features)
-        if self.pool is not None and self.group_order is None:
-            self.pool.zero_()
         _encode[(triton.cdiv(n, self.encoder_block),)](
             features,
             *self.encoder,
@@ -448,19 +300,13 @@ class FusedBlock:
             self.values,
             *self.update,
             self.new_scale,
-            self.pool,
             self.output,
             n,
-            self.pool is not None and len(self.pool) == 1,
             blocks * self.block,
             self.block,
             num_warps=self.warps,
             num_stages=self.stages,
         )
-        if self.group_order is not None:
-            _group_sums[(len(self.pool), 6)](self.hidden, self.group_order, self.group_start, self.pool, num_warps=4)
-        if self.pool is not None:
-            _scale[(len(self.pool),)](self.pool, *self.scale, log_scale, self.new_scale, num_warps=4)
         return self.output, self.new_scale
 
 
@@ -474,7 +320,7 @@ def prepare_fused(network, graph, precision, backend):
         and precision.value in ("fp16", "bf16", "tf32")
         and network.width == 96
         and len(network.blocks) == 1
-        and network.input_size <= 32
+        and network.per_vertex
         and graph.node_count > 0
     )
     if supported:
@@ -484,6 +330,6 @@ def prepare_fused(network, graph, precision, backend):
     if backend == "fused":
         raise ValueError(
             "Fused NeDO deformable needs Triton on CUDA SM80+, fp16/bf16/tf32, "
-            "at most 32 feature channels and at most 64 neighbors including self."
+            "G12 weights and at most 64 neighbors including self."
         )
     return None

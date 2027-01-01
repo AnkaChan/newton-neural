@@ -80,8 +80,8 @@ class SolverNeDO(SolverVBD):
             NeDO deformable trained with. ``"quadratic"``: ``N = k p``, the penalty of Newton's solvers.
             Body-body contact always has Newton's quadratic penalty at the margins of the scene, the law that
             NeDO rigid trained with.
-        particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
-            of the package.
+        particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the fully local
+            G12 weights of the package.
         particle_self_contact_detector: With self-contact enabled, ``"auto"`` uses the Triton hash grid
             for CUDA triangle meshes and Newton's BVH otherwise. Choose ``"bvh"`` to force the BVH or
             ``"hash_grid"`` to require a CUDA triangle mesh. If Triton is missing, both grid paths warn

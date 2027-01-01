@@ -4,8 +4,7 @@
 """``NeDONetwork``: the trained network of both NeDO optimizers, with its node graph.
 
 This serves NeDO rigid (6 + 12 ``history_window`` inputs, width 192 or 256, 6 outputs, two step scales: translation
-and rotation) and NeDO deformable (3 + 6 ``history_window`` inputs and one more for a network that reads the
-gradient size, plus the previous log scale for G12, width 96, 3 outputs, one step scale).
+and rotation) and G12 deformable (23 inputs, width 96, 3 outputs, one step scale per vertex).
 Its parameter names are the keys of the training files, so
 the weights of a training load unchanged.
 All group operations are index based (scatter and gather), so the nodes of a normalisation group need not be
@@ -61,7 +60,6 @@ class Graph:
         self.group = group.to(torch.long).contiguous()
         self.group_count = int(self.group.max()) + 1 if node_count else 0
         self.free = free.to(torch.bool)
-        self.free_count = group_sum(self.free.to(torch.float32), self.group, self.group_count)
         nodes = torch.bincount(self.group, minlength=self.group_count).clamp_min(1)
         self.inv_group_size = (1.0 / nodes.to(torch.float32))[:, None]
 
@@ -90,11 +88,11 @@ class NeDONetwork(nn.Module):
     """Encoder, ``depth`` neighbour-mean blocks, output norm, a direction head and a step-scale head.
 
     Args:
-        input_size: Deformable uses 3 + 6 ``history_window`` vector components plus the optional gradient size.
-            G12 also includes the previous log scale. Rigid uses 6 + 12 ``history_window`` components.
+        input_size: G12 uses 21 vector components, the log gradient magnitude and the previous log scale.
+            Rigid uses 6 + 12 ``history_window`` components.
         width: Hidden width.
         vector_size: Outputs of the direction head per node (3 or 6).
-        scale_size: One output for deformables, per group or per vertex for G12. Rigid uses two outputs per
+        scale_size: One output for deformables, per vertex. Rigid uses two outputs per
             group for translation and rotation.
         depth: Number of blocks.
         initial_scale: Start step scale [m]; with two step scales, that of the translation.
@@ -105,7 +103,7 @@ class NeDONetwork(nn.Module):
             that the last step left outside ``[initial / ratio, initial * ratio]`` moves to the nearer bound.
             ``None`` for a network with one step scale.
         scale_response: One of :data:`SCALE_RESPONSE`, the value that the network trained with. G12 uses
-            ``"absolute"`` for a per-vertex log step scale. The default deformable weights use ``"original"``.
+            ``"absolute"`` for a per-vertex log step scale.
     """
 
     def __init__(
@@ -126,6 +124,8 @@ class NeDONetwork(nn.Module):
             raise ValueError(f"scale_response must be one of {SCALE_RESPONSE}, got {scale_response!r}")
         if scale_response == "log_reciprocal" and scale_size != 2:
             raise ValueError("log_reciprocal requires two step scales")
+        if scale_size == 1 and scale_response != "absolute":
+            raise ValueError("G12 requires scale_response='absolute' for a single step scale")
         self.per_vertex = scale_response == "absolute"
         if self.per_vertex and (input_size, width, vector_size, scale_size, depth, history_window) != (
             23,
@@ -183,9 +183,14 @@ class NeDONetwork(nn.Module):
         """Hidden state of each node [N, width] after the encoder, the blocks and the output norm."""
         # The residual stream is float32 in every precision: under the 16-bit precisions only the linear layers
         # compute in 16 bits, and ``float()`` returns a float32 tensor as it is.
+        if self.input_encoder[0].in_features > self.input_size:
+            features = nn.functional.pad(features, (0, self.input_encoder[0].in_features - self.input_size))
         hidden = self.input_encoder(features).float()
         for block in self.blocks:
-            sender = self.position_encoder(nn.functional.pad(hidden, (0, 3))).float() if self.per_vertex else hidden
+            sender = hidden
+            if self.per_vertex:
+                padding = self.position_encoder[0].in_features - self.width
+                sender = self.position_encoder(nn.functional.pad(hidden, (0, padding)) if padding else hidden).float()
             mean = torch.zeros_like(hidden).index_add_(0, target, block.norm1(sender)[source]) * inv_degree
             hidden = hidden + block.projection(mean).float()
             hidden = hidden + block.mlp(block.norm2(hidden)).float()

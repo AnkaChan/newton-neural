@@ -49,9 +49,8 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the file of the package.
-        scale_by: The normalisation group: the nodes that share one step scale and the pooled mean of the scale
-            head. NeDO deformable takes the gradient RMS over the same group; NeDO rigid takes it over each object.
-            ``None`` selects the first value of the subclass.
+        scale_by: Nodes that share one step scale. G12 uses one scale per vertex. Rigid pools
+            the scale head per world or articulation and normalizes gradients per object.
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
             step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
@@ -142,6 +141,12 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             self.inference_backend = "fused"
             self._deployed_call = self._fused_network
             return
+        if deployed.per_vertex and dtype == torch.float16:
+            _align_particle_encoders(deployed)
+        elif deployed.per_vertex and dtype == torch.bfloat16:
+            # BF16 rounding in the encoders can amplify direction errors in the graph block.
+            deployed.input_encoder = _FloatEncoder(*self.network.input_encoder)
+            deployed.position_encoder = _FloatEncoder(*self.network.position_encoder)
         self.inference_backend = "torch"
         device_type = device.type
 
@@ -176,7 +181,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         )
         if self._fused_network is not None:
             # The Triton kernels select product precision independently of Torch.
-            outputs = self._deployed_call(features, self.log_scale)
+            outputs = self._deployed_call(features)
         elif features.device.type != "cuda":
             outputs = self._deployed_call(*inputs)
         else:
@@ -198,7 +203,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             direction, log_scale = self.network(*inputs)
         old_log_scale = inputs[-1]
         error = 0.0
-        # the direction is in (-1, 1); the change of the log step scale is of order 1
+        # Compare both the direction and the change in log scale to the FP32 reference.
         for value, expected in ((outputs[0], direction), (outputs[1] - old_log_scale, log_scale - old_log_scale)):
             if value.numel():
                 current = ((value - expected).abs().max() / expected.abs().max().clamp_min(1.0)).item()
@@ -243,7 +248,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             # start log step scale of each group [G, S]: the history takes it at the start and at every reset
             start = torch.tensor(self.network.initial_log_scale, dtype=torch.float32, device=device)
             # G12 stores a separate step scale and history flag per vertex.
-            scale_count = node_count if self.network.per_vertex else self.graph.group_count
+            scale_count = self.graph.group_count
             self.initial_log_scale = start.expand(scale_count, -1).clone()
             self.log_scale = self.initial_log_scale.clone()
             # the (gradient, update) pairs before the last pair, newest first; only a network with a window > 1
@@ -273,11 +278,7 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         # arrays that only the kernels use
         graph = self.graph
         self._gradient = wp.zeros((node_count, vector), dtype=float, device=self._device)
-        self._group = wp.array(
-            range(node_count) if self.network.per_vertex else graph.group.cpu().numpy(),
-            dtype=wp.int32,
-            device=self._device,
-        )
+        self._group = wp.from_torch(graph.group.to(torch.int32), dtype=wp.int32)
         self._free = wp.array(graph.free.cpu().numpy(), dtype=wp.bool, device=self._device)
         self._node_world = wp.array(self.node_world.cpu().numpy(), dtype=wp.int32, device=self._device)
         self._group_flag = wp.zeros(scale_count, dtype=wp.int32, device=self._device)
@@ -342,6 +343,23 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
             [self._wp_last_gradient, self._wp_last_update, self._wp_older],
         )
         self._launch(OK.reset_log_scale, flag.shape[0], [self._wp_initial_log_scale, flag], [self._wp_log_scale])
+
+
+class _FloatEncoder(nn.Sequential):
+    """Keep the original encoder weights and activations in FP32 under BF16 autocast."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        with torch.autocast(x.device.type, enabled=False):
+            return super().forward(x.float())
+
+
+def _align_particle_encoders(network: NeDONetwork) -> None:
+    """Match the fused layout on the FP16 deployment copy to avoid unaligned cuBLAS products."""
+    # Pad the 23 input features to 32. The last three sender inputs are always zero.
+    for layer, columns in ((network.input_encoder[0], 32), (network.position_encoder[0], 96)):
+        weight = nn.functional.pad(layer.weight, (0, columns - layer.in_features))
+        layer.weight = nn.Parameter(weight.contiguous(), requires_grad=False)
+        layer.in_features = columns
 
 
 def _with_linear_dtype(network: NeDONetwork, dtype: torch.dtype) -> NeDONetwork:
