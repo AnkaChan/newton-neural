@@ -27,7 +27,7 @@ from newton.solvers import SolverBase, SolverVBD
 from ..core.graph import GraphedWork
 from ..core.precision import Precision
 from ..nedo import kernels as K
-from ..nedo import vbd_access
+from ..nedo import rigid_dat, vbd_access
 from ..nedo.deformable import NeDODeformable
 from ..nedo.optimizer import NeDOStateData, NeuralDynamicsOptimizer
 from ..nedo.rigid import NeDORigidMaximal
@@ -78,6 +78,15 @@ class SolverNeDO(SolverVBD):
             NeDO deformable trained with. ``"quadratic"``: ``N = k p``, the penalty of Newton's solvers.
             Body-body contact always has Newton's quadratic penalty at the margins of the scene, the law that
             NeDO rigid trained with.
+        rigid_rigid_enable_dat: Limit rigid motion after prediction and after each learned update using
+            Divide-and-Truncate (DAT). Requires a solver-owned collision pipeline and internal rigid integration.
+            The rigid collision slot defaults to detection before and after initialization with DAT enabled.
+            Explicit schedules reset the motion budget at each detection. A positive sum of the two smallest
+            shape reaches (gap plus margin) is required when the model has at least two shapes.
+            DAT tests the swept contact anchors against a division plane and limits motion between detections.
+            It can damp impacts. Missed contacts and crossings between trajectory samples can still penetrate.
+        rigid_soft_enable_dat: Apply VBD's rigid-particle DAT independently. When both options are enabled,
+            each body uses the tighter bound and particles keep their own motion budget.
         particle_optimizer: Optimizer of the particles. ``None`` builds :class:`NeDODeformable` with the weights
             of the package.
         rigid_optimizer: Optimizer of the bodies. ``None`` builds :class:`NeDORigidMaximal` with the weights of the
@@ -124,6 +133,7 @@ class SolverNeDO(SolverVBD):
         rigid_joint_angular_ke: float | None = None,
         rigid_joint_linear_kd: float | None = None,
         rigid_joint_angular_kd: float | None = None,
+        rigid_rigid_enable_dat: bool = False,
         rigid_soft_enable_dat: bool = False,
         collision_pipeline: newton.CollisionPipeline | None = None,
         collision_frequency: Mapping[SolverBase.CollisionSlot, int] | None = None,
@@ -139,6 +149,12 @@ class SolverNeDO(SolverVBD):
             raise NotImplementedError(
                 "the model has tendons, and SolverNeDO has no tendon term yet. Step such a model with SolverVBD"
             )
+        self._local_pair_dat = rigid_rigid_enable_dat and not vbd_access.HAS_RIGID_DAT
+        if rigid_rigid_enable_dat:
+            if collision_pipeline is None:
+                raise ValueError("Rigid DAT requires a solver-owned collision pipeline")
+            if integrate_with_external_rigid_solver:
+                raise ValueError("Rigid DAT is not supported with an external rigid solver")
         # Report incompatible private VBD methods with the Newton version before allocating solver buffers.
         vbd_access.require_solver_methods()
         self.initialization = initialization
@@ -182,6 +198,7 @@ class SolverNeDO(SolverVBD):
                 rigid_joint_angular_ke=rigid_joint_angular_ke,
                 rigid_joint_linear_kd=rigid_joint_linear_kd,
                 rigid_joint_angular_kd=rigid_joint_angular_kd,
+                **({"rigid_rigid_enable_dat": rigid_rigid_enable_dat} if vbd_access.HAS_RIGID_DAT else {}),
                 rigid_soft_enable_dat=rigid_soft_enable_dat,
                 collision_pipeline=collision_pipeline,
                 collision_frequency=collision_frequency,
@@ -201,6 +218,18 @@ class SolverNeDO(SolverVBD):
             vbd_access.ATTACHMENT_ATTRIBUTES if int(model.attachment_particle_body_count) > 0 else (),
         )
 
+        self.rigid_rigid_enable_dat = rigid_rigid_enable_dat
+        if self._local_pair_dat and body_count:
+            budget = rigid_dat.motion_budget(model, self.dat_conservative_bound_relaxation)
+            if rigid_soft_enable_dat:
+                self._dat_proposal = wp.empty_like(model.body_q)
+                budget = min(budget, self._rigid_dat_particle_max_displacement)
+            else:
+                self.body_q_prev_collision_detection = wp.clone(model.body_q)
+                self.body_truncation_ts = wp.empty(body_count, dtype=float, device=device)
+                self._init_rigid_dat_body_bounding_radius(model)
+            self._rigid_dat_body_max_displacement = wp.full(body_count, budget, dtype=float, device=device)
+
         self._data = NeDOStateData()
 
         if self._integrate_bodies:
@@ -216,11 +245,15 @@ class SolverNeDO(SolverVBD):
             self._distance_joints = wp.array(distance_joints, dtype=wp.int32, device=device)
             self._body_update = wp.zeros((body_count, 6), dtype=float, device=device)
             if self._has_joint_mimics:
+                if vbd_access.project_joint_mimics is None:
+                    raise RuntimeError(
+                        f"Newton {newton.__version__} lacks the XPBD projection required for NeDO mimic joints"
+                    )
                 # VBD 1.9 uses ALM for mimic joints and no longer allocates projection scratch space.
                 self._projection_deltas = getattr(self, "_mimic_body_deltas", None)
                 if self._projection_deltas is None:
                     self._projection_deltas = wp.empty(body_count, dtype=wp.spatial_vector, device=device)
-            self._measure_body_change = self.rigid_soft_enable_dat or self._has_joint_mimics
+            self._measure_body_change = rigid_rigid_enable_dat or rigid_soft_enable_dat or self._has_joint_mimics
             if self._measure_body_change:
                 self._body_applied = wp.empty_like(self._body_update)
                 self._body_q_before = wp.empty_like(model.body_q)
@@ -326,6 +359,8 @@ class SolverNeDO(SolverVBD):
                 rigid_slot = SolverBase.CollisionSlot.RIGID
                 self._rigid_mode_this_step = self._resolved_collision_frequency_type(rigid_slot)
                 self._rigid_freq_this_step = self._collision_frequency[rigid_slot]
+            if self._local_pair_dat and self._rigid_mode_this_step == frequency_type.NONE:
+                raise ValueError("Rigid DAT requires an active rigid collision schedule")
             self._validate_dat_collision_schedules()
 
             if control is None:
@@ -421,6 +456,69 @@ class SolverNeDO(SolverVBD):
         self._work = GraphedWork(None, self.device, use_cuda_graph=False)
 
     # ------------------------------------------------------------------------------------------------- phases
+    def _default_collision_frequency_type(self, slot: SolverBase.CollisionSlot) -> SolverBase.CollisionFrequencyType:
+        if self._local_pair_dat and slot == SolverBase.CollisionSlot.RIGID:
+            return SolverBase.CollisionFrequencyType.PRE_POST_INIT
+        return super()._default_collision_frequency_type(slot)
+
+    def _run_rigid_collision(self, state: newton.State, dt: float | None = None) -> None:
+        super()._run_rigid_collision(state, dt)
+        if self._local_pair_dat and not self.rigid_soft_enable_dat and self.model.body_count:
+            # The rigid-soft pass already snapshots the same poses when enabled.
+            wp.copy(self.body_q_prev_collision_detection, state.body_q)
+
+    def _rigid_penetration_free_truncation(self, state: newton.State, contacts: newton.Contacts | None) -> None:
+        if not self._local_pair_dat:
+            super()._rigid_penetration_free_truncation(state, contacts)
+            return
+        model = self.model
+        if contacts is None or not model.body_count:
+            return
+        if self.rigid_soft_enable_dat:
+            # Both families must see the same proposal. Keep VBD's particle result and body
+            # factors, then apply their minimum with the pair factors to the original pose.
+            wp.copy(self._dat_proposal, state.body_q)
+            super()._rigid_penetration_free_truncation(state, contacts)
+            wp.copy(state.body_q, self._dat_proposal)
+        else:
+            self.body_truncation_ts.fill_(1.0)
+        if contacts.rigid_contact_max:
+            wp.launch(
+                rigid_dat.limit_rigid_pairs,
+                dim=contacts.rigid_contact_max,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    contacts.rigid_contact_shape0,
+                    contacts.rigid_contact_shape1,
+                    contacts.rigid_contact_point0,
+                    contacts.rigid_contact_point1,
+                    contacts.rigid_contact_normal,
+                    contacts.rigid_contact_margin0,
+                    contacts.rigid_contact_margin1,
+                    model.shape_body,
+                    model.shape_margin,
+                    self.body_q_prev_collision_detection,
+                    state.body_q,
+                    model.body_com,
+                    self.dat_conservative_bound_relaxation,
+                ],
+                outputs=[self.body_truncation_ts],
+                device=self.device,
+            )
+        wp.launch(
+            vbd_access.rigid.apply_body_truncation_ts,
+            dim=model.body_count,
+            inputs=[
+                self.body_q_prev_collision_detection,
+                model.body_com,
+                self.body_truncation_ts,
+                self._rigid_dat_body_bounding_radius,
+                self._rigid_dat_body_max_displacement,
+            ],
+            outputs=[state.body_q],
+            device=self.device,
+        )
+
     def _initialize_rigid_bodies(
         self,
         state_in: newton.State,
@@ -601,7 +699,9 @@ class SolverNeDO(SolverVBD):
             )
             if self._measure_body_change:
                 wp.copy(self._body_q_proposed, state_in.body_q)
-            if self.rigid_soft_enable_dat:
+            # Keep the existing soft-only order. Rigid pairs must also bound motion added
+            # by mimic projection, so run the combined pass after projection in that case.
+            if self.rigid_soft_enable_dat and not self.rigid_rigid_enable_dat:
                 self._rigid_penetration_free_truncation(state_in, contacts)
             if self._has_joint_mimics:
                 vbd_access.project_joint_mimics(
@@ -613,6 +713,8 @@ class SolverNeDO(SolverVBD):
                     self._projection_deltas,
                     dt,
                 )
+            if self.rigid_rigid_enable_dat:
+                self._rigid_penetration_free_truncation(state_in, contacts)
         if self.particle_optimizer is not None:
             wp.launch(
                 K.add_particle_update,

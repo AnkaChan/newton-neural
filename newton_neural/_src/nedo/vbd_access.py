@@ -12,6 +12,7 @@ construction for the solver members.
 
 from __future__ import annotations
 
+from inspect import signature
 from typing import Any
 
 import newton
@@ -46,7 +47,7 @@ try:
         compute_projected_isotropic_friction,
         evaluate_joint_force_hessian,
     )
-    from newton._src.solvers.xpbd.kernels import project_joint_mimics
+    from newton._src.solvers.xpbd import kernels as xpbd
 except ImportError as error:
     raise RuntimeError(
         f"Newton {newton.__version__} does not have a private name that NeDO builds on ({error}). "
@@ -56,6 +57,11 @@ except ImportError as error:
 
 # Newton 1.9 removed the soft penalty paths of both rigid evaluators.
 HAS_VBD_PENALTY = hasattr(rigid, "evaluate_rigid_contact_from_collision")
+
+
+# Some Newton development snapshots already implement rigid pairs but no longer export the XPBD projection.
+project_joint_mimics = getattr(xpbd, "project_joint_mimics", None)
+HAS_RIGID_DAT = "rigid_rigid_enable_dat" in signature(newton.solvers.SolverVBD.__init__).parameters
 
 
 class ModelWithoutDistanceJoints:
@@ -81,6 +87,8 @@ PARTICLE_PROLOGUE = hasattr(newton.solvers.SolverVBD, "_apply_particle_kinematic
 SOLVER_METHODS = (
     "_initialize_rigid_bodies",
     "_initialize_particles",
+    "_default_collision_frequency_type",
+    "_run_rigid_collision",
     "_resolve_step_contacts",
     "_require_unreduced_contacts",
     "_apply_module_options",
@@ -102,6 +110,7 @@ SOLVER_METHODS = (
     "_rigid_penetration_free_truncation",
     "_normalize_reset_world_mask",
     "_init_joint_constraint_layout",
+    "_init_rigid_dat_body_bounding_radius",
 )
 """Private methods of ``SolverVBD`` that ``SolverNeDO`` overrides or calls."""
 
@@ -189,6 +198,7 @@ def require_solver_attributes(solver: newton.solvers.SolverVBD, *groups: tuple[s
 
 __all__ = [
     "ATTACHMENT_ATTRIBUTES",
+    "HAS_RIGID_DAT",
     "HAS_VBD_PENALTY",
     "NUM_THREADS_PER_COLLISION_PRIMITIVE",
     "PARTICLE_ATTRIBUTES",

@@ -1,0 +1,1 @@
+Add opt-in rigid-rigid Divide-and-Truncate (DAT) to `SolverNeDO`. Set `rigid_rigid_enable_dat=True` with a solver-owned collision pipeline. The existing `rigid_soft_enable_dat` option works independently. Try `--rigid-dat` in the NeDO box stack example.
