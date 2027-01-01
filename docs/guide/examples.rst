@@ -93,12 +93,12 @@ The NeDO examples take Newton's standard example flags. They have no ``--train-s
 ``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``
 and ``--inference-backend``.
 
-Deformable inference in SolverNeDO
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Inference in SolverNeDO
+^^^^^^^^^^^^^^^^^^^^^^^
 
 On CUDA with Triton, ``SolverNeDO(model)`` selects FP16 products for the G12 particle network
 and TF32 products for the rigid network. On CPU or without Triton, both default to FP32.
-The G12 residual stream, layer normalization, neighbor sums, history and physical state stay in FP32.
+Both networks keep residuals, layer normalization, neighbor sums, history and physical state in FP32.
 Use ``deformable_precision`` and ``rigid_precision`` to select the two network precisions independently.
 Each option accepts ``"fp16"``, ``"bf16"``, ``"tf32"`` or ``"fp32"``. An omitted option inherits
 ``precision`` when supplied and otherwise uses that network's default. On CPU, TF32 resolves to FP32.
@@ -113,12 +113,20 @@ Other configurations use PyTorch. Read ``solver.inference_backend`` to see which
 Use ``inference_backend="torch"`` to disable fusion without changing precision, or ``"fused"``
 to require fusion.
 
+The separate ``rigid_inference_backend="auto"`` setting selects fusion for the fully local
+rigid model with 46 inputs and width 256 on CUDA SM80+ with Triton, in TF32 or FP16.
+It uses PyTorch for other configurations, including the shared-scale rigid checkpoints.
+Use ``rigid_inference_backend="torch"`` to disable rigid fusion or ``"fused"`` to require it.
+Read ``solver.rigid_inference_backend`` to check the resolved backend. The fused rigid path
+gathers joint neighbors from the graph built at initialization. It combines the two head
+projections and computes separate radial transforms for translation and rotation.
+
 .. code-block:: python
 
    from newton_neural.nedo import SolverNeDO
 
    solver = SolverNeDO(model, deformable_precision="fp16", rigid_precision="fp32")
-   unfused = SolverNeDO(model, rigid_precision="fp32", inference_backend="torch")
+   unfused = SolverNeDO(model, inference_backend="torch", rigid_inference_backend="torch")
    reference = SolverNeDO(model, precision="fp32", inference_backend="torch", compile=False)
 
 To compare both paths with the same collision detector, run the cloth on boxes example twice.
@@ -128,13 +136,13 @@ To compare both paths with the same collision detector, run the cloth on boxes e
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend fused --viewer null --num-frames 180 --test
    $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend torch --viewer null --num-frames 180 --test
 
-In fused TF32 inference, both encoders,
+In fused G12 TF32 inference, both encoders,
 the neighbor projection and the narrow output projections use IEEE FP32 products. In PyTorch
 BF16 inference, the two encoders retain FP32 weights and activations. In FP16, both backends
 pad the 23 input channels to 32 and omit the three constant zero channels of the sender.
 The ``compile`` option controls
 ``torch.compile`` on the PyTorch path. Both paths use the same G12 weights. The fused path
-combines the graph block and both per-vertex heads in one kernel. Rigid inference is unchanged.
+combines the graph block and both per-vertex heads in one kernel.
 Warm up one step before recording a full ``solver.step`` with ``wp.ScopedCapture``.
 One replay advances one time step.
 

@@ -103,6 +103,8 @@ class SolverNeDO(SolverVBD):
             the rigid network uses ``"tf32"`` on CUDA with Triton and ``"fp32"`` otherwise.
         inference_backend: Deformable inference. ``"auto"`` uses fused Triton inference for supported
             CUDA models and falls back to ``"torch"``. ``"fused"`` requires a supported model and device.
+        rigid_inference_backend: Rigid inference. Use ``"auto"`` for fusion when supported, ``"torch"``
+            for PyTorch or ``"fused"`` to require fusion.
         compile: Use ``torch.compile`` for the PyTorch parts of each network. The default enables it
             on CUDA when Triton is installed.
 
@@ -113,7 +115,8 @@ class SolverNeDO(SolverVBD):
         deformable_precision: Resolved precision for the particle network.
         rigid_precision: Resolved precision for the rigid network.
         inference_backend: Resolved deformable backend, or ``None`` for a custom or absent particle optimizer.
-        compiled: Whether the networks run through ``torch.compile``.
+        rigid_inference_backend: Resolved rigid backend, or ``None`` for a custom or absent rigid optimizer.
+        compiled: Whether to use ``torch.compile`` for PyTorch inference.
     """
 
     # Newton 1.9 opts solvers into reduced contacts by default. NeDO has been
@@ -156,6 +159,7 @@ class SolverNeDO(SolverVBD):
         rigid_precision: Precision | str | None = None,
         compile: bool | None = None,
         inference_backend: str = "auto",
+        rigid_inference_backend: str = "auto",
     ) -> None:
         if initialization not in INITIALIZATION:
             raise ValueError(f"initialization must be one of {INITIALIZATION}, got {initialization!r}")
@@ -163,6 +167,9 @@ class SolverNeDO(SolverVBD):
             raise ValueError(f"contact_penalty must be one of {tuple(CONTACT_PENALTY)}, got {contact_penalty!r}")
         if inference_backend not in ("auto", "torch", "fused"):
             raise ValueError("inference_backend must be one of 'auto', 'torch', 'fused'")
+        if rigid_inference_backend not in ("auto", "torch", "fused"):
+            raise ValueError("rigid_inference_backend must be one of 'auto', 'torch', 'fused'")
+        self._rigid_inference_backend = rigid_inference_backend
         uses_g12 = model.particle_count > 0 and (
             particle_optimizer is None or isinstance(particle_optimizer, NeDODeformable)
         )
@@ -302,8 +309,14 @@ class SolverNeDO(SolverVBD):
             self._unused_body_forces = wp.zeros(1, dtype=wp.vec3, device=device)
             self._no_body_q = wp.empty(0, dtype=wp.transform, device=device)
 
+        if rigid_inference_backend == "fused" and (
+            not self._integrate_bodies
+            or (rigid_optimizer is not None and not isinstance(rigid_optimizer, NeDORigidMaximal))
+        ):
+            raise ValueError("rigid_inference_backend='fused' requires a NeDORigidMaximal optimizer")
         self.rigid_optimizer = self._bind_optimizer(rigid_optimizer, NeDORigidMaximal, self._integrate_bodies)
         self.particle_optimizer = self._bind_optimizer(particle_optimizer, NeDODeformable, has_particles)
+        self.rigid_inference_backend = getattr(self.rigid_optimizer, "inference_backend", None)
         self.inference_backend = getattr(self.particle_optimizer, "inference_backend", None)
         # Share the Warp stream and use a private Torch pool during caller capture.
         self._work = GraphedWork(None, device, use_cuda_graph=False)
@@ -329,6 +342,7 @@ class SolverNeDO(SolverVBD):
             f"particle_self_contact_detector={self.particle_self_contact_detector!r}, "
             f"deformable_precision={self.deformable_precision.value!r}, "
             f"rigid_precision={self.rigid_precision.value!r}, "
+            f"rigid_inference_backend={self.rigid_inference_backend!r}, "
             f"compiled={self.compiled}, inference_backend={self.inference_backend!r})"
         )
 

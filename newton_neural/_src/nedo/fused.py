@@ -22,7 +22,7 @@ try:
 except ModuleNotFoundError as error:
     if error.name != "triton":
         raise
-    triton = None
+    triton = tl = libdevice = None
 
 
 def _jit(function):
@@ -311,19 +311,33 @@ class FusedBlock:
 
 
 def prepare_fused(network, graph, precision, backend):
-    """Resolve the particle backend before the first step, with no graph-time device reads."""
+    """Resolve the inference backend before the first step, with no graph-time device reads."""
     device = graph.source.device
     supported = (
         triton is not None
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device)[0] >= 8
         and precision.value in ("fp16", "bf16", "tf32")
-        and network.width == 96
         and len(network.blocks) == 1
-        and network.per_vertex
         and graph.node_count > 0
     )
-    if supported:
+    if not network.per_vertex:
+        if (
+            supported
+            and network.fully_local
+            and network.width == 256
+            and network.input_size == 46
+            and precision.value in ("fp16", "tf32")
+        ):
+            from .fused_rigid import FusedRigid  # noqa: PLC0415
+
+            return FusedRigid(network, graph)
+        if backend == "fused":
+            raise ValueError(
+                "Fused NeDO rigid needs Triton on CUDA SM80+, fp16/tf32 and local 46-input, width-256 weights."
+            )
+        return None
+    if supported and network.width == 96:
         degree = int(graph.row_ptr.diff().max())
         if degree <= 64:
             return FusedBlock(network, graph, degree)
