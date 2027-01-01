@@ -3,10 +3,9 @@
 
 """``NeDONetwork``: the trained network of both NeDO optimizers, with its node graph.
 
-This serves NeDO rigid (6 + 12 ``history_window`` inputs, width 192 or 256, 6 outputs, two step scales: translation
-and rotation) and NeDO deformable (3 + 6 ``history_window`` inputs and one more for a network that reads the
-gradient size, width 96, 3 outputs, one step scale). Its parameter names are the keys of the training files, so
-the weights of a training load unchanged.
+NeDO rigid outputs six direction components and two step scales for translation and rotation. The local
+network reads four additional features for the gradient magnitudes and scale feedback. NeDO deformable
+outputs three direction components and one step scale. Parameter names match the training checkpoints.
 All group operations are index based (scatter and gather), so the nodes of a normalisation group need not be
 contiguous.
 """
@@ -24,12 +23,14 @@ Tensor = torch.Tensor
 RIGID_WIDTHS = (192, 256)
 
 SOFT_CLIP = 10.0
-"""Every network input ``x`` is limited smoothly to ``SOFT_CLIP tanh(x / SOFT_CLIP)``."""
+"""Every gradient and direction input ``x`` is limited smoothly to ``SOFT_CLIP tanh(x / SOFT_CLIP)``."""
 
-SCALE_RESPONSE = ("original", "log_reciprocal")
+SCALE_RESPONSE = ("original", "log_reciprocal", "absolute")
 """Values of ``scale_response``: how the output ``c`` of the scale head changes the log step scale in one iteration.
 ``"original"`` adds ``2 tanh(c / 2) - 1``, a value in (-3, 1). ``"log_reciprocal"`` adds
-``sign(c) log(1 + log(1 + |c|))``: the same size for a longer and for a shorter step, and no bound."""
+``sign(c) log(1 + log(1 + |c|))``: the same size for a longer and for a shorter step, and no bound.
+``"absolute"`` selects the local rigid network with sender messages, radial Asinh directions and a pair of
+absolute log scales per body. The previous log scales enter as features."""
 
 
 def group_sum(value: Tensor, group: Tensor, group_count: int) -> Tensor:
@@ -89,7 +90,7 @@ class NeDONetwork(nn.Module):
 
     Args:
         input_size: Numbers per node (deformable: 3 + 6 ``history_window``, and one more with the gradient size;
-            rigid: 6 + 12 ``history_window``).
+            rigid: 6 + 12 ``history_window``, plus four for the local network).
         width: Hidden width.
         vector_size: Outputs of the direction head per node (3 or 6).
         scale_size: Outputs of the scale head per group: 1 (one step scale, NeDO deformable) or 2 (one for the
@@ -101,7 +102,7 @@ class NeDONetwork(nn.Module):
             with one step scale.
         scale_carry_ratio: NeDO rigid only; the optimizer applies it. At the start of a time step a step scale
             that the last step left outside ``[initial / ratio, initial * ratio]`` moves to the nearer bound.
-            ``None`` for a network with one step scale.
+            ``None`` for a network with one step scale or absolute scales.
         scale_response: One of :data:`SCALE_RESPONSE`, the value that the network trained with. A network with one
             step scale has ``"original"`` only.
     """
@@ -125,10 +126,13 @@ class NeDONetwork(nn.Module):
         if scale_response != "original" and scale_size != 2:
             raise ValueError("only a network with two step scales has a scale_response other than 'original'")
         self.scale_response = scale_response
-        if (scale_size == 2) != (initial_rotational_scale is not None) or (scale_size == 2) != (
-            scale_carry_ratio is not None
-        ):
-            raise ValueError("a network with two step scales, and no other, has a rotational scale and a carry ratio")
+        self.fully_local = scale_response == "absolute"
+        if (scale_size == 2) != (initial_rotational_scale is not None):
+            raise ValueError("two step scales require an initial rotational scale")
+        if (scale_size == 2 and not self.fully_local) != (scale_carry_ratio is not None):
+            raise ValueError("only two step scales with relative updates require a scale_carry_ratio")
+        if self.fully_local and (vector_size != 6 or depth != 1):
+            raise ValueError("the local rigid network requires six direction components and one message block")
         self.history_window = history_window
         self.initial_rotational_scale = None if initial_rotational_scale is None else float(initial_rotational_scale)
         self.scale_carry_ratio = None if scale_carry_ratio is None else float(scale_carry_ratio)
@@ -136,6 +140,9 @@ class NeDONetwork(nn.Module):
         self.depth = depth
         self.initial_scale = float(initial_scale)
         self.input_encoder = nn.Sequential(nn.Linear(input_size, width), nn.SiLU(), nn.Linear(width, width))
+        self.sender_encoder = (
+            nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width)) if self.fully_local else None
+        )
         self.blocks = nn.ModuleList(_MeanBlock(width) for _ in range(depth))
         self.output_norm = nn.LayerNorm(width)
         self.direction_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, vector_size))
@@ -170,7 +177,8 @@ class NeDONetwork(nn.Module):
         # compute in 16 bits, and ``float()`` returns a float32 tensor as it is.
         hidden = self.input_encoder(features).float()
         for block in self.blocks:
-            mean = torch.zeros_like(hidden).index_add_(0, target, block.norm1(hidden)[source]) * inv_degree
+            messages = hidden if self.sender_encoder is None else self.sender_encoder(hidden).float()
+            mean = torch.zeros_like(hidden).index_add_(0, target, block.norm1(messages)[source]) * inv_degree
             hidden = hidden + block.projection(mean).float()
             hidden = hidden + block.mlp(block.norm2(hidden)).float()
         return self.output_norm(hidden)
@@ -185,7 +193,7 @@ class NeDONetwork(nn.Module):
         inv_group_size: Tensor,
         log_scale: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        """(direction [N, V] in (-1, 1), new log step scale [G, S]) from the node inputs and the old log scale."""
+        """(direction [N, V], new log step scale [G, S]) from the node inputs and the old log scale."""
         hidden = self.trunk(features, source, target, inv_degree)
         return self.heads(hidden, group, inv_group_size, log_scale)
 
@@ -193,7 +201,14 @@ class NeDONetwork(nn.Module):
         self, hidden: Tensor, group: Tensor, inv_group_size: Tensor, log_scale: Tensor, *, reduce_single: bool = False
     ) -> tuple[Tensor, Tensor]:
         """Compute the node directions and update the log step scale of each group."""
-        direction = torch.tanh(self.direction_head(hidden).float())
+        raw = self.direction_head(hidden).float()
+        if self.fully_local:
+            # Compress the lengths of translation and rotation separately, preserving each direction.
+            triples = raw.reshape(-1, 3)
+            radius = torch.linalg.vector_norm(triples, dim=-1, keepdim=True).clamp_min(1.0e-6)
+            direction = (triples * (torch.asinh(radius) / radius)).reshape_as(raw)
+            return direction, self.scale_head(hidden).float()
+        direction = torch.tanh(raw)
         if reduce_single and log_scale.shape[0] == 1:
             # One object needs one reduction, with no atomics contending for the same row.
             pooled = hidden.sum(dim=0, keepdim=True) * inv_group_size

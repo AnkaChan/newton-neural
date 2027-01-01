@@ -196,8 +196,32 @@ def evaluate_rigid_gradient(
         turn = -rotate_inverse(rotation[b], body_torques[b])
     write3(gradient, b, 0, translation)
     write3(gradient, b, 3, turn)
-    wp.atomic_max(peak, body_object[b], 0, largest_magnitude(translation))
-    wp.atomic_max(peak, body_object[b], 1, largest_magnitude(turn))
+    if peak:
+        wp.atomic_max(peak, body_object[b], 0, largest_magnitude(translation))
+        wp.atomic_max(peak, body_object[b], 1, largest_magnitude(turn))
+
+
+@wp.func
+def write_rigid_vectors(
+    b: int,
+    gradient: wp.array2d[float],
+    last_gradient: wp.array2d[float],
+    last_update: wp.array2d[float],
+    older: wp.array2d[float],
+    rms_translation: float,
+    rms_rotation: float,
+    features: wp.array2d[float],
+):
+    for c in range(6):
+        rms = rms_translation
+        if c >= 3:
+            rms = rms_rotation
+        features[b, c] = soft_clip(gradient[b, c] / rms)
+        features[b, 6 + c] = soft_clip(last_gradient[b, c] / rms)
+        features[b, 12 + c] = soft_clip(last_update[b, c])
+        for start in range(0, older.shape[1], 12):
+            features[b, 18 + start + c] = soft_clip(older[b, start + c] / rms)
+            features[b, 24 + start + c] = soft_clip(older[b, start + 6 + c])
 
 
 @wp.kernel
@@ -227,16 +251,57 @@ def evaluate_rigid_features(
     count = object_free_count[o]
     rms_translation = object_rms(peak[o, 0], scaled_squares[o, 0], count)
     rms_rotation = object_rms(peak[o, 1], scaled_squares[o, 1], count)
-    for c in range(6):
-        rms = rms_translation
-        if c >= 3:
-            rms = rms_rotation
-        features[b, c] = soft_clip(gradient[b, c] / rms)
-        features[b, 6 + c] = soft_clip(last_gradient[b, c] / rms)
-        features[b, 12 + c] = soft_clip(last_update[b, c])
-        for start in range(0, older.shape[1], 12):
-            features[b, 18 + start + c] = soft_clip(older[b, start + c] / rms)
-            features[b, 24 + start + c] = soft_clip(older[b, start + 6 + c])
+    write_rigid_vectors(b, gradient, last_gradient, last_update, older, rms_translation, rms_rotation, features)
+
+
+@wp.func
+def softened_ring_rms(
+    gradient: wp.array2d[float], sources: wp.array[int], begin: int, end: int, column: int, threshold: float
+) -> float:
+    # Scale before squaring. A stiff contact can exceed sqrt(float max).
+    peak = float(0.0)
+    for i in range(begin, end):
+        peak = wp.max(peak, largest_magnitude(read3(gradient, sources[i], column)))
+    if peak == 0.0:
+        return threshold
+    squares = float(0.0)
+    for i in range(begin, end):
+        scaled = read3(gradient, sources[i], column) / peak
+        squares += wp.dot(scaled, scaled)
+    rms = peak * wp.sqrt(squares / (3.0 * float(end - begin)))
+    high = wp.max(rms, threshold)
+    ratio = wp.min(rms, threshold) / high
+    return high * wp.sqrt(1.0 + ratio * ratio)
+
+
+@wp.kernel
+def evaluate_local_rigid_features(
+    gradient: wp.array2d[float],
+    last_gradient: wp.array2d[float],
+    last_update: wp.array2d[float],
+    older: wp.array2d[float],
+    free: wp.array[wp.bool],
+    offsets: wp.array[int],
+    sources: wp.array[int],
+    log_scale: wp.array2d[float],
+    features: wp.array2d[float],
+):
+    """Use the same softened denominators for current and past gradients and log magnitude inputs."""
+    b = wp.tid()
+    if not free[b]:
+        for column in range(features.shape[1]):
+            features[b, column] = 0.0
+        return
+    begin = offsets[b]
+    end = offsets[b + 1]
+    force = softened_ring_rms(gradient, sources, begin, end, 0, 1.0e-3)
+    torque = softened_ring_rms(gradient, sources, begin, end, 3, 1.0e-4)
+    write_rigid_vectors(b, gradient, last_gradient, last_update, older, force, torque, features)
+    tail = features.shape[1] - 4
+    features[b, tail] = soft_clip(wp.log10(force))
+    features[b, tail + 1] = soft_clip(wp.log10(torque))
+    features[b, tail + 2] = log_scale[b, 0]
+    features[b, tail + 3] = log_scale[b, 1]
 
 
 @wp.kernel

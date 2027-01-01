@@ -49,9 +49,8 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
 
     Args:
         checkpoint: File in the newton-neural checkpoint format. ``None`` loads the file of the package.
-        scale_by: The normalisation group: the nodes that share one step scale and the pooled mean of the scale
-            head. NeDO deformable takes the gradient RMS over the same group; NeDO rigid takes it over each object.
-            ``None`` selects the first value of the subclass.
+        scale_by: Nodes that share step scales. The local rigid network uses one group per body.
+            Its gradient RMS uses the dynamic bodies in the closed one-ring of the joint graph.
         history_at_step_start: What the first iteration of a step sees of the last step. ``"clear"``: no history,
             and the step scale starts at its initial value. ``"carry"``: the history and the step scale of the last
             step. ``"keep_scale"``: no history, but the step scale of the last step. ``"reset_scale"``: the history
@@ -194,9 +193,9 @@ class LearnedOptimizer(NeuralDynamicsOptimizer):
         ieee = Float32Products(tensor_float=False) if device_type == "cuda" else nullcontext()
         with SWITCH_LOCK, ieee, torch.autocast(device_type, enabled=False):
             direction, log_scale = self.network(*inputs)
-        old_log_scale = inputs[-1]
+        # Check the learned log scale for absolute heads and the increment for relative heads.
+        old_log_scale = 0.0 if self.network.fully_local else inputs[-1]
         error = 0.0
-        # the direction is in (-1, 1); the change of the log step scale is of order 1
         for value, expected in ((outputs[0], direction), (outputs[1] - old_log_scale, log_scale - old_log_scale)):
             if value.numel():
                 current = ((value - expected).abs().max() / expected.abs().max().clamp_min(1.0)).item()

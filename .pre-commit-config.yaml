@@ -17,7 +17,7 @@ repos:
     hooks:
       - id: check-added-large-files
         args: [--maxkb=500]
-        # The NeDO weights are part of the package; the rigid file has 1.8 MB.
+        # The packaged NeDO weights include both local and shared rigid models.
         exclude: ^newton_neural/_src/nedo/weights/
       - id: check-case-conflict
       - id: check-illegal-windows-names
