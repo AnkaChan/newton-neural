@@ -34,6 +34,7 @@ class TestPlacement(unittest.TestCase):
     def test_examples(self):
         for name, size, local in [
             ("maximal", 4, {"recipe": 4}),
+            ("maximal-diverse", 4, {"recipe": 2}),
             ("deformable", 2, {"slots": 2, "samples": 1}),
             ("reduced", 2, {"policy": 4, "synthetic": 4}),
         ]:

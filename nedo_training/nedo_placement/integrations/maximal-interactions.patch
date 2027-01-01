@@ -1,0 +1,829 @@
+diff --git a/training_runtime/leco/_src/rigid/mechanisms.py b/training_runtime/leco/_src/rigid/mechanisms.py
+new file mode 100644
+index 0000000..a6bff80
+--- /dev/null
++++ b/training_runtime/leco/_src/rigid/mechanisms.py
+@@ -0,0 +1,403 @@
++"""Small rigid mechanisms. All lengths are in metres, all joint pivots in the initial scene frame."""
++from dataclasses import dataclass
++import math
++
++import numpy as np
++from scipy.spatial.transform import Rotation
++
++X, Y, Z = np.eye(3)
++ZERO = (0., 0., 0.)
++GAP = .00015
++
++
++@dataclass
++class Connection:
++    parent: int
++    child: int
++    pivot: np.ndarray
++    kind: str
++    axis: np.ndarray
++
++
++class Layout:
++    """Body order is one optional prescribed base, its links, then independent bodies."""
++
++    def __init__(self):
++        self.half, self.shape, self.center, self.rotation = [], [], [], []
++        self.velocity, self.spin = [], []
++        self.edges, self.loops = [], []
++        self.base = False
++
++    def body(self, half, center, *, shape="box", rotation=ZERO, v=ZERO, w=ZERO):
++        self.half.append(np.asarray(half, float))
++        self.shape.append(shape)
++        self.center.append(np.asarray(center, float))
++        self.rotation.append(rotation)
++        self.velocity.append(v)
++        self.spin.append(w)
++        return len(self.center) - 1
++
++    def support(self, half, center, rotation=ZERO):
++        self.base = True
++        self.body(half, center, rotation=rotation)
++
++    def link(self, half, center, parent, pivot, kind="revolute", axis=Y, **motion):
++        child = self.body(half, center, **motion)
++        self.edges.append(Connection(parent, child, np.asarray(pivot), kind, axis))
++        return child
++
++    def sample(self, rng):
++        # A common speed factor preserves the instantaneous constraints of closed loops.
++        frame = Rotation.from_euler("z", rng.uniform(-math.pi, math.pi))
++        speed = rng.uniform(.65, 1.25)
++        v, w = np.array(self.velocity) * speed, np.array(self.spin) * speed
++        first = int(self.base) + len(self.edges)
++        if first < len(v):
++            # Independent initial kicks for loose pieces. Keep spins in body coordinates.
++            v[first:] += rng.uniform(-.06, .06, (len(v) - first, 3))
++            w[first:] += rng.uniform(-.35, .35, (len(v) - first, 3))
++        q = (frame * Rotation.from_rotvec(np.array(self.rotation))).as_quat()
++        return frame.apply(np.array(self.center)), q, frame.apply(v), w
++
++
++def linkage(a, rng):
++    """Parallel bars drive one coupler. Each extra bar closes another loop."""
++    n = int(rng.integers(2, 6))
++    length = rng.uniform(.33, .72)
++    half = .15 * (n - 1) + .05
++    a.support([half, .055, .035], [0, 0, 1.15])
++    bottom = 1.11 - length
++    pivots = []
++    for x in np.linspace(-half + .05, half - .05, n):
++        pivots.append(np.array([x, 0, bottom]))
++        a.link([.032, .04, length / 2 - .004], [x, 0, bottom + length / 2], 0,
++               [x, 0, 1.11], v=.28 * X, w=-.56 / length * Y)
++    bar = a.link([half, .05, .035], [0, 0, bottom - .04], 1, pivots[0], v=.56 * X)
++    for i, p in enumerate(pivots[1:], 2):
++        a.loops.append(Connection(i, bar, p, "revolute", Y))
++    # Hang articulated payloads from a random subset of the coupler's stations.
++    for p in pivots:
++        parent = bar
++        for j in range(rng.integers(3)):
++            top = p - (.08 + .11 * j) * Z
++            parent = a.link([.044, .044, .05], top - .055 * Z, parent, top,
++                            rng.choice(["ball", "revolute", "fixed"]), v=.56 * X)
++
++
++def clamp(a, rng):
++    """Opposed prismatic jaws compress a stack from both sides."""
++    n = int(rng.integers(2, 6))
++    r, h = rng.uniform(.055, .11), rng.uniform(.03, .055)
++    height = 2 * h * n + .04
++    a.support([r + .25, .085, .035], [0, 0, height + .04])
++    for sign in (-1, 1):
++        x = sign * (r + .031)
++        a.link([.03, .11, height / 2 - .004], [x, 0, height / 2], 0,
++               [x, 0, height], "prismatic", X, v=-sign * .42 * X)
++    for i in range(n):
++        a.body([r, r, h], [0, 0, h + GAP + i * (2 * h + GAP)], shape=rng.choice(["box", "cylinder"]))
++
++
++def loads(a, rng, platform_z, positions):
++    """Mix single rolling loads, upright cylinders and stacked crates on a platform."""
++    for x, y in positions:
++        z = platform_z
++        kind = rng.choice(["box", "sphere", "cylinder"])
++        r = rng.uniform(.035, .063)
++        for _ in range(int(rng.integers(1, 4)) if kind == "box" else 1):
++            h = r if kind == "sphere" else rng.uniform(.035, .075)
++            a.body([r, r, h], [x, y, z + h + GAP], shape=kind)
++            z += 2 * h + GAP
++
++
++def seesaw(a, rng):
++    a.support([.075, .14, .24], [0, 0, .24])
++    a.link([.67, .15, .034], [0, 0, .52], 0, [0, 0, .52], w=rng.choice([-1., 1.]) * Y)
++    spots = [(s * d, 0.) for s in (-1, 1) for d in (.26, .43, .60) if rng.random() < .75]
++    loads(a, rng, .554, spots or [(.5, 0.)])
++
++
++def cradle(a, rng):
++    n = int(rng.integers(4, 10))
++    length = rng.uniform(.32, .68)
++    a.support([n * .05, .065, .035], [0, 0, 1.1])
++    launched = rng.integers(1, n // 2 + 1)
++    for i in range(n):
++        x = (i - (n - 1) / 2) * .091
++        speed = .65 if i < launched else 0.
++        a.link([.045, .045, length / 2], [x, 0, 1.06 - length / 2], 0, [x, 0, 1.06],
++               v=.5 * speed * X, w=-speed / length * Y)
++
++
++def rotor(a, rng):
++    """Rotating paddles sweep loose objects sideways on the floor."""
++    a.support([.075, .075, .032], [0, 0, .245])
++    hub = a.link([.075, .075, .06], [0, 0, .10], 0, [0, 0, .17], axis=Z, w=2 * Z)
++    blades = []
++    for d in rng.permutation([X, -X, Y, -Y])[:rng.integers(2, 5)]:
++        length = rng.uniform(.32, .62)
++        center = d * (length / 2 + .08)
++        a.link([.035, .035, .067] + abs(d) * (length / 2 - .035), center + .10 * Z,
++               hub, d * .077 + .10 * Z, "fixed", v=np.cross(2 * Z, center), w=2 * Z)
++        blades.append((d, length))
++    for d, length in blades:
++        for t in np.arange(.245, length + .04, .15):
++            r = rng.uniform(.043, .065)
++            a.body([r] * 3, d * t + np.cross(Z, d) * (.036 + r) + Z * (r + GAP),
++                   shape=rng.choice(["sphere", "box", "cylinder"]))
++
++
++def tree(a, rng):
++    """Grow a self-avoiding 3-D tree. All nodes inherit a compatible base hinge velocity."""
++    a.support([.075] * 3, [0, 0, 1.3])
++    cells = {(0, 0, 0): 0}
++    pivot = a.center[0] + X * .10
++    for i in range(int(rng.integers(9, 23))):
++        candidates = []
++        for pos, parent in cells.items():
++            for d in (X, -X, Y, -Y, Z, -Z):
++                target = tuple(np.asarray(pos) + d)
++                if target not in cells and target[0] >= 1 and abs(target[2]) <= 4:
++                    candidates.append((parent, target, d))
++        parent, target, d = candidates[rng.integers(len(candidates))]
++        center = a.center[parent] + .20 * d
++        kind = rng.choice(["revolute", "ball", "fixed", "universal"]) if i else "revolute"
++        axis = np.roll(d, 1) if i else Y
++        cells[target] = a.link(rng.uniform(.058, .094, 3), center, parent, center - .10 * d, kind, axis,
++                               v=np.cross(Y, center - pivot), w=Y)
++
++
++def net(a, rng):
++    """A sheet of panels with random cross ties between adjacent suspended strips."""
++    rows, cols = rng.integers(3, 6, 2)
++    a.support([.05, .1 * cols, .04], [-.05, 0, 1.25])
++    grid = {}
++    for i in range(rows):
++        for j in range(cols):
++            x, y = .2 * i + .10, .2 * (j - (cols - 1) / 2)
++            center = np.array([x, y, 1.25])
++            child = a.link([.097, .097, .018], center, grid.get((i - 1, j), 0), center - .1 * X,
++                           "ball", v=-x * Z, w=Y)
++            grid[i, j] = child
++            if j and (i == rows - 1 or rng.random() < .55):
++                a.loops.append(Connection(grid[i, j - 1], child, center - .10 * Y, "ball", Z))
++
++
++def domino(a, rng):
++    h = rng.uniform(.10, .18)
++    for line in range(int(rng.integers(1, 4))):
++        sign = (-1) ** line
++        for i in range(int(rng.integers(5, 13))):
++            start = i == 0
++            x = sign * (i * .080 - .35 - (.045 if start else 0.))
++            # The first slab already tips towards its neighbour.
++            angle = .32 if start else 0.
++            z = h * math.cos(angle) + .018 * math.sin(angle)
++            a.body([.018, .055, h], [x, .16 * line, z + GAP], rotation=sign * angle * Y,
++                   v=sign * h * 5 * X if start else ZERO, w=sign * 5 * Y if start else ZERO)
++
++
++def logs(a, rng):
++    """A triangular pile of horizontal cylinders rolls apart under gravity."""
++    r = rng.uniform(.045, .085)
++    n = int(rng.integers(4, 8))
++    for row in range(n):
++        for j in range(n - row):
++            x = (j - (n - row - 1) / 2) * (2 * r + GAP)
++            z = r + GAP + row * (math.sqrt(3) * r + GAP)
++            a.body([r, r, rng.uniform(.12, .23)], [x, 0, z], shape="cylinder", rotation=math.pi / 2 * X,
++                   v=.20 * X if row == n - 1 else ZERO)
++
++
++def ramp(a, rng):
++    angle = rng.uniform(.19, .53)
++    tilt = Rotation.from_rotvec(angle * Y)
++    a.support([.75, .32, .04], [0, 0, .48], angle * Y)
++    for row in range(int(rng.integers(2, 4))):
++        r = rng.uniform(.045, .073)
++        for j in range(int(rng.integers(3, 7))):
++            center = a.center[0] + tilt.apply([-.55 + .17 * j, .19 * (row - 1), .04 + r + GAP])
++            a.body([r] * 3, center, shape=rng.choice(["sphere", "box"]), rotation=angle * Y,
++                   v=tilt.apply([rng.uniform(.1, .6), 0, 0]))
++
++
++def shake(a, rng):
++    """A prescribed oscillating platform loaded with loose mixed payloads."""
++    a.support([.55, .38, .05], [0, 0, .26])
++    cells = [(x, y) for x in np.arange(-.45, .5, .18) for y in (-.22, 0., .22)]
++    loads(a, rng, .31, rng.permutation(cells)[:rng.integers(6, 17)])
++
++
++def swarm(a, rng):
++    """An inward-moving 3-D cloud with holes, counter-rotation and mixed geometries."""
++    for i in range(3):
++        for j in range(3):
++            for k in range(3):
++                if rng.random() < .28 and j != 1:
++                    continue
++                d = np.array([i - 1, j - 1, k - 1])
++                shape = rng.choice(["box", "ellipsoid", "sphere", "capsule", "cylinder"])
++                half = np.full(3, .075)
++                if shape in ("ellipsoid", "capsule"):
++                    half[:2] = rng.uniform(.035, .06)
++                a.body(half, .152 * d + .75 * Z, shape=shape, v=-.7 * d, w=rng.uniform(-2, 2, 3))
++
++
++MECHANISMS = {f.__name__: f for f in (linkage, clamp, seesaw, cradle, rotor, tree, net, domino, logs, ramp, shake, swarm)}
++# The carrier sits between a mount (top z=.22) and cargo (bottom z=1).
++# Build moving parts in the mount frame, then transport their twists together.
++DECK = (.40, .24, .03)
++
++
++def forklift(a, rng, mount):
++    """Rear telescoping mast with a cantilevered carriage."""
++    n = int(rng.integers(2, 5))
++    parent = mount
++    for i in range(n):
++        h = .72 / n
++        top = .22 + i * h
++        parent = a.link([.085, .06, h / 2 - .004], [0, .32, top + h / 2],
++                        parent, [0, .32, top], "prismatic", Z, v=.36 * (i + 1) / n * Z)
++    carriage = a.link(DECK, .97 * Z, parent, [0, .25, .94], "fixed", v=.36 * Z)
++    for x in (-.28, .28):
++        a.link([.025, .24, .025], [x, 0, .91], carriage, [x, 0, .94], "fixed", v=.36 * Z)
++
++
++def gimbal(a, rng, mount):
++    """Orthogonal pivots in series, with an off-centre balance weight."""
++    arm = a.link([.27, .05, .25], .48 * Z, mount, .22 * Z, axis=X, w=.65 * X, v=-.26 * .65 * Y)
++    tilt = a.link([.05, .18, .092], .835 * Z, arm, .74 * Z, axis=Y,
++                  w=.65 * X + Y, v=-.615 * .65 * Y + .095 * X)
++    a.link(DECK, .97 * Z, tilt, .94 * Z, "fixed", w=.65 * X + Y, v=-.75 * .65 * Y + .23 * X)
++    for sign in rng.permutation([-1, 1])[:rng.integers(1, 3)]:
++        a.link([.06, .08, .08], [sign * .34, 0, .39], arm, [sign * .275, 0, .39],
++               "ball", w=.65 * X, v=-.17 * .65 * Y)
++
++
++def trapdoor(a, rng, mount):
++    """Opposed hinged leaves separate beneath the payload."""
++    for side in (-1, 1):
++        post = a.link([.04, .2, .35], [side * .405, 0, .58], mount, [side * .405, 0, .22], "fixed")
++        spin = -side * rng.uniform(.45, 1.15) * Y
++        a.link([.199, .24, .03], [side * .201, 0, .97], post, [side * .40, 0, .97],
++               w=spin, v=np.cross(spin, -side * .199 * X))
++
++
++def drawbridge(a, rng, mount):
++    """A chain of folding leaves, hinged at one bank."""
++    n = int(rng.integers(3, 9))
++    parent = a.link([.04, .22, .35], [-.40, 0, .58], mount, [-.40, 0, .22], "fixed")
++    v = np.zeros(3)
++    for i in range(n):
++        pivot = np.array([-.4 + .8 * i / n, 0, .97])
++        step = .4 / n * X
++        w = rng.uniform(-1.3, .65) * Y
++        parent = a.link([.4 / n - .002, .24, .03], pivot + step, parent, pivot, w=w, v=v + np.cross(w, step))
++        v += np.cross(w, 2 * step)
++
++
++def pistons(a, rng, mount):
++    """Independent sliding tiles drive the load at different speeds."""
++    n = int(rng.integers(3, 7))
++    for i in range(n):
++        x = -.4 + (i + .5) * .8 / n
++        velocity = (-1) ** i * rng.uniform(.2, .55) * Z
++        p = a.link([.045, .06, .35], [x, 0, .58], mount, [x, 0, .22], "prismatic", Z, v=velocity)
++        a.link([.4 / n - .002, .24, .03], [x, 0, .97], p, [x, 0, .94], "fixed", v=velocity)
++
++
++def balance(a, rng, mount):
++    """A hierarchy of levers shares the load across independently tilting pans."""
++    root = a.link([.07, .13, .14], .37 * Z, mount, .22 * Z, "fixed")
++    beam = a.link([.32, .04, .04], .56 * Z, root, .56 * Z, w=.55 * Y)
++    for side in (-1, 1):
++        x = side * .20
++        v = -.55 * x * Z
++        post = a.link([.04, .07, .12], [x, 0, .735], beam, [x, 0, .56], v=v)
++        count = int(rng.integers(1, 4))
++        for i in range(count):
++            y = -.24 + .48 * (i + .5) / count
++            a.link([.197, .24 / count - .002, .03], [x, y, .97], post,
++                   [x, y, .97], axis=X, v=v, w=rng.uniform(-1, 1) * X)
++
++
++def parallelogram(a, rng, mount):
++    """Closed linkage on each side supports a moving deck."""
++    poles = []
++    for side in (-1, 1):
++        for x in np.linspace(-.305, .305, rng.integers(2, 5)):
++            p = np.array([x, side * .19, .22])
++            link = a.link([.025, .025, .35], p + .36 * Z, mount, p, w=.65 * Y, v=.234 * X)
++            poles.append((link, p + .72 * Z))
++    parent, pivot = poles[0]
++    deck = a.link(DECK, .97 * Z, parent, pivot, v=.468 * X)
++    for link, pivot in poles[1:]:
++        a.loops.append(Connection(link, deck, pivot, "revolute", Y))
++
++
++def suspension(a, rng, mount):
++    """Two side frames carry a suspended tray via articulated hangers."""
++    hangers = []
++    for side in (-1, 1):
++        y = side * .305
++        post = a.link([.042, .036, .535], [0, y, .765], mount, [0, y, .22], "fixed")
++        beam = a.link([.38, .036, .028], [0, y, 1.34], post, [0, y, 1.305], "fixed")
++        for x in (-.31, .31):
++            n = int(rng.integers(1, 4))
++            parent = beam
++            for j in range(n):
++                h = .34 / n
++                pivot = np.array([x, y, 1.31 - j * h])
++                parent = a.link([.022, .021, h / 2 - .004], pivot - .5 * h * Z, parent, pivot,
++                                "ball", w=-Y, v=(j + .5) * h * X)
++            hangers.append((parent, np.array([x, y, .97])))
++    parent, pivot = hangers[0]
++    deck = a.link(DECK, .97 * Z, parent, pivot, "ball", v=.34 * X)
++    for parent, pivot in hangers[1:]:
++        a.loops.append(Connection(parent, deck, pivot, "ball", Z))
++
++
++CARRIERS = {f.__name__: f for f in (forklift, gimbal, trapdoor, drawbridge, pistons, balance, parallelogram, suspension)}
++CARGO = ("trestle", "rollers", "crates", "dominoes", "loose")
++MOUNTS = ("fixed", "slide", "turn")
++
++
++def compose(a, rng, kind, cycle):
++    """Cross every carrier with each cargo and mount over 15 passes."""
++    i = tuple(CARRIERS).index(kind)
++    a.cargo = CARGO[(cycle + i) % len(CARGO)]
++    a.mount = MOUNTS[(cycle + i) % len(MOUNTS)]
++    a.support([.465, .37, .05], .05 * Z)
++    joint = {"fixed": "fixed", "slide": "prismatic", "turn": "revolute"}[a.mount]
++    base = a.link([.46, .365, .055], .165 * Z, 0, .105 * Z, joint, X if joint == "prismatic" else Z)
++    CARRIERS[kind](a, rng, base)
++    # Superpose the mount motion on every link, including both ends of all loops.
++    v = .45 * X if a.mount == "slide" else np.zeros(3)
++    w = 1.15 * Z if a.mount == "turn" else np.zeros(3)
++    for b in range(base, len(a.center)):
++        a.velocity[b] = a.velocity[b] + v + np.cross(w, a.center[b] - a.center[base])
++        a.spin[b] = a.spin[b] + w
++
++    if a.cargo == "trestle":
++        for x in (-.235, .235):
++            a.body([.048, .145, .085], [x, 0, 1.085 + GAP])
++        a.body([.35, .145, .027], [0, 0, 1.197 + 2 * GAP])
++        loads(a, rng, 1.224 + 2 * GAP, [(-.16, 0), (0, 0), (.16, 0)])
++    elif a.cargo == "rollers":
++        for i in range(5):
++            a.body([.062, .062, .17], [.14 * (i - 2), 0, 1.062 + GAP],
++                   shape="cylinder", rotation=math.pi / 2 * X, w=-6 * Z, v=.372 * X)
++    elif a.cargo == "crates":
++        for x in (-.28, -.095, .095, .28):
++            for j in range(rng.integers(1, 5)):
++                a.body([.08, .12, .05], [x, 0, 1.05 + GAP + j * (.1 + GAP)])
++    elif a.cargo == "dominoes":
++        for i in range(8):
++            a.body([.017, .085, .126], [-.32 + .09 * i, 0, 1.126 + GAP],
++                   v=.75 * X if i == 0 else ZERO, w=6 * Y if i == 0 else ZERO)
++    else:
++        loads(a, rng, 1., [(x, y) for x in (-.3, -.10, .10, .3) for y in (-.135, .015, .165)])
++    # The doors open downwards. Start the load descending so it reaches a leaf before it swings clear.
++    if kind == "trapdoor":
++        for b in range(1 + len(a.edges), len(a.center)):
++            a.velocity[b] = a.velocity[b] - .65 * Z
+diff --git a/training_runtime/leco/_src/rigid/scenes.py b/training_runtime/leco/_src/rigid/scenes.py
+index f8d4fbb..cf37978 100644
+--- a/training_runtime/leco/_src/rigid/scenes.py
++++ b/training_runtime/leco/_src/rigid/scenes.py
+@@ -11,4 +11,5 @@ import newton
+ from .contact import NewtonCollider
+ from .lie import quat_rotate
++from .mechanisms import CARRIERS, Layout, MECHANISMS, compose
+ from .model import FREE, RigidModel, from_newton
+ from .solver import Driver, RigidSim
+@@ -45,4 +46,6 @@ class WorldSpec:
+     impact_split: int | None = None  # first link of a second, independently floating chain
+     link_densities: np.ndarray | None = None
++    interaction: str = ""
++    layout: Layout | None = None
+     free_shapes: tuple[str, ...] = ()  # empty for the original box-only sampler
+
+@@ -216,6 +219,140 @@ def shape_state(spec, rng, dt, closing_speed=None):
+
+
++INTERACTIONS = (*MECHANISMS, "wall", "tower", "bridge", "branches", *CARRIERS)
++
++
++def interaction_world(rng, index):
++    """Choose a mechanism or contact layout once per synthetic slot."""
++    cycle, slot = divmod(index, len(INTERACTIONS))
++    kind = INTERACTIONS[slot]
++    # Keep the original frequency of generators that vary their joint graph.
++    if cycle % 2:
++        kind = {"wall": "tree", "tower": "net", "bridge": "linkage"}.get(kind, kind)
++    spec = WorldSpec([], [], interaction=kind, density=float(np.exp(rng.uniform(math.log(300), math.log(1500)))))
++    if kind in MECHANISMS or kind in CARRIERS:
++        a = Layout()
++        if kind in CARRIERS:
++            compose(a, rng, kind, cycle)
++        else:
++            MECHANISMS[kind](a, rng)
++        spec.layout = a
++        start = int(a.base)
++        if a.base:
++            spec.root_half = a.half[0]
++            spec.root_position = a.center[0]
++        end = start + len(a.edges)
++        spec.links = a.half[start:end]
++        spec.joints = [JointSpec(e.kind, e.axis) for e in a.edges]
++        spec.free = a.half[end:]
++        spec.free_shapes = tuple(a.shape[end:])
++        return spec
++    if kind == "wall":
++        # Each brick above the bottom row rests on two bricks below.
++        n = int(rng.integers(4, 8))
++        brick = rng.uniform([.08, .045, .035], [.15, .09, .07])
++        spec.free = [brick] * (n * (n + 1) // 2)
++        shots = 1
++    elif kind == "tower":
++        width = rng.uniform(.03, .055)
++        beam = np.array([3 * width + .004, width, rng.uniform(.025, .045)])
++        spec.free = [beam] * (3 * int(rng.integers(4, 10)))
++        shots = 1
++    elif kind == "bridge":
++        shots = int(rng.integers(2, 6))
++        pier = rng.uniform([.06, .09, .09], [.10, .14, .20])
++        deck = rng.uniform([.16, .08, .025], [.30, .13, .045])
++        spec.free = [pier] * (shots + 1) + [deck] * shots
++    else:
++        # A stationary hub with independent, mixed-joint arms. One load per arm.
++        spec.root_half = np.full(3, rng.uniform(.09, .13))
++        spec.attachments = []
++        shots = int(rng.integers(2, 5))
++        x, y = np.eye(3)[:2]
++        for direction in rng.permutation([x, -x, y, -y])[:shots]:
++            parent = -1
++            for _ in range(rng.integers(2, 6)):
++                half = rng.uniform(.035, .055, 3)
++                half[np.argmax(abs(direction))] = rng.uniform(.08, .18)
++                spec.links.append(half)
++                axis = np.cross(direction, [0., 0., 1.])
++                joint = JointSpec("ball") if rng.random() < .35 else JointSpec("revolute", axis, -1.2, 1.2)
++                spec.joints.append(joint)
++                spec.attachments.append((parent, direction))
++                parent = len(spec.links) - 1
++    spec.free_shapes = ("box",) * len(spec.free) + ("sphere",) * shots
++    spec.free.extend(np.full(3, rng.uniform(.045, .085)) for _ in range(shots))
++    return spec
++
++
++def interaction_state(spec, rng, dt):
++    """Sample the motion of the mechanism or aim projectiles at exposed surfaces."""
++    if spec.layout is not None:
++        return spec.layout.sample(rng)
++    shots = spec.free_shapes.count("sphere")
++    half = np.array(spec.free)
++    radii = half[-shots:, 0]
++    gap = .00005
++    x = np.zeros_like(half)
++    yaw = np.zeros(len(x))
++    direction = np.array([0., 0., -1.])
++    if spec.interaction in ("wall", "tower"):
++        a, b, h = half[0]
++        wall = spec.interaction == "wall"
++        n = int(math.sqrt(2 * (len(x) - 1))) if wall else (len(x) - 1) // 3
++        # A low shot must also clear the ground.
++        target = rng.integers(math.ceil((radii[0] - h) / (2 * h)), n)
++        row = 0
++        for layer in range(n):
++            count = n - layer if wall else 3
++            along_y = not wall and layer % 2 == 0
++            width = a if wall else b
++            rows = slice(row, row + count)
++            # Alternate beam directions. Keep a small lateral clearance within each layer.
++            x[rows, int(along_y)] = (np.arange(count) - (count - 1) / 2) * (2 * width + .004)
++            x[rows, 0] += rng.uniform(-.008, .008)
++            x[rows, 2] = h + gap + layer * (2 * h + gap)
++            if not wall and not along_y:
++                yaw[rows] = math.pi / 2
++            if layer == target:
++                x[-1] = x[row + rng.integers(count) if wall else row + 1]
++                x[-1, 0] += rng.uniform(-.6, .6) * width
++                direction = np.array([0., rng.choice([-1., 1.]), 0.])
++                x[-1] -= direction * ((b if wall else a) + radii[0])
++            row += count
++    elif spec.interaction == "bridge":
++        h = half[0, 2]
++        a, b, c = half[shots + 1]
++        pitch = 2 * a + rng.uniform(.004, .024)
++        piers = x[:shots + 1]
++        piers[:, 0] = (np.arange(shots + 1) - shots / 2) * pitch
++        piers[:, 2] = h + gap
++        decks = x[shots + 1:-shots]
++        decks[:] = (piers[1:] + piers[:-1]) / 2
++        decks[:, 2] += h + c + gap
++        x[-shots:] = decks
++        x[-shots:, :2] += rng.uniform(-.4, .4, (shots, 2)) * [a, b]
++        x[-shots:, 2] += c + radii
++    else:
++        links, _ = neutral_poses(spec)
++        starts = [i for i, (parent, _) in enumerate(spec.attachments) if parent == -1]
++        targets = [rng.integers(i, j) for i, j in zip(starts, starts[1:] + [len(spec.links)])]
++        x = np.vstack((links, links[np.array(targets) + 1]))
++        x[-shots:, 2] += np.array(spec.links)[targets, 2] + radii
++        yaw = np.zeros(len(x))
++    speed = rng.uniform(.7, 2.5, shots).clip(max=.03 / dt)
++    x[-shots:] -= (speed * dt * rng.uniform(.4, 2.4, shots))[:, None] * direction
++    v = np.zeros_like(x)
++    v[-shots:] = speed[:, None] * direction
++    frame = Rotation.from_euler("z", rng.uniform(-math.pi, math.pi))
++    q = (frame * Rotation.from_euler("z", yaw[:, None])).as_quat()
++    return frame.apply(x), q, frame.apply(v), np.zeros_like(x)
++
++
+ def _anchors(spec: WorldSpec, index: int):
+     """Joint anchors in the parent and child body frames."""
++    if spec.layout is not None:
++        edge = spec.layout.edges[index]
++        centers = spec.layout.center
++        return edge.pivot - centers[edge.parent], edge.pivot - centers[edge.child]
+     if spec.attachments is not None:
+         parent, direction = spec.attachments[index]
+@@ -285,4 +422,6 @@ def add_world(builder, spec: WorldSpec):
+         builder.add_shape_box(link, hx=half[0], hy=half[1], hz=half[2], cfg=material)
+         parent = index - 1 if spec.attachments is None else spec.attachments[index][0]
++        if spec.layout is not None:
++            parent = spec.layout.edges[index].parent - 1
+         previous = root if parent == -1 else links[parent]
+         if (index == 0 and spec.floating) or index == spec.impact_split:
+@@ -296,4 +435,9 @@ def add_world(builder, spec: WorldSpec):
+     if joints:
+         builder.add_articulation(joints)
++    if spec.layout is not None:
++        for edge in spec.layout.loops:
++            p, c = edge.parent, edge.child
++            _add_joint(builder, JointSpec(edge.kind, edge.axis), links[p - 1], links[c - 1],
++                       edge.pivot - x[p], edge.pivot - x[c])
+     if spec.loop is not None:
+         end = np.array([spec.links[-1][0], 0.0, 0.0])
+@@ -402,4 +546,7 @@ def chain_poses(spec: WorldSpec, root_rotation, root_position, coordinates):
+ def neutral_poses(spec: WorldSpec):
+     """Poses of the root (if a body) and the links at the initial joint coordinates."""
++    if spec.layout is not None:
++        n = int(spec.layout.base) + len(spec.links)
++        return np.array(spec.layout.center[:n]).reshape(-1, 3), np.tile([0., 0., 0., 1.], (n, 1))
+     initial = spec.initial if spec.initial is not None else [np.zeros(6) for _ in spec.joints]
+     return chain_poses(spec, Rotation.identity(), spec.root_position, initial)
+@@ -518,5 +665,5 @@ class Pool:
+                  friction=(0.2, 1.0), world_root=0.0, floating=0.0, drives=0.0, damping=0.0, damping_time=(1.0e-4, 0.2),
+                  pulse_worlds=0, link_variant_worlds=0, impact_worlds=0, shape_worlds=0, fast_impact_speed=None, fast_impact_k_contact=None,
+-                 link_variant_start=0, shape_start=0, distribution="v2"):
++                 link_variant_start=0, shape_start=0, interaction_worlds=0, interaction_start=0, distribution="v2"):
+         """`drives`: share of the worlds that get a position drive (and, half of them, an armature) on their joint
+         coordinates at each reset."""
+@@ -556,4 +703,9 @@ class Pool:
+         for i in range(shape_worlds):
+             self.specs[start + i] = shape_world(self.rng, with_chain=(shape_start + i) % 3 != 0)
++        start += shape_worlds
++        if not 0 <= interaction_worlds <= worlds - start:
++            raise ValueError("interaction worlds must fit in the remaining chain slots")
++        for i in range(interaction_worlds):
++            self.specs[start + i] = interaction_world(self.rng, interaction_start + i)
+         if distribution == "wide":
+             # Use a separate stream so geometry and the reset stream start as in V2.
+@@ -655,5 +807,5 @@ class Pool:
+                 q = Rotation.random(random_state=rng).as_quat()[None]
+                 v = w = np.zeros((1, 3))
+-            elif spec.impact_split is None and not spec.free_shapes:
++            elif not spec.interaction and spec.impact_split is None and not spec.free_shapes:
+                 x, q, v, w, (amplitude, frequency, phase) = sample_state(spec, rng)
+                 if spec.motor_link is not None:
+@@ -665,5 +817,13 @@ class Pool:
+             dt = float(rng.uniform(*dt_range) if dt_range else rng.choice(self.ranges["timesteps"]))
+             contact_range = self.ranges["k_contact"]
+-            if spec.impact_split is not None or spec.free_shapes:
++            if spec.interaction:
++                x, q, v, w = interaction_state(spec, rng, dt)
++                if spec.root_half is not None:
++                    amplitude, frequency, phase = np.zeros((3, 2, 6))
++                    if spec.interaction == "shake":
++                        amplitude[0, :2] = rng.uniform(.025, .09, 2)
++                        frequency[0, :2] = rng.uniform(1., 2.5, 2)
++                        phase[0, :2] = math.pi / 2
++            elif spec.impact_split is not None or spec.free_shapes:
+                 speed = None
+                 if self.fast_impact_speed is not None and rng.random() < 0.5:
+@@ -710,5 +870,5 @@ class Pool:
+             sim.budget[world] = int(rng.choice(self.budgets))
+             self.steps_left[world] = 1 if self.distribution == "equilibrium" else int(rng.choice(horizons))
+-            if spec.impact_split is not None or spec.free_shapes:
++            if spec.interaction or spec.impact_split is not None or spec.free_shapes:
+                 self.steps_left[world].clamp_min_(8)  # Include the approach, impact and response.
+             if world < self.pulse_worlds:
+diff --git a/training_runtime/multigpu.py b/training_runtime/multigpu.py
+index c33b964..3bec7c1 100644
+--- a/training_runtime/multigpu.py
++++ b/training_runtime/multigpu.py
+@@ -23,6 +23,6 @@ def shard(args, rank, size):
+     # Each family occupies consecutive slots in the global chain pool.
+     start = 0
+-    for field in ("pulse_worlds", "link_variant_worlds", "impact_worlds", "shape_worlds"):
+-        count = getattr(args, field)
++    for field in ("pulse_worlds", "link_variant_worlds", "impact_worlds", "shape_worlds", "interaction_worlds"):
++        count = getattr(args, field, 0)
+         if not 0 <= count <= args.worlds - start:
+             raise ValueError(f"{field} must fit in the remaining chain slots")
+@@ -30,5 +30,5 @@ def shard(args, rank, size):
+         # Carry family indices across ranks. Starting every shard at zero drops rare variants on eight GPUs.
+         counts = [len(range(r, end, size)) - len(range(r, start, size)) for r in range(size)]
+-        if field in ("link_variant_worlds", "shape_worlds"):
++        if field in ("link_variant_worlds", "shape_worlds", "interaction_worlds"):
+             setattr(args, field.removesuffix("_worlds") + "_start", sum(counts[:rank]))
+         setattr(args, field, counts[rank])
+diff --git a/training_runtime/run.sh b/training_runtime/run.sh
+index 4cf2d64..d867cc6 100755
+--- a/training_runtime/run.sh
++++ b/training_runtime/run.sh
+@@ -7,9 +7,10 @@ export GIT_PYTHON_REFRESH=quiet NEIO_RANKS="${NEIO_RANKS:-4}"
+ stage=baseline
+ case "${1:?ablation arm required}" in
+-    absolute|absolute-data-v2)
++    absolute|absolute-data-v2|absolute-diverse)
+         scope=articulation
+-        if [[ "$1" == absolute-data-v2 ]]; then stage=data-v2; scope=world; fi
++        if [[ "$1" != absolute ]]; then stage=data-v2; scope=world; fi
+         args=(--network-width 256 --graph-energy --graph-contacts --graph-network --scale-scope "$scope"
+               --scale-response absolute --pose-guess mixed)
++        if [[ "$1" == absolute-diverse ]]; then args+=(--worlds 183 --interaction-worlds 122); fi
+         ;;
+     a7-uniform-dt) args=(--scale-carry-ratio 100000000 --scale-response log-reciprocal --pose-guess mixed) ;;
+diff --git a/training_runtime/tests/test_interaction_worlds.py b/training_runtime/tests/test_interaction_worlds.py
+new file mode 100644
+index 0000000..d052eb7
+--- /dev/null
++++ b/training_runtime/tests/test_interaction_worlds.py
+@@ -0,0 +1,122 @@
++import unittest
++from itertools import product
++from types import SimpleNamespace
++
++import numpy as np
++import torch
++
++from multigpu import shard
++from leco._src.nn.network import LearnedOptimizer
++from leco._src.rigid.energy import contact_points, joint_coordinates
++from leco._src.rigid.lie import quat_rotate
++from leco._src.rigid.mechanisms import CARGO, CARRIERS, MOUNTS
++from leco._src.rigid.scenes import INTERACTIONS, Pool, interaction_world
++
++
++class InteractionTest(unittest.TestCase):
++    def test_partition(self):
++        for size in (1, 4, 8):
++            offsets = []
++            for rank in range(size):
++                args = SimpleNamespace(rigid_baseline=True, asset_names=list(range(61)), asset_worlds=61,
++                                       worlds=183, pulse_worlds=5, link_variant_worlds=16,
++                                       impact_worlds=12, shape_worlds=12, interaction_worlds=122)
++                self.assertEqual(shard(args, rank, size), 244)
++                offsets.extend(range(args.interaction_start, args.interaction_start + args.interaction_worlds))
++            self.assertEqual(offsets, list(range(122)))
++
++    def test_carrier_combinations(self):
++        rng = np.random.default_rng(413)
++        combinations = set()
++        for cycle in range(len(CARGO) * len(MOUNTS)):
++            for kind in CARRIERS:
++                index = cycle * len(INTERACTIONS) + INTERACTIONS.index(kind)
++                spec = interaction_world(rng, index)
++                layout = spec.layout
++                combinations.add((spec.interaction, layout.cargo, layout.mount))
++                self.assertEqual(len(layout.edges), len(spec.links))
++                self.assertGreater(len(spec.free), 0)
++                for edge in layout.edges + layout.loops:
++                    speeds = []
++                    for body in (edge.parent, edge.child):
++                        r = edge.pivot - layout.center[body]
++                        speeds.append(layout.velocity[body] + np.cross(layout.spin[body], r))
++                    diff = speeds[1] - speeds[0]
++                    if edge.kind == "prismatic":
++                        diff -= np.dot(diff, edge.axis) * edge.axis
++                    np.testing.assert_allclose(diff, 0., atol=1e-8)
++        self.assertEqual(combinations, set(product(CARRIERS, CARGO, MOUNTS)))
++
++    def test_reset_and_projectile_contacts(self):
++        net = LearnedOptimizer(width=32, rigid_baseline=True, history_window=3, vector_size=6,
++                               scale_split=True, use_pin_feature=False)
++        n = 3 * len(INTERACTIONS)
++        pool = Pool(net, worlds=n, interaction_worlds=n, seed=394327, device="cpu", dt_range=(.001, .020))
++        m, sim = pool.model, pool.sim
++        names = [s.interaction for s in pool.specs]
++        self.assertEqual(names[:len(INTERACTIONS)], list(INTERACTIONS))
++        for name in ("tree", "net", "linkage"):
++            self.assertEqual(names.count(name), 4)
++        for name in ("wall", "tower", "bridge"):
++            self.assertEqual(names.count(name), 2)
++        shots = set()
++        for i, spec in enumerate(pool.specs):
++            if spec.layout is None:
++                end = pool.offsets[i + 1]
++                shots.update(range(end - spec.free_shapes.count("sphere"), end))
++            elif spec.interaction in ("linkage", "net", "parallelogram", "suspension"):
++                # Closing joints must survive conversion through Newton.
++                self.assertGreater(len(spec.layout.loops), 0)
++                self.assertEqual(int((m.joint_world == i).sum()), len(spec.links) + len(spec.layout.loops))
++        previous = None
++        for _ in range(3):
++            pool.reset(range(n), (1,))
++            self.assertTrue((pool.steps_left >= 8).all())
++            self.assertLess(float(joint_coordinates(m, sim.x, sim.q)[0].abs().max()), 2e-6)
++            if previous is not None:
++                self.assertTrue((sim.v != previous).any())
++            previous = sim.v.clone()
++            self.assertTrue(torch.isfinite(sim.x).all())
++            self.assertTrue(torch.isfinite(sim.v).all())
++            hits = set()
++            for step in range(4):
++                x = sim.x + sim.v * step * m.timestep[m.world, None]
++                contacts = pool.collider.detect(x, sim.q)
++                a, b = contact_points(contacts, x, sim.q)
++                depth = contacts.margin - ((b - a) * contacts.normal).sum(-1)
++                if step == 0:
++                    self.assertLessEqual(float(depth.max()), 2e-6)
++                loaded = (depth > 0) & (contacts.body0 < m.bodies) & (contacts.body1 < m.bodies)
++                for i, j in zip(contacts.body0[loaded].tolist(), contacts.body1[loaded].tolist()):
++                    if (i in shots) != (j in shots):
++                        hits.add(i if i in shots else j)
++            self.assertEqual(hits, shots)
++
++    def test_motion_and_selective_reset(self):
++        net = LearnedOptimizer(width=32, rigid_baseline=True, history_window=3, vector_size=6,
++                               scale_split=True, use_pin_feature=False)
++        n = len(INTERACTIONS)
++        pool = Pool(net, worlds=n, interaction_worlds=n, seed=82, device="cpu", dt_range=(.001, .020))
++        pool.reset(range(n), (1,))
++        sim = pool.sim
++        k = INTERACTIONS.index("shake")
++        row = pool.driver_row[k]
++        self.assertTrue((pool.driver.amplitude[row, 0, :2] > 0).all())
++        before = sim.x.clone()
++        pool.reset([k], (1,))
++        changed = (sim.x != before).any(dim=1)
++        self.assertEqual(set(pool.model.world[changed].tolist()), {k})
++        for i, spec in enumerate(pool.specs):
++            if spec.layout is None:
++                continue
++            offset = pool.offsets[i]
++            for edge in spec.layout.edges + spec.layout.loops:
++                # The two sides of a hinged pivot have the same instantaneous velocity.
++                if edge.kind == "prismatic":
++                    continue
++                speeds = []
++                for b in (edge.parent, edge.child):
++                    arm = sim.x.new_tensor(edge.pivot - spec.layout.center[b])
++                    spin = sim.w[offset + b]
++                    speeds.append(sim.v[offset + b] + quat_rotate(sim.q[offset + b], torch.linalg.cross(spin, arm)))
++                torch.testing.assert_close(*speeds, atol=2e-6, rtol=0.)
+diff --git a/training_runtime/train_rigid.py b/training_runtime/train_rigid.py
+index fab3d7e..e9044e5 100644
+--- a/training_runtime/train_rigid.py
++++ b/training_runtime/train_rigid.py
+@@ -109,4 +109,6 @@ def main():
+     parser.add_argument("--link-variant-worlds", type=int, default=0, help="motorized middle-pinned chains and forks in the chain pool")
+     parser.add_argument("--impact-worlds", type=int, default=0, help="pairs of floating chains aimed at each other")
++    parser.add_argument("--interaction-worlds", type=int, default=0,
++                        help="synthetic slots for mechanisms, assemblies and multi-body contacts")
+     parser.add_argument("--shape-worlds", type=int, default=0, help="loose primitives colliding with each other or a free chain")
+     parser.add_argument("--fast-impact-speed", type=float, nargs=2, metavar=("MIN", "MAX"),
+@@ -151,4 +153,8 @@ def main():
+         multigpu.shard(args, 0, 1)  # Validate the unsharded recipe and set its variant offsets.
+         global_worlds, copies = maximal_shard(args, assignments, rank)
++        # The placement adapter scales the original families. Scale this local family too.
++        repeats = [a.items.get("recipe", a.items.get("chains")) for a in assignments]
++        args.interaction_start = args.interaction_worlds * sum(repeats[:rank])
++        args.interaction_worlds *= repeats[rank]
+         monitor = Monitor(assignments[rank])
+     else:
+@@ -246,4 +252,5 @@ def main():
+                                link_variant_worlds=args.link_variant_worlds, impact_worlds=args.impact_worlds,
+                                link_variant_start=args.link_variant_start, shape_start=args.shape_start,
++                               interaction_worlds=args.interaction_worlds, interaction_start=args.interaction_start,
+                                shape_worlds=args.shape_worlds, fast_impact_speed=args.fast_impact_speed,
+                                fast_impact_k_contact=args.fast_impact_k_contact,
