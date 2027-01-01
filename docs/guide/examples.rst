@@ -90,7 +90,8 @@ example records one frame into a CUDA graph and replays it.
      - A driven gripper closes on a soft tet cube and lifts it.
 
 The NeDO examples take Newton's standard example flags. They have no ``--train-steps``, ``--cache-dir`` or
-``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``.
+``--world-count``. The cloth on boxes example also accepts ``--self-contact-detector``
+and ``--inference-backend``.
 
 Deformable inference in SolverNeDO
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -102,6 +103,12 @@ its three-step history, with up to 32 input channels and 64 neighbors per node i
 the node itself. It supports ``"tf32"``, ``"fp16"`` and ``"bf16"``. Other configurations use PyTorch.
 Select ``"torch"`` for the original implementation or ``"fused"`` to require fusion.
 Read ``solver.inference_backend`` to see which implementation the solver selected.
+To compare both paths with the same collision detector, run the cloth on boxes example twice.
+
+.. code-block:: console
+
+   $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend fused --viewer null --num-frames 180 --test
+   $ uv run -m newton_neural.examples nedo_cloth_on_boxes --inference-backend torch --viewer null --num-frames 180 --test
 
 The ``precision`` option still selects the product precision. The ``compile`` option controls
 ``torch.compile`` for the PyTorch portion of the network. The fused path keeps the direction

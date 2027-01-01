@@ -59,6 +59,7 @@ class Example(ExampleNeDO):
             sim_dt=1.0 / 300.0,
             camera=look_at((0.8, -0.8, 0.55), (0.0, 0.0, 0.12)),
             solver_options={
+                "inference_backend": args.inference_backend,
                 "particle_enable_self_contact": True,
                 "particle_self_contact_detector": args.self_contact_detector,
                 "particle_self_contact_margin": 0.005,
@@ -82,5 +83,11 @@ class Example(ExampleNeDO):
 if __name__ == "__main__":
     parser = newton.examples.create_parser()
     parser.add_argument("--self-contact-detector", choices=("auto", "bvh", "hash_grid"), default="auto")
+    parser.add_argument(
+        "--inference-backend",
+        choices=("auto", "fused", "torch"),
+        default="auto",
+        help="Deformable inference. Auto uses fusion when supported. Select torch to disable fusion.",
+    )
     viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)
